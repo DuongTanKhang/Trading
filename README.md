@@ -1,4 +1,4 @@
-# FOREX TRADING STUDIO v0.3 — DEMO ONLY
+# Trading — Forex Trading Studio v0.3 — DEMO ONLY
 
 Bản nâng cấp backend từ ZIP v0.2. Đọc docs/BACKEND_V03.md để biết API và quy trình nghiệm thu mới. Đây là source project nghiên cứu và kiểm thử demo, **không hỗ trợ tài khoản tiền thật**, chưa phải bot thương mại đã xác nhận lợi nhuận. Không dùng trên tài khoản thật. Không public API ra Internet.
 
