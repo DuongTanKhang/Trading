@@ -1,5 +1,16 @@
 # Forex Trading Studio v0.3
 
+## Quick Start Windows
+
+1. Cài Python 3.12 x64, Node.js và Docker Desktop. Tạo `.venv`, cài `backend/requirements-windows.txt` và chạy `npm ci` trong `frontend` một lần.
+2. Cài bốn MT5 portable riêng, đăng nhập bốn tài khoản demo và lưu đăng nhập trong MT5.
+3. Điền `mt5/demo.config.json` và `.env.windows` trên máy. Không đưa mật khẩu MT5 vào file.
+4. Mở Docker Desktop, double-click **Start Trading Studio.cmd**.
+5. Dashboard tự mở. Kiểm tra 4/4 worker ở read-only. Có thể đóng browser hoặc thu nhỏ launcher.
+6. Dùng **Stop Studio** khi ngừng sử dụng. PostgreSQL và các terminal MT5 vẫn chạy.
+
+Xem [hướng dẫn launcher](docs/WINDOWS_LAUNCHER.md) để xử lý lỗi và chạy thủ công.
+
 Command Center gồm bốn biểu đồ Wyckoff, SMC, Elliott Wave và Hybrid. Dự án hỗ trợ nghiên cứu, backtest, walk-forward và MT5 **demo trên Windows**. Không hỗ trợ tài khoản tiền thật. Các chiến lược là mô hình quy tắc định lượng để nghiên cứu, chưa xác nhận lợi nhuận. Không đưa API ra Internet.
 
 ## Hai chế độ chạy

@@ -98,6 +98,25 @@ def demo_runtime():
             "storage_id":demo_state.storage_id(),"demo_control_enabled":demo_control_enabled(),
             "real_account_enabled":False}
 
+@app.get("/api/runtime/launcher-status")
+def launcher_status():
+    # Read-only, sanitized. Never expose process identities or filesystem paths.
+    from .process_lock import identity_state
+    import json
+    file=demo_state.ROOT.parent/"launcher"/"runtime.json"
+    try:
+        data=json.loads(file.read_text(encoding="utf-8"))
+        age=time.time()-float(data["heartbeat"])
+        if data.get("version")!=1 or data.get("storage_id")!=demo_state.storage_id():
+            return {"mode":"Manual","state":"UNVERIFIED"}
+        if not 0<=age<=15 or identity_state(data.get("supervisor",{}))!="alive":
+            return {"mode":"Manual","state":"RECOVERY_REQUIRED"}
+        phase=data.get("phase")
+        allowed=("PREFLIGHT","STARTING_DATABASE","STARTING_API","STARTING_WEB","STARTING_WORKERS","READY","DEGRADED","STOPPING","STOPPED")
+        return {"mode":"Managed","state":phase if phase in allowed else "UNKNOWN","heartbeat_age_sec":round(age,1)}
+    except (OSError,ValueError,KeyError,TypeError):
+        return {"mode":"Manual","state":"OFFLINE"}
+
 @app.get("/api/research/annotations/{dataset_id}")
 def annotations(dataset_id:str):
     record=db.load_dataset(dataset_id)

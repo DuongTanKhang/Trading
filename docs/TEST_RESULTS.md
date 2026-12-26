@@ -1,5 +1,14 @@
 # v0.3 verification
 
+## Windows launcher verification
+
+- Backend unittest 53/53 PASS, including thirteen launcher tests for locking, PID reuse, credential masking, configuration, safe arguments and sanitized status.
+- Frontend typecheck and production build PASS.
+- Windows read-only supervisor smoke reached READY. Four MT5 workers reported connected with matching storage. All four feeds were stale and unarmed. No broker orders were sent.
+- PostgreSQL counts remained 1 dataset and 5 backtests. Managed processes stopped after the smoke. PostgreSQL remained running.
+- Browser opening and interactive Tkinter controls were not verified in the automated smoke. The browser launch was mocked.
+- Docker Research switching, forced crash, sleep/resume and orphan recovery require further interactive acceptance.
+
 ## Windows MT5 runtime separation
 
 | Kiểm tra | Kết quả |

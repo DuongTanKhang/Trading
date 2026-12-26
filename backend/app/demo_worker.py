@@ -8,6 +8,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from contextlib import contextmanager
+from .process_lock import FileLock, process_identity, same_process
 from .advanced import IDS,analyze
 from .strategies import validate_params
 from .data import Candle
@@ -84,12 +85,37 @@ def verify_portable(mt,cfg):
 def worker_lock(slot):
     if slot not in IDS:raise ValueError("Invalid slot")
     lock=state.ROOT/f"{slot}.lock"
-    try:fd=os.open(lock,os.O_CREAT|os.O_EXCL|os.O_WRONLY)
-    except FileExistsError:raise RuntimeError("Worker already running or stale lock; verify process stopped before manual lock removal") from None
+    guard=FileLock(state.ROOT/f"{slot}.guard")
+    if not guard.acquire():raise RuntimeError("Worker already running")
+    token=None
     try:
-        with os.fdopen(fd,"w") as out:out.write(str(os.getpid()))
+        if lock.exists():
+            raw=lock.read_text(encoding="utf-8").strip()
+            try:
+                record=json.loads(raw)
+                if isinstance(record,int):
+                    if process_identity(record) is not None:raise RuntimeError("Legacy worker lock still active")
+                elif isinstance(record,dict):
+                    identity=process_identity(record["pid"])
+                    if identity is not None and (identity==record or identity["created"]==record["created"]):
+                        raise RuntimeError("Worker lock still active")
+                else:raise ValueError()
+            except (ValueError,KeyError,OSError,TypeError):
+                raise RuntimeError("Worker lock ownership cannot be verified") from None
+            lock.unlink()
+        token=json.dumps(process_identity(os.getpid()),sort_keys=True)
+        try:
+            with lock.open("x",encoding="utf-8") as out:out.write(token)
+        except FileExistsError:raise RuntimeError("Worker already running") from None
         yield
-    finally:lock.unlink(missing_ok=True)
+    finally:
+        if token and lock.exists() and lock.read_text(encoding="utf-8")==token:
+            lock.unlink()
+        guard.release()
+
+def stop_requested():
+    path=os.getenv("STUDIO_WORKER_STOP_FILE")
+    return bool(path and Path(path).is_file())
 
 def append_log(slot,event):
     # Retain last 500 events for dashboard; append-only records in JSONL file for audit.
@@ -100,7 +126,7 @@ def append_log(slot,event):
 
 def attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger):
     # A single account is dedicated to its strategy. Never alter another position/order.
-    if not target:return
+    if not target or stop_requested():return
     account=require_demo(mt,cfg)
     guard(mt,cfg,tick,info,account,ledger,time.time())
     if not (state.read_strict(slot,"control",{}) or {}).get("enabled"):return
@@ -142,7 +168,7 @@ def attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger):
         a=require_demo(mt,cfg);latest=mt.symbol_info_tick(cfg["symbol"])
         if not latest:raise RuntimeError("No tick")
         guard(mt,cfg,latest,info,a,ledger,time.time())
-        if not (state.read_strict(slot,"control",{}) or {}).get("enabled"):raise RuntimeError("Paused before send")
+        if stop_requested() or not (state.read_strict(slot,"control",{}) or {}).get("enabled"):raise RuntimeError("Paused before send")
         positions=mt.positions_get();orders=mt.orders_get()
         if positions is None or orders is None or positions or orders:raise RuntimeError("Position state changed; reconcile")
         live_price=latest.ask if target>0 else latest.bid
@@ -206,7 +232,8 @@ def run(slot,cfg,armed):
     initialized=False
     intents=IntentLedger();key=intents.account_key(cfg["server"],cfg["login"]);last_history=0;history=None;was_initialized=False
     try:
-        while True:
+        failures=0
+        while not stop_requested():
             snap={"heartbeat":time.time(),"storage_id":state.storage_id(),"runtime_mode":"WINDOWS_MT5_DEMO","connected":False,"state":"OFFLINE","armed":armed,"symbol":cfg["symbol"],"timeframe":cfg["timeframe"],"source":"mt5_demo"}
             try:
                 if not initialized:
@@ -270,7 +297,11 @@ def run(slot,cfg,armed):
                     if initialized:mt.shutdown()
                     initialized=False;was_initialized=False
             snap["heartbeat"]=time.time();state.write(slot,"status",snap)
-            time.sleep(2)
+            failures=0 if snap.get("connected") else failures+1
+            delay=(2,5,10,30)[min(max(failures-1,0),3)] if failures else 2
+            for _ in range(delay):
+                if stop_requested():break
+                time.sleep(1)
     finally:
         state.command(slot,False)
         state.write(slot,"status",{"heartbeat":time.time(),"storage_id":state.storage_id(),"runtime_mode":"WINDOWS_MT5_DEMO","connected":False,"state":"OFFLINE"})
