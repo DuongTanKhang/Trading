@@ -7,6 +7,7 @@ import argparse,json,math,time,sys,os
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
+from contextlib import contextmanager
 from .advanced import IDS,analyze
 from .strategies import validate_params
 from .data import Candle
@@ -53,8 +54,42 @@ def verify_config(c):
         v=c.get(k,default)
         if isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or not lo<=v<=hi or k=="max_daily_entries" and int(v)!=v:raise ValueError(f"Invalid {k}")
     if c["fill_mode"] not in ("FOK","IOC","RETURN"):raise ValueError("Select broker-supported fill mode")
-    if not c["terminal_path"] or not str(c["login"]).isdigit() or int(c["login"])<=0 or not c["server"]:raise ValueError("Configure dedicated terminal, demo login, server")
+    if not c["terminal_path"] or not str(c["login"]).isdigit() or int(c["login"])<=0 or not c["server"] or "DEMO_SERVER_NAME" in c["server"]:raise ValueError("Configure dedicated terminal, demo login, server")
+    if not isinstance(c["symbol"],str) or not c["symbol"].strip():raise ValueError("Configure broker symbol")
     return c
+
+def instrument_settings(mt,cfg,info):
+    """Validate broker specifications without submitting an order."""
+    point=float(info.point);step=float(info.volume_step)
+    if not all(math.isfinite(x) and x>0 for x in (point,step,info.volume_min,info.volume_max)):
+        raise RuntimeError("Invalid broker instrument specification")
+    flags=int(info.filling_mode)
+    fill=cfg["fill_mode"]
+    supported=(bool(flags & 1) if fill=="FOK" else bool(flags & 2) if fill=="IOC"
+               else info.trade_exemode!=getattr(mt,"SYMBOL_TRADE_EXECUTION_MARKET",2))
+    volume=float(cfg["volume"])
+    volume_ok=info.volume_min<=volume<=info.volume_max and abs(volume/step-round(volume/step))<=1e-7
+    stops_ok=min(cfg["stop_points"],cfg["take_points"])>=max(info.trade_stops_level,1)
+    return {"point":point,"volume_step":step,"volume_min":float(info.volume_min),
+            "volume_max":float(info.volume_max),"trade_stops_level":int(info.trade_stops_level),
+            "fill_mode":fill,"fill_supported":supported,"volume_valid":volume_ok,"stops_valid":stops_ok}
+
+def verify_portable(mt,cfg):
+    terminal=mt.terminal_info()
+    expected=Path(cfg["terminal_path"]).resolve().parent
+    if not terminal or not getattr(terminal,"data_path",None) or Path(terminal.data_path).resolve()!=expected:
+        raise RuntimeError("Terminal must use its dedicated portable data folder")
+
+@contextmanager
+def worker_lock(slot):
+    if slot not in IDS:raise ValueError("Invalid slot")
+    lock=state.ROOT/f"{slot}.lock"
+    try:fd=os.open(lock,os.O_CREAT|os.O_EXCL|os.O_WRONLY)
+    except FileExistsError:raise RuntimeError("Worker already running or stale lock; verify process stopped before manual lock removal") from None
+    try:
+        with os.fdopen(fd,"w") as out:out.write(str(os.getpid()))
+        yield
+    finally:lock.unlink(missing_ok=True)
 
 def append_log(slot,event):
     # Retain last 500 events for dashboard; append-only records in JSONL file for audit.
@@ -172,18 +207,21 @@ def run(slot,cfg,armed):
     intents=IntentLedger();key=intents.account_key(cfg["server"],cfg["login"]);last_history=0;history=None;was_initialized=False
     try:
         while True:
-            snap={"heartbeat":time.time(),"connected":False,"state":"OFFLINE","armed":armed,"symbol":cfg["symbol"],"timeframe":cfg["timeframe"],"source":"mt5_demo"}
+            snap={"heartbeat":time.time(),"storage_id":state.storage_id(),"runtime_mode":"WINDOWS_MT5_DEMO","connected":False,"state":"OFFLINE","armed":armed,"symbol":cfg["symbol"],"timeframe":cfg["timeframe"],"source":"mt5_demo"}
             try:
                 if not initialized:
                     initialized=bool(mt.initialize(path=cfg["terminal_path"],timeout=10000,portable=True))
                     if not initialized:raise RuntimeError("MT5 initialization failed")
+                    verify_portable(mt,cfg)
                 account=require_demo(mt,cfg)
+                snap.update(demo_verified=True,account_key=key,login_key=intents.account_key("",cfg["login"]))
                 if not was_initialized:
                     was_initialized=True
                     if reconcile(mt,slot,cfg,intents):state.command(slot,False)
                 if not mt.symbol_select(cfg["symbol"],True):raise RuntimeError("Symbol unavailable")
                 info=mt.symbol_info(cfg["symbol"]);tick=mt.symbol_info_tick(cfg["symbol"])
                 if not info or not tick:raise RuntimeError("No instrument/tick")
+                instrument=instrument_settings(mt,cfg,info)
                 bars=bars_from_mt(mt,cfg["symbol"],tf,300,info)
                 p=validate_params(slot,cfg.get("params",{}));signals,events=analyze(bars,slot,p)
                 pos=mt.positions_get()
@@ -199,15 +237,23 @@ def run(slot,cfg,armed):
                     state.command(slot,False);requested=False
                 if time.monotonic()-last_history>=30:
                     history=broker_history(mt,cfg);last_history=time.monotonic()
+                trade_ready=False
+                try:
+                    guard(mt,cfg,tick,info,account,ledger,time.time())
+                    trade_ready=all(instrument[k] for k in ("fill_supported","volume_valid","stops_valid"))
+                except RuntimeError:
+                    pass
                 snap.update(connected=True,state="RUNNING" if armed and requested else "PAUSED" if armed else "READ_ONLY",
                     account_alias=f"Demo {IDS.index(slot)+1:02}",equity=float(account.equity),balance=float(account.balance),
                     currency=account.currency,drawdown_pct=round(100*(ledger["peak"]-account.equity)/max(ledger["peak"],1),2),
-                    bid=float(tick.bid),ask=float(tick.ask),spread_points=round((tick.ask-tick.bid)/info.point,2),tick_time=utc(tick.time),tick_age_sec=round(time.time()-tick.time_msc/1000,2),
+                    bid=float(tick.bid),ask=float(tick.ask),spread_points=round((tick.ask-tick.bid)/info.point,2),tick_time=utc(tick.time),tick_epoch=tick.time_msc/1000,tick_max_age_sec=cfg["max_tick_age_sec"],instrument=instrument,trade_ready=trade_ready,
                     candles=[asdict(b) for b in bars[-100:]],events=[asdict(e) for e in events[-30:]],target=signals[-1],
                     positions=len(pos),floating_pnl=float(account.profit),last_bar=bars[-1].time,history=history,reconciliation_required=outstanding,
                     risk={"max_drawdown_pct":cfg["max_drawdown_pct"],"max_loss_pct":cfg["max_loss_pct"],"max_daily_loss_pct":cfg.get("max_daily_loss_pct",2),"max_daily_entries":cfg.get("max_daily_entries",5),"day_start_equity":ledger.get("day_start_equity")})
                 if armed and requested:
                     guard(mt,cfg,tick,info,account,ledger,time.time())
+                    if not all(instrument[k] for k in ("fill_supported","volume_valid","stops_valid")):
+                        raise RuntimeError("Broker instrument settings do not match configuration")
                     # Only fresh signal transitions, not stale state repeated after reconnect.
                     if signals[-1]!=signals[-2] and signals[-1]:
                         interval={"M5":300,"M15":900,"M30":1800,"H1":3600,"H4":14400}[cfg["timeframe"]]
@@ -227,20 +273,22 @@ def run(slot,cfg,armed):
             time.sleep(2)
     finally:
         state.command(slot,False)
-        state.write(slot,"status",{"heartbeat":time.time(),"connected":False,"state":"OFFLINE"})
+        state.write(slot,"status",{"heartbeat":time.time(),"storage_id":state.storage_id(),"runtime_mode":"WINDOWS_MT5_DEMO","connected":False,"state":"OFFLINE"})
         if initialized:mt.shutdown()
 
 def main():
+    if os.name!="nt" or os.getenv("STUDIO_RUNTIME_MODE")!="WINDOWS_MT5_DEMO":
+        raise SystemExit("MT5 workers require native Windows demo runtime; use scripts/run-windows.ps1")
     ap=argparse.ArgumentParser();ap.add_argument("--slot",required=True,choices=IDS);ap.add_argument("--config",required=True);ap.add_argument("--arm-demo",action="store_true")
     args=ap.parse_args();all_cfg=json.loads(Path(args.config).read_text(encoding="utf-8"))
     entries=[verify_config(all_cfg[k]) for k in IDS]
-    if len({str(Path(c["terminal_path"]).resolve()).casefold() for c in entries})!=4 or len({(str(c["login"]),c["server"]) for c in entries})!=4:
+    paths=[Path(c["terminal_path"]).resolve() for c in entries]
+    if any(p.name.lower()!="terminal64.exe" or not p.is_file() for p in paths):
+        raise SystemExit("Four existing terminal64.exe installations required")
+    if len({str(p.parent).casefold() for p in paths})!=4 or len({int(c["login"]) for c in entries})!=4:
         raise SystemExit("Four distinct terminal installations and demo identities required")
-    lock=state.ROOT/f"{args.slot}.lock"
-    try: fd=os.open(lock,os.O_CREAT|os.O_EXCL|os.O_WRONLY)
-    except FileExistsError:raise SystemExit("Worker already running or stale lock; verify process stopped before manual lock removal")
     try:
-        os.write(fd,str(os.getpid()).encode());os.close(fd)
-        run(args.slot,all_cfg[args.slot],args.arm_demo)
-    finally:lock.unlink(missing_ok=True)
+        with worker_lock(args.slot):
+            run(args.slot,all_cfg[args.slot],args.arm_demo)
+    except RuntimeError as e:raise SystemExit(str(e)) from None
 if __name__=="__main__":main()

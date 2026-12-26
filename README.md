@@ -1,67 +1,102 @@
-# Trading — Forex Trading Studio v0.3 — DEMO ONLY
+# Forex Trading Studio v0.3
 
-Bản nâng cấp backend từ ZIP v0.2. Đọc docs/BACKEND_V03.md để biết API và quy trình nghiệm thu mới. Đây là source project nghiên cứu và kiểm thử demo, **không hỗ trợ tài khoản tiền thật**, chưa phải bot thương mại đã xác nhận lợi nhuận. Không dùng trên tài khoản thật. Không public API ra Internet.
+Command Center gồm bốn biểu đồ Wyckoff, SMC, Elliott Wave và Hybrid. Dự án hỗ trợ nghiên cứu, backtest, walk-forward và MT5 **demo trên Windows**. Không hỗ trợ tài khoản tiền thật. Các chiến lược là mô hình quy tắc định lượng để nghiên cứu, chưa xác nhận lợi nhuận. Không đưa API ra Internet.
 
-## 1. Có gì mới
-- Command Center bốn khung chart: Wyckoff, SMC, Elliott Wave, Hybrid.
-- Mỗi phương pháp có engine độc lập, tín hiệu chỉ dùng nến đã đóng. Hybrid là đồng thuận 2/3 không có phiếu ngược, không cộng lợi nhuận của ba bot.
-- Backtest riêng hoặc chạy cả bốn cùng dữ liệu/holdout, vốn và phí giả định; lưu lại lịch sử, xuất CSV.
-- Chế độ MT5 Demo: dự kiến 4 terminal Windows riêng và 4 account demo khác nhau, mỗi worker chạy riêng; đọc nến/giá/spread/account, hiện trạng thái trên dashboard, ghi journal. Worker mặc định read-only, phải bật cờ cục bộ và Start trên dashboard mới cho phép gửi yêu cầu demo.
-- Risk guard: đúng account demo + login + server, dữ liệu mới, spread, margin, drawdown, stop/take, giới hạn lot, ước tính khoản lỗ tại stop (không bao gồm gap/phí/trượt giá), một vị thế tối đa mỗi tài khoản chuyên dụng, chặn trường hợp trạng thái broker không chắc chắn.
-- Không gửi lệnh thật. Không hỗ trợ chuyển account qua API. Không tự retry lệnh mơ hồ. Không tự chạy lại sau restart.
+## Hai chế độ chạy
 
-**Giới hạn quan trọng:** các phương pháp đang là bộ quy tắc định lượng MVP để nghiên cứu, không phải bản tái hiện đầy đủ cách phân tích chủ quan của Wyckoff/ICT/Elliott. API, unit tests, frontend build và Docker Compose đã được kiểm tra cục bộ trên Windows; MT5 thật, live feed và gửi lệnh broker chưa được chạy. Bản này chưa bảo đảm khớp lệnh demo và không hứa lợi nhuận. Đọc docs/CODEX_PROMPT.md trước khi bật demo.
+### Docker Research Mode
 
-## 2. Chạy app trên Windows, chưa cần MT5
-Giải nén ZIP vào thư mục riêng (không nhập chung với GEME). Giữ PowerShell mở ở thư mục forex-studio. Cần Python 3.12 64-bit và Node.js phù hợp Next.js.
+Từ thư mục dự án, với các tiến trình Windows đã dừng
 
-PowerShell 1:
+```powershell
+docker compose -f compose.yaml up -d --build
+```
+
+Mở http://localhost:3000. PostgreSQL, FastAPI và Next.js chạy trong Docker. Chế độ này chỉ dùng nghiên cứu và backtest. Start MT5 bị từ chối. Dữ liệu synthetic được ghi nhãn rõ trong Historical research. Có thể nhập CSV MT5 ở Market Data với múi giờ, point và cơ sở giá phù hợp.
+
+### Windows MT5 Demo Mode
+
+PostgreSQL chạy trong Docker. API, giao diện và bốn worker chạy trực tiếp trên Windows, cùng sử dụng thư mục `backend/data/demo`. Không chia sẻ SQLite WAL qua bind mount Docker Desktop. Giữ nguyên project Compose và volume `forex_db`.
+
+Từ thư mục dự án
+
+```powershell
+docker compose stop api web
+docker compose -f compose.yaml -f compose.windows.yaml up -d postgres
+docker compose -f compose.yaml -f compose.windows.yaml exec -T postgres pg_isready -U studio -d forex_studio
+```
+
+Không dùng `docker compose down -v`. Port PostgreSQL 55432 chỉ bind vào 127.0.0.1. Nếu chuyển từ một cài đặt khác, hãy dùng đúng tên project và volume hiện có.
+
+Cài Python 3.12 64-bit và Node.js, sau đó chạy
+
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r backend\requirements-windows.txt
-cd backend
-..\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-```
-PowerShell 2 từ thư mục forex-studio:
-```powershell
-cd frontend
+Set-Location frontend
 npm ci
-npm run dev
+Set-Location ..
 ```
-Mở http://localhost:3000. Nếu GEME dùng port 3000, chạy `npx next dev --hostname 127.0.0.1 --port 3100` và mở http://localhost:3100. Backend mặc định 8000. Không dùng uvicorn --host 0.0.0.0 / không mở firewall.
 
-Tab Command Center → Historical research → chọn synthetic dataset → Run all 4. Dữ liệu synthetic được ghi rõ; kết quả không phải backtest thị trường thật. Dùng Market Data nhập CSV MT5 đúng múi giờ (API v0.3 hỗ trợ tick_volume, quy đổi spread points nếu khai point; dùng đúng bid/mid ở Command Center), rồi chạy holdout trên cùng dữ liệu. Ở Backtesting Lab chọn từng chiến lược để cấu hình tham số và xuất CSV. Bản demo trên MT5 cần nguồn lịch sử đủ dài, không dùng synthetic.
+Tạo `.env.windows` từ `.env.windows.example` nếu chưa có. Điền mật khẩu PostgreSQL **hiện có**, đã mã hóa URL, trong kết nối tới 127.0.0.1:55432. Không in URL ra log hoặc đưa lên Git. File này không chứa mật khẩu MT5.
 
-## 3. Chuẩn bị 4 demo terminal riêng
-Dùng 4 demo account cùng broker/mã/loại tài khoản/vốn ban đầu/đòn bẩy để so sánh; tạo 4 cài đặt terminal độc lập, ví dụ C:\MT5-Demo-01 ... 04, chạy portable; đăng nhập qua UI MT5 từng terminal bằng tài khoản demo. Không cung cấp mật khẩu trong chat, .env, JSON hay Git. Không đăng nhập hoặc chuyển sang tài khoản thật trong bất cứ terminal dành riêng nào. Terminal phải có vị trí dữ liệu riêng, kiểm tra bằng Open Data Folder.
-- Copy `mt5/demo.config.v0.3.example.json` thành `mt5/demo.config.json`; nhập đúng 4 terminal_path, 4 login demo, server, symbol thực (broker có thể có hậu tố), timeframe. Chọn fill_mode theo symbol/broker. Các giá trị lot/spread/stops/risk trong example chỉ là dữ liệu cấu hình mẫu, phải xác minh trên demo trước khi sử dụng. Login 0 không hợp lệ và phải đổi.
-- Khởi động trước ở chế độ read-only, **không có --arm-demo**. PowerShell 3–6, mỗi cửa sổ chạy một slot. Từ thư mục forex-studio:
+### Chuẩn bị MT5
+
+Tạo bốn bản cài MT5 portable ở bốn thư mục riêng. Mỗi terminal cần một tài khoản **demo** riêng, đăng nhập trực tiếp qua giao diện MT5. Kiểm tra Open Data Folder trỏ về thư mục cài đặt tương ứng. Không đăng nhập tài khoản thật vào các terminal này.
+
+Sao chép `mt5/demo.config.v0.3.example.json` thành `mt5/demo.config.json` nếu chưa có. Điền bốn đường dẫn `terminal64.exe`, login demo, server, symbol đúng hậu tố và timeframe. Xác minh point, volume step, giới hạn lot, fill mode, stop level và các giới hạn risk theo broker. Giá trị trong ví dụ cần được kiểm tra trước khi dùng. Không lưu mật khẩu MT5 trong file hay Git.
+
+Chạy sáu cửa sổ PowerShell riêng từ thư mục dự án
+
 ```powershell
-cd backend
-..\.venv\Scripts\python.exe -m app.demo_worker --slot wyckoff --config ..\mt5\demo.config.json
+.\scripts\run-windows.ps1 -Role api
+.\scripts\run-windows.ps1 -Role web
+.\scripts\run-windows.ps1 -Role wyckoff
+.\scripts\run-windows.ps1 -Role smc
+.\scripts\run-windows.ps1 -Role elliott
+.\scripts\run-windows.ps1 -Role hybrid
 ```
-Lặp lại với `smc`, `elliott`, `hybrid`. Không chạy 2 worker cùng slot. Worker dùng account đã đăng nhập trong terminal, không nhận password và không gọi login tự động. Nếu trạng thái BLOCKED, kiểm tra terminal/demo identity/quote history trước. Giữ backend và workers dùng cùng thư mục data/demo mặc định; không trộn Docker path và Windows path.
 
-Dashboard → MT5 Demo: 4 connections, last bar UTC, spread points, tick age, balance, equity, position count, annotations và trạng thái. Nếu 4 feed khác timestamp, hiện Not synchronized. Đồng bộ bar không đồng nghĩa khớp giá.
+Mở http://localhost:3100 → Command Center → MT5 Demo. Script luôn khởi động worker ở chế độ read-only. Kiểm tra bốn kết nối, storage khớp, heartbeat, thời gian tick UTC, bid/ask, spread và nến đã đóng. Khi thị trường đóng cửa, tick có thể cũ. Giao diện đánh dấu feed cũ và không cho Start.
 
-## 4. Forward test demo có điều kiện
-Chỉ sau khi Codex thực hiện checklist ở docs/CODEX_PROMPT.md trên Windows (kiểm tra tất cả 4 account, risk guard, đơn vị point, stop levels, fill mode, order_check, reconcile). Không có terminal demo trong môi trường build cloud nên đường gửi lệnh chưa chạy thật.
-- Dừng worker read-only Ctrl+C, xác minh không còn tiến trình/position ngoài mong muốn. Nếu có lock cũ, kiểm tra chắc chắn không còn process trước khi bỏ data/demo/<slot>.lock.
-- Mỗi worker cần cờ `--arm-demo` khi khởi động; ngay cả có cờ này worker vẫn mặc định Pause. Chỉ người vận hành tự chọn Start từng bot (hoặc Start all demo trong dashboard). Cấm bật giao dịch tự động khi chưa nghiệm thu Windows.
-- Bot chỉ thử lệnh demo trên chuyển đổi tín hiệu mới trong 30 giây sau khi nến đóng, với giá bid/ask của broker và SL/TP theo cấu hình. Chỉ mở khi cả tài khoản không có vị thế/lệnh chờ. Lệnh hiện ở MT5 demo. Bản v0.3 thoát bằng SL/TP broker; **không tự đóng/đảo chiều theo tín hiệu**. Command Center chạy bracket_v1 theo cùng nguyên tắc trigger/SL/TP, còn Backtesting Lab legacy vẫn dùng target-state. Bracket OHLC không mô phỏng chính xác tài khoản leverage, margin, phí broker hay tick khớp, nên không coi là parity hoàn toàn.
-- Pause/Stop chặn lệnh mới, không đóng vị thế hiện có; SL/TP broker vẫn hoạt động. Ctrl+C tắt worker và chặn yêu cầu mới; kiểm tra vị thế bằng MT5. Không hiểu Pause là đóng tất cả.
-- Kết quả không chắc chắn/partial fill sẽ lock slot, không thử lại. Kiểm tra MT5 history/positions và audit tại backend/data/demo/<slot>.audit.jsonl; không xóa ledger để né risk. Đối chiếu bằng SQLite intents (RESERVED/SENDING/UNKNOWN/FILLED/RECONCILED), không retry. Hệ thống chỉ tự xác nhận khi tìm thấy đúng comment, magic, symbol và toàn bộ volume duy nhất trong deal history; còn lại giữ khóa. Tài khoản/terminal mismatch làm bot dừng. Dừng cả 4 nếu không đồng nhất hoặc feed stale. Không dùng account có lệnh thủ công khác.
+### Bật demo có điều kiện
 
-## 5. Linux / macOS / Docker nghiên cứu
-Chỉ dành cho API, giao diện nghiên cứu và backtest. `docker compose up -d --build` khởi động API, PostgreSQL và giao diện. Cục bộ đã kiểm tra build và health; cổng được bind vào 127.0.0.1. MetaTrader5 Python bridge phải chạy Windows ngoài Docker.
-MT5 native export: Market Watch → Symbols → Bars → Request → Export. ExportDemoHistory.mq5 vẫn là tùy chọn đọc-only, chưa compile.
+Chỉ sau khi người vận hành xác minh đủ bốn tài khoản demo độc lập, thông số broker, risk guard, order_check, SL/TP và đối chiếu intent, mới cân nhắc dừng worker read-only rồi khởi động thủ công với `--arm-demo`. Đặt cùng `STUDIO_STATE_DIR` và `STUDIO_RUNTIME_MODE` như script. Worker vẫn khởi động ở Pause. Start trên dashboard chỉ được phép khi API kiểm tra đủ điều kiện. Start All yêu cầu bốn tài khoản độc lập, cùng symbol, timeframe và nến đóng.
 
-## 6. File guide
-- backend/app/advanced.py — 4 engine nghiên cứu có causal confirmation
-- backend/app/strategies.py, backtest.py — engine trước đó và registry; lịch sử/chi phí
-- backend/app/demo_worker.py — demo worker adapter, chỉ Windows với MetaTrader5
-- backend/app/demo_state.py — IPC state, pause control, journal; chỉ local
-- frontend/app/command-center.tsx — 4 chart, controls, comparison, account status
-- docs/CODEX_BACKEND_V03.md — prompt mới để nghiệm thu backend; docs/CODEX_PROMPT.md — kế hoạch v0.2 (lịch sử)
-- docs/TEST_RESULTS.md — kết quả đã xác minh, không giả lập kết nối demo
+Ví dụ cho một slot, chỉ thực hiện sau nghiệm thu trên
 
+```powershell
+$Root = (Resolve-Path .).Path
+$env:STUDIO_STATE_DIR = Join-Path $Root "backend\data\demo"
+$env:STUDIO_RUNTIME_MODE = "WINDOWS_MT5_DEMO"
+Set-Location (Join-Path $Root "backend")
+& (Join-Path $Root ".venv\Scripts\python.exe") -m app.demo_worker --slot wyckoff --config (Join-Path $Root "mt5\demo.config.json") --arm-demo
+```
+
+Lặp lại trong cửa sổ riêng cho từng slot đã xác minh.
+
+Pause chặn yêu cầu mới, không đóng vị thế đang tồn tại. SL/TP đã đặt tại broker vẫn hoạt động. Nếu kết quả gửi chưa rõ, slot bị khóa để đối chiếu SQLite intents với lịch sử broker. Không xóa ledger, intents hoặc journal để mở khóa. Nếu có lock cũ, xác minh tiến trình đã dừng trước khi xử lý. Không tự gửi lệnh khi nghiệm thu kết nối.
+
+Tuổi tick bao gồm thời gian thị trường không có tick. Tuổi phản hồi API → UI được ước tính bằng đồng hồ máy và phụ thuộc đồng bộ đồng hồ.
+
+## Kiểm thử
+
+```powershell
+Set-Location backend
+..\.venv\Scripts\python.exe -m unittest discover -s tests
+Set-Location ..\frontend
+npm run typecheck
+npm run build
+Set-Location ..
+```
+
+Xem `docs/TEST_RESULTS.md` cho kết quả thực tế và các mục chưa xác minh với broker. API chẩn đoán gồm `/api/demo/runtime`, `/api/demo/status` và `/health`.
+
+## Kiến trúc
+
+- `backend/app/advanced.py` và `strategies.py` chứa các chiến lược.
+- `backend/app/bracket.py` và `backtest.py` xử lý mô phỏng lịch sử. OHLC không xác định thứ tự tick thực tế, phí hay trượt giá của broker.
+- `backend/app/demo_worker.py` kết nối MT5 trên Windows, kiểm tra demo và risk trước mọi yêu cầu.
+- `backend/app/demo_state.py` quản lý IPC atomic và heartbeat. `demo_ledger.py` lưu intent bền vững.
+- `frontend/app/command-center.tsx` hiển thị bốn biểu đồ và trạng thái worker.
+- `docs/BACKEND_V03.md` mô tả API và mô hình nghiên cứu.

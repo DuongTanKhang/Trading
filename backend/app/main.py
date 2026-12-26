@@ -1,5 +1,8 @@
 from contextlib import asynccontextmanager
 import asyncio
+import os
+import re
+import time
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -15,8 +18,8 @@ async def lifespan(app):
     db.init()
     yield
 
-app=FastAPI(title="Forex Trading Studio – research only",version="0.3.0",lifespan=lifespan)
-app.add_middleware(CORSMiddleware,allow_origins=["http://localhost:3000","http://127.0.0.1:3000"],allow_methods=["GET","POST"],allow_headers=["Content-Type"],allow_credentials=False)
+app=FastAPI(title="Forex Trading Studio – demo only",version="0.3.0",lifespan=lifespan)
+app.add_middleware(CORSMiddleware,allow_origins=["http://localhost:3000","http://127.0.0.1:3000","http://localhost:3100","http://127.0.0.1:3100"],allow_methods=["GET","POST"],allow_headers=["Content-Type","X-Studio-Control"],allow_credentials=False)
 @app.middleware("http")
 async def size_limit(request:Request,call_next):
     length=request.headers.get("content-length")
@@ -38,7 +41,7 @@ def health():
     try:
         with db.engine.connect() as c:c.execute(text("SELECT 1"))
     except Exception:raise HTTPException(503,"Database unavailable.") from None
-    return {"status":"ok","mode":"RESEARCH_ONLY","live_execution":False,"database":"postgresql" if db.URL.startswith("postgresql") else "sqlite"}
+    return {"status":"ok","mode":"WINDOWS_MT5_DEMO" if demo_control_enabled() else "RESEARCH_ONLY","live_execution":False,"database":"postgresql" if db.URL.startswith("postgresql") else "sqlite"}
 @app.get("/api/datasets")
 def dataset_list():return db.dataset_list()
 @app.get("/api/datasets/{dataset_id}")
@@ -75,7 +78,7 @@ async def status(ws:WebSocket):
     await ws.accept()
     try:
         while True:
-            await ws.send_json({"mode":"RESEARCH_ONLY","connected":True,"live_execution":False})
+            await ws.send_json({"mode":"WINDOWS_MT5_DEMO" if demo_control_enabled() else "RESEARCH_ONLY","connected":True,"live_execution":False})
             await asyncio.sleep(5)
     except (WebSocketDisconnect,RuntimeError):
         return
@@ -84,6 +87,16 @@ from .advanced import IDS, analyze
 from .strategies import validate_params
 from . import demo_state
 from dataclasses import asdict
+from datetime import datetime, timezone
+
+def demo_control_enabled():
+    return os.name == "nt" and os.getenv("STUDIO_RUNTIME_MODE") == "WINDOWS_MT5_DEMO"
+
+@app.get("/api/demo/runtime")
+def demo_runtime():
+    return {"runtime_mode":"WINDOWS_MT5_DEMO" if demo_control_enabled() else "RESEARCH_ONLY",
+            "storage_id":demo_state.storage_id(),"demo_control_enabled":demo_control_enabled(),
+            "real_account_enabled":False}
 
 @app.get("/api/research/annotations/{dataset_id}")
 def annotations(dataset_id:str):
@@ -103,8 +116,40 @@ def compare(cfg:BacktestConfig):
 
 @app.get("/api/demo/status")
 def demo_status():
-    panels=[demo_state.status(s) for s in IDS]
-    return {"mode":"DEMO_ONLY","panels":panels,"synchronized":all(p.get("connected") for p in panels) and len({(p.get("symbol"),p.get("timeframe"),p.get("last_bar")) for p in panels})==1}
+    views=[demo_state.status(s,include_private=True) for s in IDS]
+    synced=aligned(views)
+    ready=[demo_control_enabled() and can_start(v) for v in views]
+    panels=[{**{k:x for k,x in v.items() if k not in ("_account_key","_login_key")},"start_ready":r} for v,r in zip(views,ready)]
+    return {"mode":"DEMO_ONLY","server_time":time.time(),"panels":panels,"synchronized":synced,
+            "start_all_ready":all(ready) and synced and independent(views)}
+
+def independent(views):
+    return len({v["_account_key"] for v in views})==4 and len({v["_login_key"] for v in views})==4
+
+def valid_market(v):
+    symbol=v.get("symbol")
+    timeframe=v.get("timeframe")
+    last=v.get("last_bar")
+    seconds={"M5":300,"M15":900,"M30":1800,"H1":3600,"H4":14400}
+    if not isinstance(symbol,str) or not symbol.strip() or len(symbol)>64 or not isinstance(timeframe,str) or timeframe not in seconds or not isinstance(last,str):
+        return False
+    try:
+        opened=datetime.fromisoformat(last.replace("Z","+00:00"))
+        return opened.tzinfo is not None and opened.utcoffset().total_seconds()==0 and opened.timestamp()+seconds[timeframe]<=datetime.now(timezone.utc).timestamp()
+    except (ValueError,OverflowError,OSError):
+        return False
+
+def can_start(v):
+    return bool(v.get("connected") and v.get("storage_match") and v.get("demo_verified")
+                and v.get("source")=="mt5_demo" and v.get("runtime_mode")=="WINDOWS_MT5_DEMO"
+                and v.get("armed") and v.get("state")=="PAUSED" and v.get("tick_fresh")
+                and v.get("trade_ready") and v.get("reconciliation_required") is False
+                and not v.get("requested") and valid_market(v)
+                and all(isinstance(v.get(k),str) and re.fullmatch(r"[0-9a-f]{64}",v[k]) for k in ("_account_key","_login_key")))
+
+def aligned(views):
+    return bool(views and all(p.get("connected") and valid_market(p) for p in views)
+                and len({(p["symbol"],p["timeframe"],p["last_bar"]) for p in views})==1)
 
 class Control(BaseModel):
     model_config=ConfigDict(extra="forbid")
@@ -119,12 +164,24 @@ def control(slot:str,body:Control,request:Request):
     if slot not in (*IDS,"all"):raise HTTPException(404,"Unknown slot")
     slots=IDS if slot=="all" else (slot,)
     if body.enabled:
-        views=[demo_state.status(s) for s in slots]
-        if any(not (v.get("connected") and v.get("armed") and v.get("state")=="PAUSED") or v.get("reconciliation_required") or not 0<=v.get("tick_age_sec",1e9)<=30 for v in views):
-            raise HTTPException(409,"Workers must be connected, armed, fresh, paused and reconciled")
-        if slot=="all" and len({(v.get("symbol"),v.get("timeframe"),v.get("last_bar")) for v in views})!=1:
-            raise HTTPException(409,"All workers must have aligned bars")
-    return [demo_state.command(s,body.enabled) for s in slots]
+        if not demo_control_enabled():
+            raise HTTPException(403,"MT5 demo requires native Windows runtime")
+        views=[demo_state.status(s,include_private=True) for s in slots]
+        if not all(can_start(v) for v in views):
+            raise HTTPException(409,"Workers must be connected, matched, armed, fresh, paused and reconciled")
+        if slot=="all":
+            if not independent(views):
+                raise HTTPException(409,"Four independent demo accounts required")
+            if not aligned(views):
+                raise HTTPException(409,"All workers must have aligned bars")
+    try:
+        return [demo_state.command(s,body.enabled) for s in slots]
+    except (RuntimeError,OSError):
+        if body.enabled:
+            for s in slots:
+                try:demo_state.command(s,False)
+                except OSError:pass
+        raise HTTPException(409,"Local control state could not be updated") from None
 
 @app.get("/api/demo/{slot}/journal")
 def demo_journal(slot:str):

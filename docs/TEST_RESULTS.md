@@ -1,4 +1,29 @@
 # v0.3 verification
+
+## Windows MT5 runtime separation
+
+| Kiểm tra | Kết quả |
+| --- | --- |
+| Backend regression và test runtime trên Windows | PASS, 40/40 |
+| Storage ID, heartbeat, tick cũ, state lệch, atomic write, lock trùng | PASS bằng test tự động |
+| Runtime gate, Origin/header, bốn tài khoản độc lập, đồng bộ nến, reconciliation | PASS bằng test tự động |
+| MT5 read-only và bảo toàn ledger | PASS với MT5 giả lập, không gửi lệnh broker |
+| PowerShell parser và Compose config | PASS |
+| Frontend typecheck và production build | PASS |
+| Windows API và Next.js trên 8000/3100 | PASS qua HTTP, API báo 4 slot chưa kết nối |
+| Docker Research Mode | PASS, health và Next.js rewrite hoạt động, Start trả 403 |
+| PostgreSQL health và SQLAlchemy | PASS, 1 dataset và 5 backtest trước/sau đổi runtime |
+| SQLite có sẵn | PASS, SHA-256 không đổi |
+| Browser smoke trên localhost:3100 | NOT TESTED, trình duyệt từ chối quyền truy cập |
+| Độ trễ feed broker và API → UI với phiên MT5 thực | NOT TESTED, chưa có feed broker; UI hiển thị tuổi tick và tuổi phản hồi ước tính theo đồng hồ |
+| Bốn terminal MT5 và feed broker thực | NOT TESTED, chưa có cấu hình tài khoản demo hợp lệ |
+| order_check, SL/TP và reconciliation với broker thực | NOT TESTED, không gửi lệnh broker |
+
+Đã sao lưu PostgreSQL dạng custom dump vào thư mục work bên ngoài repository trước khi đổi runtime. File `.env.windows` cục bộ dùng credential PostgreSQL hiện có. Bản `mt5/demo.config.json` mới được sao chép từ ví dụ khi chưa có, vẫn cần người vận hành điền tài khoản demo. Các file này được Git bỏ qua.
+
+Nguyên nhân là API trong Docker và worker Windows đọc hai filesystem khác nhau. Docker chỉ phục vụ nghiên cứu. API và worker Windows dùng chung đường dẫn tuyệt đối, kiểm tra định danh storage và heartbeat. Start bị chặn khi thiếu điều kiện. Worker khởi động read-only và Pause.
+
+Để chạy hai chế độ, xem phần **Hai chế độ chạy** trong README. Không chạy `down -v` và không xóa ledger để xử lý lỗi.
 - Backend: 30/30 unittest tests passed with isolated SQLite and simulated broker object. Original tests plus causal prefix/mirror impulse, delayed pivot, MT5 tick-volume/spread importer, bracket gap/SL+TP ordering/fees/short/risk/holdout, four-strategy compare, disjoint walk-forward, durable intent uniqueness, real-account rejection, daily loss, simulated demo response/reconciliation/no duplicate and denied/unarmed control.
 - Frontend v0.3 typecheck and production build verified; historical comparison points to bracket API. See final smoke note below.
 - No actual MT5 connection or broker request. Windows terminal package, four accounts, broker execution/reconciliation against actual history, long-running risk and strategy correctness on real OHLC/ticks remain unverified. Mock broker test is not a live demo test.

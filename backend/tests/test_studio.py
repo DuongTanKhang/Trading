@@ -90,7 +90,10 @@ class TestCommandCenter(unittest.TestCase):
             self.assertEqual(len(api.get("/api/demo/status").json()["panels"]),4)
             self.assertEqual(api.post("/api/demo/all/control",json={"enabled":True}).status_code,403)
             headers={"origin":"http://localhost:3000","X-Studio-Control":"local-demo"}
-            self.assertEqual(api.post("/api/demo/all/control",json={"enabled":True},headers=headers).status_code,409)
+            with patch("app.main.demo_control_enabled",return_value=False):
+                self.assertEqual(api.post("/api/demo/all/control",json={"enabled":True},headers=headers).status_code,403)
+            with patch("app.main.demo_control_enabled",return_value=True):
+                self.assertEqual(api.post("/api/demo/all/control",json={"enabled":True},headers=headers).status_code,409)
             self.assertEqual(api.post("/api/demo/all/control",json={"enabled":False},headers=headers).status_code,200)
 
 class TestV3Api(unittest.TestCase):
