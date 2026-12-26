@@ -12,6 +12,7 @@ from launcher_core import ROOT, SLOTS, Supervisor, read_json, request_stop, reco
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--stop", action="store_true")
+    parser.add_argument("--headless", action="store_true", help="Run the managed supervisor without the desktop window")
     args = parser.parse_args()
     if args.stop:
         try:
@@ -21,8 +22,20 @@ def main():
             return 1
         return 0
 
+    if args.headless:
+        import signal
+        supervisor = Supervisor(notify=lambda phase, detail: print(phase, detail, flush=True))
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda *_: supervisor.stop_event.set())
+        try:
+            supervisor.start(open_dashboard=False)
+        except Exception as exc:
+            print(str(exc) if isinstance(exc, RuntimeError) else "Startup failed; inspect launcher logs", flush=True)
+            return 1
+        return 0
+
     import tkinter as tk
-    from tkinter import ttk, messagebox
+    from tkinter import ttk, messagebox, filedialog
     home = ROOT / "backend" / "data" / "launcher"
     os.environ["STUDIO_STATE_DIR"] = str(ROOT / "backend" / "data" / "demo")
     root = tk.Tk()
@@ -101,8 +114,19 @@ def main():
     def dashboard():
         webbrowser.open("http://localhost:3100")
 
+    def register_terminal():
+        from app.account_manager import AccountStore
+        filename=filedialog.askopenfilename(parent=root,title="Register a local portable MT5 terminal",
+                                            filetypes=[("MT5 terminal","terminal64.exe")])
+        if not filename:return
+        try:
+            AccountStore(ROOT/"backend"/"data"/"demo").register_terminal(filename)
+            messagebox.showinfo("MT5 terminal","Terminal registered. Add its demo account in the dashboard.")
+        except (OSError,ValueError,RuntimeError):
+            messagebox.showerror("MT5 terminal","Registration failed. Start Studio first and select a local terminal64.exe.")
+
     for text, fn in (("Start Studio", start), ("Open Dashboard", dashboard), ("Refresh Status", lambda: refresh()),
-                     ("View Logs", logs), ("Stop Studio", stop), ("Minimize", root.iconify)):
+                     ("Register MT5", register_terminal), ("View Logs", logs), ("Stop Studio", stop)):
         ttk.Button(bar, text=text, command=fn).pack(side="left", padx=2)
 
     def refresh():

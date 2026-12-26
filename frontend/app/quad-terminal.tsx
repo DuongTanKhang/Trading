@@ -1,7 +1,9 @@
 "use client";
-import {useCallback, useEffect, useMemo, useRef, useState} from "react";
+import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from "react";
 import type {PointerEvent as ReactPointerEvent} from "react";
-import {countdown,freshFeed} from "./quad-time";
+import {advanceFence,countdown,freshFeed} from "./quad-time";
+import AccountManager from "./account-manager";
+import type {SessionFence} from "./quad-time";
 const SLOTS = ["wyckoff","smc","elliott","hybrid"] as const;
 type Slot = typeof SLOTS[number];
 const NAMES:Record<Slot,string> = {wyckoff:"Wyckoff",smc:"Smart Money Concepts",elliott:"Elliott Wave",hybrid:"Hybrid"};
@@ -11,98 +13,170 @@ type Row = Record<string,unknown>;
 type Bar = {time:number;open:number;high:number;low:number;close:number;tick_volume:number;real_volume:number};
 type Event = {time:string;kind:string;price:number;detail:string;zone_low?:number|null;zone_high?:number|null};
 type Tick = {bid:number|null;ask:number|null;last:number|null;source_time_msc:number|null;received_at_msc:number|null};
-type ChartData = {type:string;slot:Slot;symbol:string;timeframe:string;generation:number;stream_id:string;sequence:number;
- chart_revision:number|null;closed_bar?:Bar;worker_published_at_ms?:number;digits:number;point:number;price_basis:string;max_tick_age_sec:number;worker_connected?:boolean;tick_fresh?:boolean;closed_bars:Bar[];forming_bar:Bar|null;
- tick:Tick|null;events:Event[];market_state:string;expected_bar_close_time_msc:number|null;published_at_ms:number};
+type ChartData = {type:string;slot:Slot;symbol:string;timeframe:string;generation:number;stream_id:string;stream_epoch:number;sequence:number;
+ chart_revision:number|null;closed_bar?:Bar;worker_published_at_ms?:number;api_published_at_ms?:number;client_received_ms?:number;client_received_perf?:number;new_tick?:boolean;digits:number;point:number;price_basis:string;max_tick_age_sec:number;worker_connected?:boolean;tick_fresh?:boolean;closed_bars:Bar[];forming_bar:Bar|null;
+ tick:Tick|null;events:Event[];market_state:string;time_basis?:string|null;expected_bar_close_time_msc:number|null;published_at_ms:number};
 type Selection = {generation:number;state:string;reason?:string|null;symbol?:string;timeframe?:string};
 type Heartbeat = {type:"heartbeat";slot:Slot;connected:boolean;tick_fresh:boolean;selection:Selection;published_at_ms:number};
 type SymbolInfo = {symbol:string;description:string;category:string;digits:number;trade_mode:number;visible:boolean};
-type Panel = {slot:string;connected:boolean;state:string;armed?:boolean;requested:boolean;start_ready:boolean;tick_fresh:boolean;
+export type Panel = {slot:string;storage_match:boolean;demo_verified?:boolean;terminal_process?:string;stream_id?:string;stream_epoch?:number;generation?:number;connection_state?:string;market_state?:string;strategy_state?:string;entry_allowed?:boolean;connected:boolean;state:string;armed?:boolean;requested:boolean;start_ready:boolean;tick_fresh:boolean;
  symbol?:string;timeframe?:string;currency?:string;balance?:number;equity?:number;floating_pnl?:number;drawdown_pct?:number;
  reason?:string;reconciliation_required?:boolean;account_details?:Row;positions_data?:Row[]|null;orders_data?:Row[]|null;
  history_data?:Row[]|null;strategy_history_data?:Row[]|null;risk?:Row;target?:number;last_bar?:string;trade_ready?:boolean};
 type StreamState = Partial<Record<Slot,ChartData>>;
-type Health = Partial<Record<Slot,{connected:boolean;tick_fresh:boolean;at:number;selection:Selection;server:number;perf:number}>>;
+type Health = Partial<Record<Slot,{connected:boolean;tick_fresh:boolean;at:number;selection:Selection;server:number;perf:number;stream_id?:string;stream_epoch:number;generation:number}>>;
+export type Status = {panels:Panel[];synchronized:boolean;start_all_ready:boolean};
 const fmt = (v:unknown,d=2) => typeof v==="number" && Number.isFinite(v) ? v.toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d}) : "—";
-async function api<T>(path:string, body?:unknown):Promise<T> {
- const r=await fetch("/backend"+path,{cache:"no-store",...(body===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json","X-Studio-Control":"local-demo"},body:JSON.stringify(body)})});
+async function api<T>(path:string, body?:unknown, signal?:AbortSignal):Promise<T> {
+ const r=await fetch("/backend"+path,{cache:"no-store",signal,...(body===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json","X-Studio-Control":"local-demo"},body:JSON.stringify(body)})});
  const data=await r.json(); if(!r.ok)throw Error(typeof data.detail==="string"?data.detail:"Request failed");return data as T;
 }
 
 function isSlot(s:string):s is Slot {return (SLOTS as readonly string[]).includes(s);}
 
-function mergeSnapshot(old:ChartData|undefined, next:ChartData):ChartData {
- if(old && old.stream_id===next.stream_id && (next.generation<old.generation || (next.generation===old.generation && next.sequence<old.sequence)))return old;
- return next;
-}
 
-function useMarketStream(){
+function useMarketStream(onPanel:(p:Panel)=>void,onSummary:(s:boolean,r:boolean)=>void){
  const [charts,setCharts]=useState<StreamState>({});
  const [health,setHealth]=useState<Health>({});
  const [transport,setTransport]=useState("Connecting");
  const latest=useRef<StreamState>({});
  useEffect(()=>{
-  let alive=true, streamOpen=false, fallback:ReturnType<typeof setTimeout>|undefined, source:EventSource|undefined, delay=1000;
+  let alive=true,open=false,timer:ReturnType<typeof setTimeout>|undefined,delay=1000;
+  const fences:Partial<Record<Slot,SessionFence>>={};
+  const requests:Partial<Record<Slot,AbortController>>={};
+  let fallback:AbortController|undefined;
+  const fence=(slot:Slot,epoch:number,stream:string|undefined,generation:number)=>{
+   const old=fences[slot],next=advanceFence(old,epoch,stream,generation);
+   if(!next)return false;
+   if(next!==old){
+    fences[slot]=next;requests[slot]?.abort();delete requests[slot];
+   }
+   return true;
+  };
+  const clearSlot=(slot:Slot)=>{
+   if(latest.current[slot]){const next={...latest.current};delete next[slot];latest.current=next;setCharts(next);}
+   requests[slot]?.abort();delete requests[slot];
+   setHealth(v=>{const next={...v};delete next[slot];return next;});
+  };
   const commit=(d:ChartData)=>{
-   const old=latest.current[d.slot]; const value=mergeSnapshot(old,d);
-   latest.current={...latest.current,[d.slot]:value};setCharts(latest.current);
+   if(!fence(d.slot,d.stream_epoch,d.stream_id,d.generation))return;
+   const old=latest.current[d.slot];
+   if(old&&old.stream_epoch===d.stream_epoch&&old.stream_id===d.stream_id&&
+      old.generation===d.generation&&old.sequence>d.sequence)return;
+   latest.current={...latest.current,[d.slot]:d};setCharts(latest.current);
   };
   const recover=async(slot:Slot)=>{
-   try {const d=await api<ChartData|null>("/api/demo/"+slot+"/chart");if(alive&&d){
-    commit(d);
-    const selection=await api<Selection>("/api/demo/"+slot+"/selection");
-    if(alive&&!streamOpen)setHealth(v=>({...v,[slot]:{connected:!!d.worker_connected,tick_fresh:!!d.tick_fresh,
-      at:performance.now(),selection,server:d.published_at_ms,perf:performance.now()}}));
-   }}catch{}
+   if(requests[slot])return;
+   const ctl=new AbortController();requests[slot]=ctl;
+   const version=fences[slot]?.version||0;
+   try{
+    const d=await api<ChartData|null>("/api/demo/"+slot+"/chart",undefined,ctl.signal);
+    if(alive&&!ctl.signal.aborted&&version===(fences[slot]?.version||0)&&d){
+     commit({...d,client_received_ms:Date.now(),client_received_perf:performance.now()});
+    }
+   }catch{}finally{if(requests[slot]===ctl)delete requests[slot];}
   };
   const poll=async()=>{
-   fallback=undefined;
-   await Promise.all(SLOTS.map(recover));
-   if(alive&&!streamOpen){fallback=setTimeout(poll,delay);delay=Math.min(15000,delay*2);}
+   timer=undefined;fallback?.abort();const ctl=new AbortController();fallback=ctl;
+   const versions=Object.fromEntries(SLOTS.map(s=>[s,fences[s]?.version||0]));
+   try{
+    const status=await api<Status>("/api/demo/status",undefined,ctl.signal);
+    if(alive&&!open&&!ctl.signal.aborted){
+     for(const p of status.panels)if(isSlot(p.slot)&&versions[p.slot]===(fences[p.slot]?.version||0)){
+      if(p.state==="SWITCH_PENDING"){clearSlot(p.slot);onPanel(p);}
+      else if(fence(p.slot,p.stream_epoch||0,p.stream_id,p.generation||0))onPanel(p);
+     }
+     onSummary(status.synchronized,status.start_all_ready);
+     await Promise.all(SLOTS.map(recover));
+    }
+   }catch{}
+   if(alive&&!open){timer=setTimeout(poll,delay);delay=Math.min(15000,delay*2);}
   };
-  if(typeof EventSource!=="undefined"){
-   source=new EventSource("/backend/api/demo/stream");
-   source.onopen=()=>{if(!alive)return;streamOpen=true;setTransport("SSE");delay=1000;if(fallback)clearTimeout(fallback);fallback=undefined;};
-   source.onerror=()=>{if(!alive)return;streamOpen=false;setTransport("Polling fallback");if(!fallback)fallback=setTimeout(poll,delay);};
-   source.onmessage=(message)=>{
-    if(!alive)return;
-    try{
-     const d=JSON.parse(message.data) as ChartData|Heartbeat;
-     if(!isSlot(d.slot))return;
-     if(d.type==="heartbeat"){
-      const h=d as Heartbeat;
-      setHealth(v=>({...v,[h.slot]:{connected:h.connected,tick_fresh:h.tick_fresh,at:performance.now(),
-       selection:h.selection,server:h.published_at_ms,perf:performance.now()}}));return;
-     }
-     const c=d as ChartData;
-     if(c.type==="snapshot"){commit(c);return;}
-     if(c.type==="tick"||c.type==="forming_bar"||c.type==="closed_bar"){
-      const old=latest.current[c.slot];
-      if(!old || old.stream_id!==c.stream_id || old.generation!==c.generation || old.sequence+1!==c.sequence || (c.type!=="closed_bar"&&old.chart_revision!==c.chart_revision)){
-       if(old && old.stream_id===c.stream_id && c.sequence<=old.sequence)return;
-       void recover(c.slot);return;
-      }
-      if(c.type==="closed_bar"){
-       if(!c.closed_bar || old.forming_bar?.time!==c.closed_bar.time){void recover(c.slot);return;}
-       commit({...old,...c,closed_bars:[...old.closed_bars.filter(b=>b.time<c.closed_bar!.time),c.closed_bar].slice(-300),events:c.events||[]});
-      } else commit({...old,...c,closed_bars:old.closed_bars,events:old.events});
-     }
-    }catch{}
-   };
-  } else {setTransport("Polling fallback");fallback=setTimeout(poll,0);}
-  const resync=()=>{if(document.visibilityState==="visible"){setHealth({});SLOTS.forEach(slot=>void recover(slot));}};
+  const source=new EventSource("/backend/api/demo/stream");
+  source.onopen=()=>{if(!alive)return;open=true;delay=1000;setTransport("SSE");fallback?.abort();if(timer)clearTimeout(timer);};
+  source.onerror=()=>{if(!alive)return;open=false;setHealth({});onSummary(false,false);setTransport("Polling fallback");if(!timer)timer=setTimeout(poll,delay);};
+  source.onmessage=(message)=>{
+   const received=Date.now(),perf=performance.now();
+   if(!alive)return;
+   try{
+    const d=JSON.parse(message.data);
+    if(d.type==="summary"){onSummary(!!d.synchronized,!!d.start_all_ready);return;}
+    if(!isSlot(d.slot))return;
+    const slot=d.slot as Slot;
+    if(d.type==="selection_ack"||d.type==="market_status"){
+     if(!fence(slot,d.stream_epoch||0,d.stream_id,d.generation||0))return;
+     if(d.type==="selection_ack")setHealth(v=>{
+      const h=v[slot];return h&&h.stream_epoch===d.stream_epoch&&h.generation===d.generation
+       ?{...v,[slot]:{...h,selection:d.data as Selection}}:v;
+     });
+     return;
+    }
+    if(d.type==="heartbeat"||d.type==="account"){
+     if(d.type==="account"&&d.data?.state==="SWITCH_PENDING"){clearSlot(slot);onPanel(d.data as Panel);return;}
+     if(!fence(slot,d.stream_epoch||0,d.stream_id,d.generation||0))return;
+     if(d.type==="account"){onPanel(d.data as Panel);return;}
+     const h=d as Heartbeat & {stream_epoch:number;stream_id?:string;generation:number;api_published_at_ms:number};
+     setHealth(v=>({...v,[slot]:{connected:!!h.connected,tick_fresh:!!h.tick_fresh,at:perf,
+      selection:h.selection,server:h.api_published_at_ms,perf,stream_epoch:h.stream_epoch,
+      stream_id:h.stream_id,generation:h.generation}}));return;
+    }
+    const c={...d,client_received_ms:received,client_received_perf:perf} as ChartData;
+    if(c.type==="snapshot"){commit(c);return;}
+    if(!["tick","forming_bar","closed_bar","market_heartbeat"].includes(c.type))return;
+    const old=latest.current[slot];
+    if(!fence(slot,c.stream_epoch,c.stream_id,c.generation))return;
+    if(old&&old.stream_epoch===c.stream_epoch&&old.stream_id===c.stream_id&&old.generation===c.generation&&c.sequence<=old.sequence)return;
+    if(!old||old.stream_epoch!==c.stream_epoch||old.stream_id!==c.stream_id||old.generation!==c.generation||
+       old.sequence+1!==c.sequence||(c.type!=="closed_bar"&&old.chart_revision!==c.chart_revision)){
+     void recover(slot);return;
+    }
+    if(c.type==="closed_bar"){
+     if(!c.closed_bar||old.forming_bar?.time!==c.closed_bar.time){void recover(slot);return;}
+     commit({...old,...c,closed_bars:[...old.closed_bars.filter(b=>b.time<c.closed_bar!.time),c.closed_bar].slice(-300),events:c.events||[]});
+    }else{
+     const same=JSON.stringify(old.forming_bar)===JSON.stringify(c.forming_bar);
+     commit({...old,...c,forming_bar:same?old.forming_bar:c.forming_bar,closed_bars:old.closed_bars,events:old.events});
+    }
+   }catch{}
+  };
+  const resync=()=>{if(document.visibilityState==="visible"){
+   SLOTS.forEach(slot=>void recover(slot));if(!open&&!timer)timer=setTimeout(poll,0);
+  }};
   window.addEventListener("focus",resync);document.addEventListener("visibilitychange",resync);
-  return()=>{alive=false;source?.close();if(fallback)clearTimeout(fallback);
-   window.removeEventListener("focus",resync);document.removeEventListener("visibilitychange",resync);};
- },[]);
+  return()=>{alive=false;source.close();fallback?.abort();if(timer)clearTimeout(timer);
+   SLOTS.forEach(s=>requests[s]?.abort());window.removeEventListener("focus",resync);document.removeEventListener("visibilitychange",resync);};
+ },[onPanel,onSummary]);
  return {charts,health,transport};
 }
 
+const timeFormats=new Map<string,Intl.DateTimeFormat>();
 function timeText(ms:number,zone:string,short=false){
- return new Intl.DateTimeFormat("en-GB",{timeZone:zone,month:short?undefined:"2-digit",day:short?undefined:"2-digit",hour:"2-digit",minute:"2-digit",second:short?"2-digit":undefined,hourCycle:"h23"}).format(new Date(ms));
+ const key=zone+String(short);
+ let format=timeFormats.get(key);
+ if(!format){format=new Intl.DateTimeFormat("en-GB",{timeZone:zone,month:short?undefined:"2-digit",day:short?undefined:"2-digit",
+  hour:"2-digit",minute:"2-digit",second:short?"2-digit":undefined,hourCycle:"h23"});timeFormats.set(key,format);}
+ return format.format(new Date(ms));
 }
-
-function Chart({data,live,clock,server,perf,expanded,onExpand}:{data?:ChartData;live:boolean;clock:number;server:number;perf:number;expanded:boolean;onExpand:()=>void}){
+const CandleMarks=memo(function CandleMarks({bars,first,step,lo,hi,pad,height}:{
+ bars:Bar[];first:number;step:number;lo:number;hi:number;pad:number;height:number}){
+ const y=(v:number)=>12+(hi+pad-v)/(hi-lo+2*pad)*(height-12-25);
+ return <g>{bars.map((b,j)=>{
+  const x=8+step*(first+j+.5),color=b.close>=b.open?"#26c6a0":"#ef647e";
+  return <g key={b.time}><line x1={x} x2={x} y1={y(b.high)} y2={y(b.low)} stroke={color}/>
+   <rect x={x-step*.34} width={Math.max(1,step*.68)} y={Math.min(y(b.open),y(b.close))}
+    height={Math.max(1,Math.abs(y(b.open)-y(b.close)))} fill={color}/></g>;
+ })}</g>;
+});
+function CountdownText({data,svg=false,x=0,y=0}:{data?:ChartData;svg?:boolean;x?:number;y?:number}){
+ const [now,setNow]=useState(()=>typeof performance==="undefined"?0:performance.now());
+ useEffect(()=>{if(!data?.expected_bar_close_time_msc)return;
+  const t=setInterval(()=>setNow(performance.now()),500);return()=>clearInterval(t);
+ },[data?.expected_bar_close_time_msc]);
+ const text=data?.expected_bar_close_time_msc&&data.api_published_at_ms!=null&&data.client_received_perf!=null
+  ?countdown(data.expected_bar_close_time_msc,data.api_published_at_ms,data.client_received_perf,now,data.timeframe):"—";
+ return svg?<text x={x} y={y} fill="#a9f5dd" fontSize="10">{text==="Awaiting next bar"?"Awaiting":text}</text>:<b>{text}</b>;
+}
+const Chart=memo(function Chart({data,live,expanded,onExpand}:{data?:ChartData;live:boolean;expanded:boolean;onExpand:()=>void}){
  const [count,setCount]=useState(70),[offset,setOffset]=useState(0),[hover,setHover]=useState<{x:number;y:number}|null>(null);
  const [kind,setKind]=useState("Candles"),[overlay,setOverlay]=useState(true),[quotes,setQuotes]=useState(false),[zone,setZone]=useState("UTC"),[auto,setAuto]=useState(true);
  const svg=useRef<SVGSVGElement>(null), drag=useRef<{x:number;offset:number}|null>(null);
@@ -123,12 +197,16 @@ function Chart({data,live,clock,server,perf,expanded,onExpand}:{data?:ChartData;
   if(!data)return [];
   const a=[...(data.closed_bars||[])],b=data.forming_bar;
   if(b&&(!a.length||b.time>a[a.length-1].time))a.push(b);return a;
- },[data]);
+ },[data?.closed_bars,data?.forming_bar]);
  const safeOffset=Math.min(Math.max(0,all.length-count),offset);
- const end=all.length-safeOffset,start=Math.max(0,end-count),bars=all.slice(start,end);
+ const end=all.length-safeOffset,start=Math.max(0,end-count),bars=useMemo(()=>all.slice(start,end),[all,start,end]);
  const W=800,H=expanded?410:280,L=8,R=100,T=12,B=25,P=W-R,step=(P-L)/Math.max(bars.length,1);
  const lo=bars.length?Math.min(...bars.map(b=>b.low)):0,hi=bars.length?Math.max(...bars.map(b=>b.high)):1;
  const pad=(hi-lo)*.09 || data?.point || 1;
+ const closedVisible=useMemo(()=>data?.closed_bars.slice(start,Math.min(end,data.closed_bars.length))||[],
+  [data?.closed_bars,start,end]);
+ const formingVisible=useMemo(()=>data?.forming_bar&&bars.length>closedVisible.length?[data.forming_bar]:[],
+  [data?.forming_bar,bars.length,closedVisible.length]);
  const y=(v:number)=>T+(hi+pad-v)/(hi-lo+2*pad)*(H-T-B);
  const x=(i:number)=>L+step*(i+.5);
  const coords=(e:ReactPointerEvent<SVGSVGElement>)=>{const r=e.currentTarget.getBoundingClientRect();return {x:(e.clientX-r.left)*W/r.width,y:(e.clientY-r.top)*H/r.height};};
@@ -141,7 +219,7 @@ function Chart({data,live,clock,server,perf,expanded,onExpand}:{data?:ChartData;
  const selected=bars[index];
  const price=data?.price_basis==="last"?data.tick?.last:data?.price_basis==="bid"?data.tick?.bid:data?.forming_bar?.close;
  const digits=data?.digits??2;
- const timer=live&&data?.expected_bar_close_time_msc?countdown(data.expected_bar_close_time_msc,server,perf,clock,data.timeframe):"—";
+ const timer=!!(live&&data?.expected_bar_close_time_msc);
  const line=(v:number|null|undefined,color:string,label:string)=>v!=null&&Number.isFinite(v)&&v>=lo-pad&&v<=hi+pad&&
   <g key={label}><line x1={L} x2={P} y1={y(v)} y2={y(v)} stroke={color} strokeDasharray="5 3"/><rect x={P} y={y(v)-9} width={R} height={18} fill={color}/><text x={P+4} y={y(v)+4} fill="#081018" fontSize="11">{fmt(v,digits)}</text></g>;
  return <div className="qt-chart">
@@ -153,7 +231,7 @@ function Chart({data,live,clock,server,perf,expanded,onExpand}:{data?:ChartData;
    <label><input type="checkbox" checked={overlay} onChange={e=>setOverlay(e.target.checked)}/> Signals</label>
    <label><input type="checkbox" checked={quotes} onChange={e=>setQuotes(e.target.checked)}/> Bid/Ask</label>
    <label><input type="checkbox" checked={auto} onChange={e=>{setAuto(e.target.checked);if(e.target.checked)setOffset(0);}}/> Auto-scroll</label>
-   <select aria-label="Time axis" value={zone} onChange={e=>setZone(e.target.value)}><option value="UTC">UTC</option><option value="Asia/Ho_Chi_Minh">Vietnam</option></select>
+   <select aria-label="Time axis" disabled={data?.time_basis!=="verified"} value={zone} onChange={e=>setZone(e.target.value)}><option value="UTC">{data?.time_basis==="verified"?"UTC":"Epoch display"}</option><option value="Asia/Ho_Chi_Minh">Vietnam</option></select>
    <button onClick={onExpand}>{expanded?"Collapse":"Expand"}</button>
   </div>
   {!bars.length?<div className="qt-empty">Waiting for verified MT5 history</div>:
@@ -165,57 +243,100 @@ function Chart({data,live,clock,server,perf,expanded,onExpand}:{data?:ChartData;
    {[0,1,2,3,4].map(i=>{const v=hi+pad-i*(hi-lo+2*pad)/4;return <g key={i}><line x1={L} x2={P} y1={y(v)} y2={y(v)} className="qt-gridline"/><text x={P+6} y={y(v)+4} className="qt-axis">{fmt(v,digits)}</text></g>;})}
    <g clipPath={"url(#plot-"+data?.slot+")"}>
    {kind==="Line"?<polyline points={bars.map((b,i)=>x(i)+","+y(b.close)).join(" ")} fill="none" stroke="#26c6a0" strokeWidth="2"/>:
-    bars.map((b,i)=>{const color=b.close>=b.open?"#26c6a0":"#ef647e";return <g key={b.time}><line x1={x(i)} x2={x(i)} y1={y(b.high)} y2={y(b.low)} stroke={color}/><rect x={x(i)-step*.34} width={Math.max(1,step*.68)} y={Math.min(y(b.open),y(b.close))} height={Math.max(1,Math.abs(y(b.open)-y(b.close)))} fill={color}/></g>;})}
+    <><CandleMarks bars={closedVisible} first={0} step={step} lo={lo} hi={hi} pad={pad} height={H}/>
+     <CandleMarks bars={formingVisible} first={closedVisible.length} step={step} lo={lo} hi={hi} pad={pad} height={H}/></>}
    {overlay&&(data?.events||[]).map((ev,i)=>{const j=bars.findIndex(b=>b.time===Date.parse(ev.time));if(j<0||!Number.isFinite(ev.price))return null;
     return <g key={i}>{ev.zone_low!=null&&ev.zone_high!=null&&ev.zone_high>=ev.zone_low&&
      <rect x={x(j)} y={y(ev.zone_high)} width={P-x(j)} height={Math.max(1,y(ev.zone_low)-y(ev.zone_high))} fill="#76b8ff" opacity=".10"/>}<circle cx={x(j)} cy={y(ev.price)} r="3.5" fill="#76b8ff"/><text x={x(j)+4} y={Math.max(T+10,y(ev.price)-7)} fill="#a9d2ff" fontSize="10">{ev.kind}</text><title>{ev.detail}</title></g>;})}
    </g>
    {line(price,"#26c6a0","price")}
-   {price!=null&&price>=lo-pad&&price<=hi+pad&&timer!=="—"&&<g>
+   {price!=null&&price>=lo-pad&&price<=hi+pad&&timer&&<g>
     <rect x={P} y={Math.min(H-B-17,y(price)+9)} width={R} height={16} fill="#17463d"/>
-    <text x={P+4} y={Math.min(H-B-5,y(price)+21)} fill="#a9f5dd" fontSize="10">{timer==="Awaiting next bar"?"Awaiting":timer}</text></g>}{quotes&&line(data?.tick?.bid,"#6bbaff","bid")}{quotes&&line(data?.tick?.ask,"#efb768","ask")}
-   {[0,Math.floor(bars.length/2),bars.length-1].map((i,k)=>bars[i]&&<text key={k} x={x(i)} y={H-5} textAnchor={k===0?"start":k===2?"end":"middle"} className="qt-axis">{timeText(bars[i].time,zone)}</text>)}
+    <CountdownText data={data} svg x={P+4} y={Math.min(H-B-5,y(price)+21)}/></g>}{quotes&&line(data?.tick?.bid,"#6bbaff","bid")}{quotes&&line(data?.tick?.ask,"#efb768","ask")}
+   {[0,Math.floor(bars.length/2),bars.length-1].map((i,k)=>bars[i]&&<text key={k} x={x(i)} y={H-5} textAnchor={k===0?"start":k===2?"end":"middle"} className="qt-axis">{timeText(bars[i].time,data?.time_basis==="verified"?zone:"UTC")}</text>)}
    {hover&&selected&&<g><line x1={x(index)} x2={x(index)} y1={T} y2={H-B} stroke="#8799ad" strokeDasharray="3 3"/><line x1={L} x2={P} y1={Math.max(T,Math.min(H-B,hover.y))} y2={Math.max(T,Math.min(H-B,hover.y))} stroke="#8799ad" strokeDasharray="3 3"/></g>}
   </svg>}
-  <div className="qt-chart-foot"><span>{selected?"O "+fmt(selected.open,digits)+" H "+fmt(selected.high,digits)+" L "+fmt(selected.low,digits)+" C "+fmt(selected.close,digits)+" · Tick vol "+selected.tick_volume:"Price "+fmt(price,digits)}</span><b>{timer}</b></div>
+  <div className="qt-chart-foot"><span>{selected?"O "+fmt(selected.open,digits)+" H "+fmt(selected.high,digits)+" L "+fmt(selected.low,digits)+" C "+fmt(selected.close,digits)+" · Tick vol "+selected.tick_volume:"Price "+fmt(price,digits)}</span><CountdownText data={live?data:undefined}/></div>
  </div>;
-}
+});
 
-function SymbolPicker({slot,current,onPick}:{slot:Slot;current?:string;onPick:(s:string)=>void}){
+type CatalogPage = {symbols:SymbolInfo[];next_cursor:number|null;catalog_state:string;selectable:boolean;
+ version?:string|null;reason?:string|null;updated_at?:number;retry_after_ms:number};
+function SymbolPicker({slot,current,onPick,epoch,connected}:{slot:Slot;current?:string;onPick:(s:string)=>void;epoch?:number;connected:boolean}){
  const [open,setOpen]=useState(false),[query,setQuery]=useState(""),[category,setCategory]=useState("All");
- const [rows,setRows]=useState<SymbolInfo[]>([]),[cursor,setCursor]=useState<number|null>(null),[error,setError]=useState("");
+ const [rows,setRows]=useState<SymbolInfo[]>([]),[cursor,setCursor]=useState<number|null>(null);
+ const [state,setState]=useState("loading"),[reason,setReason]=useState(""),[updated,setUpdated]=useState<number|undefined>();
+ const [refresh,setRefresh]=useState<string|null>(null),[refreshing,setRefreshing]=useState(false);
  const [favorites,setFavorites]=useState<SymbolInfo[]>([]),[recent,setRecent]=useState<SymbolInfo[]>([]);
+ const request=useRef(0),pickIntent=useRef(0),controller=useRef<AbortController|null>(null),retryCount=useRef(0);
  const storage="quad-symbols-"+slot;
  useEffect(()=>{try{const x=JSON.parse(localStorage.getItem(storage)||"{}");setFavorites(x.favorites||[]);setRecent(x.recent||[]);}catch{}},[storage]);
  const save=(f:SymbolInfo[],r:SymbolInfo[])=>{setFavorites(f);setRecent(r);try{localStorage.setItem(storage,JSON.stringify({favorites:f,recent:r}));}catch{}};
  useEffect(()=>{
   if(!open)return;
-  let alive=true;const timer=setTimeout(async()=>{
-   setError("");
-   if(category==="Favorites"||category==="Recent"){setRows([]);setCursor(null);return;}
-   try{const v=await api<{symbols:SymbolInfo[];next_cursor:number|null}>("/api/demo/"+slot+"/symbols?query="+encodeURIComponent(query)+"&category="+encodeURIComponent(category)+"&limit=50");
-    if(alive){setRows(v.symbols);setCursor(v.next_cursor);}}
-   catch(e){if(alive){setRows([]);setCursor(null);setError((e as Error).message);}}
-  },180);
-  return()=>{alive=false;clearTimeout(timer);};
- },[open,query,category,slot]);
- const more=async()=>{if(cursor==null)return;try{
-  const v=await api<{symbols:SymbolInfo[];next_cursor:number|null}>("/api/demo/"+slot+"/symbols?query="+encodeURIComponent(query)+"&category="+encodeURIComponent(category)+"&limit=50&cursor="+cursor);
-  setRows(r=>[...r,...v.symbols]);setCursor(v.next_cursor);
- }catch(e){setError((e as Error).message);}};
+  let alive=true,timer:ReturnType<typeof setTimeout>|undefined;
+  retryCount.current=0;setRows([]);setCursor(null);setState("loading");setReason("");
+  const load=async()=>{
+   const id=++request.current;controller.current?.abort();const ctl=new AbortController();controller.current=ctl;
+   try{
+    const v=await api<CatalogPage>("/api/demo/"+slot+"/symbols?query="+encodeURIComponent(query)+"&category="+
+     encodeURIComponent(category==="Favorites"||category==="Recent"?"All":category)+"&limit=50",undefined,ctl.signal);
+    if(!alive||id!==request.current)return;
+    setState(v.catalog_state);setReason(v.reason||"");setUpdated(v.updated_at);setRows(v.symbols);setCursor(v.next_cursor);
+    if(refresh&&v.version===refresh){setRefresh(null);setRefreshing(false);}
+    else if(v.catalog_state!=="ready"||refresh){
+     setRefreshing(!!refresh);
+     if(retryCount.current++<20)timer=setTimeout(load,Math.min(5000,v.retry_after_ms||3000));
+     else {setRefreshing(false);setReason("Retry limit reached. Refresh to try again.");}
+    }
+   }catch(e){
+    if(!alive||ctl.signal.aborted||id!==request.current)return;
+    setState("error");setReason((e as Error).message);setRefreshing(false);
+    if(retryCount.current++<5)timer=setTimeout(load,3000);
+   }
+  };
+  timer=setTimeout(load,180);
+  return()=>{alive=false;clearTimeout(timer);controller.current?.abort();request.current++;};
+ },[open,query,category,slot,epoch,connected,refresh]);
+ const more=async()=>{
+  if(cursor==null)return;
+  const id=++request.current;controller.current?.abort();const ctl=new AbortController();controller.current=ctl;
+  try{
+   const v=await api<CatalogPage>("/api/demo/"+slot+"/symbols?query="+encodeURIComponent(query)+"&category="+
+    encodeURIComponent(category)+"&limit=50&cursor="+cursor,undefined,ctl.signal);
+   if(id===request.current&&!ctl.signal.aborted){setRows(r=>[...r,...v.symbols]);setCursor(v.next_cursor);}
+  }catch(e){if(!ctl.signal.aborted)setReason((e as Error).message);}
+ };
+ const doRefresh=async()=>{
+  setRefreshing(true);setReason("");
+  try{const r=await api<{version:string}>("/api/demo/"+slot+"/catalog-refresh",{});setRefresh(r.version);}
+  catch(e){setRefreshing(false);setReason((e as Error).message);}
+ };
  const shown=(category==="Favorites"?favorites:category==="Recent"?recent:rows).filter(s=>
   (s.symbol+" "+s.description).toLowerCase().includes(query.toLowerCase())||!(category==="Favorites"||category==="Recent"));
- const pick=(s:SymbolInfo)=>{save(favorites,[s,...recent.filter(x=>x.symbol!==s.symbol)].slice(0,30));setOpen(false);onPick(s.symbol);};
+ const pick=async(s:SymbolInfo)=>{
+  if(state!=="ready"||!connected)return;
+  const intent=++pickIntent.current;
+  try{await api("/api/demo/"+slot+"/symbol-info?symbol="+encodeURIComponent(s.symbol));
+   if(intent!==pickIntent.current)return;
+   save(favorites,[s,...recent.filter(x=>x.symbol!==s.symbol)].slice(0,30));setOpen(false);onPick(s.symbol);
+  }catch(e){if(intent===pickIntent.current)setReason((e as Error).message);}
+ };
  const star=(s:SymbolInfo)=>save(favorites.some(x=>x.symbol===s.symbol)?favorites.filter(x=>x.symbol!==s.symbol):[s,...favorites],recent);
+ const label=refreshing?"Refreshing":state==="ready"?"Ready":state==="cached"?"Cached / Offline":
+  state==="connection_required"?"Connection required":state==="error"?"Error":"Loading";
  return <div className="qt-picker">
-  <button className="qt-symbol" onClick={()=>setOpen(!open)} aria-expanded={open}>{current||"Select symbol"} ▾</button>
-  {open&&<><button className="qt-dismiss" aria-label="Close symbol picker" onClick={()=>setOpen(false)}/>
-   <div className="qt-popover"><div className="qt-pop-head"><b>Broker instruments</b><button onClick={()=>void api("/api/demo/"+slot+"/catalog-refresh",{}).then(()=>{setError("Refresh requested");setQuery(q=>q+" ");}).catch(e=>setError(e.message))}>Refresh</button></div>
+  <button className="qt-symbol" onClick={()=>{pickIntent.current++;setOpen(!open);}} aria-expanded={open}>{current||"Select symbol"} ▾</button>
+  {open&&<><button className="qt-dismiss" aria-label="Close symbol picker" onClick={()=>{pickIntent.current++;setOpen(false);}}/>
+   <div className="qt-popover"><div className="qt-pop-head"><b>Broker instruments · {label}</b>
+    <button disabled={!connected||state!=="ready"||refreshing} onClick={()=>void doRefresh()}>Refresh</button></div>
+    {reason&&<p className="qt-muted" role="status">{reason}</p>}
+    {state==="cached"&&updated&&<p className="qt-muted">Updated {new Date(updated*1000).toLocaleString()}</p>}
     <input autoFocus placeholder="Search symbol or description" value={query} onChange={e=>setQuery(e.target.value)}/>
     <div className="qt-categories">{CATEGORIES.map(c=><button key={c} className={category===c?"active":""} onClick={()=>setCategory(c)}>{c}</button>)}</div>
     <div className="qt-symbol-list">{shown.map(s=><div key={s.symbol}><button aria-label={"Favorite "+s.symbol} onClick={()=>star(s)}>{favorites.some(x=>x.symbol===s.symbol)?"★":"☆"}</button>
-     <button className="qt-symbol-row" onClick={()=>pick(s)}><b>{s.symbol}</b><small>{s.description} · {s.category} · {s.trade_mode===0?"View only":"Broker mode "+s.trade_mode}</small></button></div>)}
-     {!shown.length&&<p className="qt-muted">{error||"No matching instruments"}</p>}
+     <button className="qt-symbol-row" disabled={state!=="ready"||!connected} onClick={()=>void pick(s)}><b>{s.symbol}</b><small>{s.description} · {s.category} · Broker mode {s.trade_mode}</small></button></div>)}
+     {!shown.length&&<p className="qt-muted">{state==="ready"?"No results":label}</p>}
      {cursor!=null&&category!=="Favorites"&&category!=="Recent"&&<button onClick={()=>void more()}>Load more</button>}
     </div></div></>}
  </div>;
@@ -237,24 +358,28 @@ function WorkspaceTabs({slot,panel,chart}:{slot:Slot;panel?:Panel;chart?:ChartDa
   void load();const timer=setInterval(load,10000);return()=>{alive=false;clearInterval(timer);};
  },[slot,tab]);
  const [history,setHistory]=useState<Row[]|null>(null),[cursor,setCursor]=useState<number|null>(null),[historyError,setHistoryError]=useState("");
+ const historyRequest=useRef(0);
  const loadHistory=useCallback(async(offset=0)=>{
+  const requestId=++historyRequest.current;
   try{
    const q=new URLSearchParams({scope:scope==="Account"?"account":"strategy",limit:"50",cursor:String(offset)});
    if(filter==="Selected instrument"&&chart?.symbol)q.set("symbol",chart.symbol);
    const result=await api<{rows:Row[];next_cursor:number|null}>("/api/demo/"+slot+"/broker-history?"+q);
+   if(requestId!==historyRequest.current)return;
    setHistory(v=>offset?[...(v||[]),...result.rows]:result.rows);setCursor(result.next_cursor);setHistoryError("");
-  }catch(e){setHistory(null);setCursor(null);setHistoryError((e as Error).message);}
- },[scope,filter,chart?.symbol,slot]);
+  }catch(e){if(requestId===historyRequest.current){setHistory(null);setCursor(null);setHistoryError((e as Error).message);}}
+ },[scope,filter,chart?.symbol,slot,panel?.stream_id]);
  useEffect(()=>{
   if(tab!=="History")return;
-  void loadHistory();const timer=setInterval(()=>void loadHistory(),30000);return()=>clearInterval(timer);
+  setHistory(null);setCursor(null);setHistoryError("");void loadHistory();
+  const timer=setInterval(()=>void loadHistory(),30000);return()=>{historyRequest.current++;clearInterval(timer);};
  },[tab,loadHistory]);
  return <div className="qt-workspace">
   <div className="qt-tabs">{tabs.map(t=><button key={t} className={t===tab?"active":""} onClick={()=>setTab(t)}>{t}</button>)}</div>
   <div className="qt-tabbody">
    {tab==="Positions"&&<DataTable rows={panel?.positions_data} columns={["ticket","symbol","side","volume","price_open","price_current","sl","tp","profit","time_utc"]}/>}
    {tab==="Pending Orders"&&<DataTable rows={panel?.orders_data} columns={["ticket","symbol","side","volume_current","price_open","sl","tp","time_utc"]}/>}
-   {tab==="History"&&<><label className="qt-filter">Account history · 30 days <select value={filter} onChange={e=>setFilter(e.target.value)}><option>All instruments</option><option>Selected instrument</option></select></label>
+   {tab==="History"&&<><label className="qt-filter">History · 30 days <select aria-label="History scope" value={scope} onChange={e=>setScope(e.target.value)}><option>Account</option><option>Strategy Only</option></select> <select value={filter} onChange={e=>setFilter(e.target.value)}><option>All instruments</option><option>Selected instrument</option></select></label>
     {historyError&&<p className="qt-muted">{historyError}</p>}
     <DataTable rows={history} columns={["ticket","symbol","time_utc","entry","volume","price","profit","commission","swap"]}/>
     {cursor!=null&&<button onClick={()=>void loadHistory(cursor)}>Load more</button>}</>}
@@ -268,91 +393,148 @@ function WorkspaceTabs({slot,panel,chart}:{slot:Slot;panel?:Panel;chart?:ChartDa
  </div>;
 }
 
-function Terminal({slot,panel,chart,health,clock,pending,expanded,onExpand,onSelect,onControl,frames}:{frames:Frame[];slot:Slot;panel?:Panel;chart?:ChartData;
- health?:Health[Slot];clock:number;pending?:number;expanded:boolean;onExpand:()=>void;onSelect:(slot:Slot,s:string,t:string)=>void;onControl:(slot:Slot,v:boolean)=>void}){
- const live=!!chart&&chart.market_state==="live"&&!!health?.connected&&health.tick_fresh&&panel?.connected===true&&
-  freshFeed(chart.tick?.source_time_msc,health.server,health.perf,clock,chart.max_tick_age_sec);
- const loading=pending!=null&&(!chart||chart.generation<pending);
- const a=panel?.account_details;
- const digits=chart?.digits??2,source=chart?.tick?.source_time_msc;
- const server=health?.server??chart?.published_at_ms??0,perf=health?.perf??clock;
- const age=source?Math.max(0,(server+clock-perf-source)/1000):null;
- const uiDelay=chart?Date.now()-chart.published_at_ms:null;
- const workerDelay=chart?.tick?.received_at_msc!=null?chart.published_at_ms-chart.tick.received_at_msc:null;
- return <section className={"qt-terminal "+(expanded?"qt-expanded":"")}>
-  <header className="qt-head"><div><span className="qt-number">TERMINAL {String(SLOTS.indexOf(slot)+1).padStart(2,"0")}</span>
-   <h3>{NAMES[slot]}</h3><small>Demo {String(SLOTS.indexOf(slot)+1).padStart(2,"0")} · {panel?.state||"OFFLINE"}</small></div>
-   <div className="qt-actions"><span className={"qt-state "+(live?"live":"")}>{loading?"Selecting":live?"MT5 LIVE":panel?.connected?"Stale / Waiting":"Offline"}</span>
-    <button disabled={!panel?.start_ready||loading} onClick={()=>onControl(slot,true)}>Start Demo Strategy</button>
-    <button onClick={()=>onControl(slot,false)}>Pause</button><button onClick={onExpand}>{expanded?"Collapse terminal":"Maximize"}</button></div>
-  </header>
-  <div className="qt-market"><div className="qt-actions">
-   <SymbolPicker slot={slot} current={chart?.symbol||panel?.symbol} onPick={s=>onSelect(slot,s,chart?.timeframe||panel?.timeframe||"M15")}/>
-   <select aria-label={NAMES[slot]+" timeframe"} value={chart?.timeframe||panel?.timeframe||"M15"} disabled={!chart} onChange={e=>onSelect(slot,chart!.symbol,e.target.value)}>{frames.map(t=><option key={t.name}>{t.name}</option>)}</select>
-   <span>Bid <b>{fmt(chart?.tick?.bid,digits)}</b></span><span>Ask <b>{fmt(chart?.tick?.ask,digits)}</b></span>
-   <span>Spread <b>{chart?.point&&chart.tick?.bid!=null&&chart.tick.ask!=null?fmt((chart.tick.ask-chart.tick.bid)/chart.point,1):"—"} pts</b></span>
-  </div></div>
-  {loading?<div className="qt-empty">Loading verified selection…</div>:
-   <Chart data={chart} live={live} clock={clock} server={server} perf={perf} expanded={expanded} onExpand={onExpand}/>}
-  <div className="qt-feed"><span>Last tick {source?timeText(source,"UTC",true):"—"} UTC</span><span>Feed age {fmt(age,1)}s</span>
-   <span>Worker → API {fmt(workerDelay,0)}ms</span><span>API → UI {uiDelay!=null&&uiDelay>=0?fmt(uiDelay,0):"—"}ms</span>
-   <span>Basis {chart?.price_basis||"—"}</span></div>
-  <div className="qt-account">{[["Balance",a?.balance],["Equity",a?.equity],["Floating P&L",a?.profit],["Margin",a?.margin],
-   ["Free margin",a?.margin_free],["Margin level",a?.margin_level],["Drawdown",panel?.drawdown_pct],["Leverage",a?.leverage]].map(([label,value])=>
-    <div key={String(label)}><small>{String(label)}</small><b>{fmt(value,label==="Leverage"?0:2)}{label==="Drawdown"||label==="Margin level"?"%":""}</b></div>)}
-   <div><small>Currency</small><b>{panel?.currency||"—"}</b></div>
-  </div>
-  <WorkspaceTabs slot={slot} panel={panel} chart={chart}/>
- </section>;
+function latency(ms:number|null|undefined){
+ return ms==null||!Number.isFinite(ms)?"N/A":ms<0?"Clock mismatch":fmt(ms,0)+"ms";
+}
+function FeedMetrics({chart,health}:{chart?:ChartData;health?:Health[Slot]}){
+ const [now,setNow]=useState(()=>typeof performance==="undefined"?0:performance.now());
+ const render=useRef<HTMLSpanElement>(null);
+ useEffect(()=>{const t=setInterval(()=>setNow(performance.now()),1000);return()=>clearInterval(t);},[]);
+ useLayoutEffect(()=>{if(render.current)render.current.textContent=latency(chart?.client_received_perf!=null?performance.now()-chart.client_received_perf:null);},[chart]);
+ const source=chart?.tick?.source_time_msc;
+ const anchor=health?.server??chart?.api_published_at_ms,perf=health?.perf??chart?.client_received_perf;
+ const age=source!=null&&anchor!=null&&perf!=null?(anchor+now-perf-source)/1000:null;
+ const worker=chart?.worker_published_at_ms!=null&&chart.tick?.received_at_msc!=null
+  ?chart.worker_published_at_ms-chart.tick.received_at_msc:null;
+ const apiDelay=chart?.api_published_at_ms!=null&&chart.worker_published_at_ms!=null
+  ?chart.api_published_at_ms-chart.worker_published_at_ms:null;
+ const ui=chart?.client_received_ms!=null&&chart.api_published_at_ms!=null?chart.client_received_ms-chart.api_published_at_ms:null;
+ return <div className="qt-feed"><span>Raw tick {source??"—"}</span>
+  <span>Feed age {age==null?"N/A":age<0?"Clock mismatch":fmt(age,1)+"s"}</span>
+  <span>{chart?.type==="market_heartbeat"?"Heartbeat":"Message"} · Worker processing {latency(worker)}</span><span>Worker → API {latency(apiDelay)}</span>
+  <span>API → UI {latency(ui)}</span><span>Render <span ref={render}>N/A</span></span>
+  <span>Basis {chart?.price_basis||"—"} · Time {chart?.time_basis||"unverified"}</span></div>;
 }
 
-export default function QuadTerminal({panels,synchronized,launcher,onControl}:{panels:Panel[];synchronized:boolean;launcher:string;onControl:(slot:string,v:boolean)=>void}){
- const {charts,health,transport}=useMarketStream();
+function Terminal({slot,panel,chart,health,pending,expanded,onExpand,onSelect,onControl,frames}:{frames:Frame[];slot:Slot;panel?:Panel;chart?:ChartData;
+ health?:Health[Slot];pending?:number;expanded:boolean;onExpand:(slot:Slot)=>void;onSelect:(slot:Slot,s:string,t:string)=>void;onControl:(slot:Slot,v:boolean)=>void}){
+ const expand=useCallback(()=>onExpand(slot),[onExpand,slot]);
+ const matching=!!chart&&!!health&&chart.stream_epoch===health.stream_epoch&&chart.stream_id===health.stream_id&&chart.generation===health.generation;
+ const live=!!(matching&&chart?.market_state==="LIVE"&&health?.connected&&health.tick_fresh&&panel?.connected&&
+  freshFeed(chart?.tick?.source_time_msc,health.server,health.perf,performanceNow(),chart!.max_tick_age_sec));
+ const loading=pending!=null;
+ const accountCurrent=!!panel?.connected&&panel.stream_epoch===health?.stream_epoch&&panel.stream_id===health?.stream_id;
+ const a=accountCurrent?panel?.account_details:undefined;
+ const visibleChart=matching&&panel?.connected?chart:undefined;
+ const digits=visibleChart?.digits??2;
+ const [retry,setRetry]=useState("");
+ const reconnect=async()=>{try{await api("/api/demo/"+slot+"/reconnect",{});setRetry("Reconnect requested. Strategy remains paused.");}
+  catch(e){setRetry((e as Error).message);}};
+ return <section className={"qt-terminal "+(expanded?"qt-expanded":"")}>
+  <header className="qt-head"><div><span className="qt-number">TERMINAL {String(SLOTS.indexOf(slot)+1).padStart(2,"0")}</span>
+   <h3>{NAMES[slot]}</h3><small>Demo {String(SLOTS.indexOf(slot)+1).padStart(2,"0")} · {panel?.strategy_state==="POSITION_OPEN"?"POSITION OPEN · NO NEW ENTRY":panel?.strategy_state||panel?.state||"OFFLINE"}</small></div>
+   <div className="qt-actions"><AccountManager slot={slot}/><span className={"qt-state "+(live?"live":"")}>{loading?"Selecting":live?"MT5 LIVE":panel?.connected?"Connected · "+(panel.market_state||"Stale"):"Offline"}</span>
+    <button disabled={!panel?.start_ready||!health?.connected||!matching||loading} title={panel?.risk?.blocked_reason as string||"Start demo strategy"} onClick={()=>onControl(slot,true)}>Start Demo Strategy</button>
+    <button onClick={()=>onControl(slot,false)}>Pause</button><button onClick={expand}>{expanded?"Collapse terminal":"Maximize"}</button></div>
+  </header>
+  <div className="qt-feed"><span>MT5 {panel?.terminal_process||"Unknown"}</span>
+   <span>Account {panel?.demo_verified&&panel.connected?"Demo verified":panel?.connection_state||"Unverified"}</span>
+   <span>Feed {panel?.market_state||"Waiting"}</span><span>Strategy {panel?.strategy_state||"Read-only"}</span>
+   {!panel?.connected&&<button onClick={()=>void reconnect()}>Retry connection</button>}</div>
+  {(panel?.reason||retry)&&<p className="qt-muted" role="status">{retry||panel?.reason}</p>}
+  <div className="qt-market"><div className="qt-actions">
+   <SymbolPicker slot={slot} current={panel?.symbol||visibleChart?.symbol} epoch={panel?.stream_epoch} connected={!!panel?.connected} onPick={s=>onSelect(slot,s,panel?.timeframe||visibleChart?.timeframe||"M15")}/>
+   <select aria-label={NAMES[slot]+" timeframe"} value={panel?.timeframe||visibleChart?.timeframe||"M15"} disabled={!panel?.connected||loading} onChange={e=>onSelect(slot,panel?.symbol||visibleChart?.symbol||"",e.target.value)}>{frames.map(t=><option key={t.name}>{t.name}</option>)}</select>
+   <span>Bid <b>{fmt(visibleChart?.tick?.bid,digits)}</b></span><span>Ask <b>{fmt(visibleChart?.tick?.ask,digits)}</b></span>
+   <span>Spread <b>{visibleChart?.point&&visibleChart.tick?.bid!=null&&visibleChart.tick.ask!=null?fmt((visibleChart.tick.ask-visibleChart.tick.bid)/visibleChart.point,1):"—"} pts</b></span>
+  </div></div>
+  {loading?<div className="qt-empty">Loading verified selection…</div>:
+   <>{visibleChart&&!matching&&<p className="qt-muted">Cached chart · {visibleChart.symbol} {visibleChart.timeframe}</p>}<Chart data={visibleChart} live={live} expanded={expanded} onExpand={expand}/></>}
+  <FeedMetrics chart={visibleChart} health={health}/>
+  <div className="qt-account">{[["Balance",a?.balance],["Equity",a?.equity],["Floating P&L",a?.profit],["Margin",a?.margin],
+   ["Free margin",a?.margin_free],["Margin level",a?.margin_level],["Drawdown",accountCurrent?panel?.drawdown_pct:undefined],["Leverage",a?.leverage]].map(([label,value])=>
+    <div key={String(label)}><small>{String(label)}</small><b>{fmt(value,label==="Leverage"?0:2)}{label==="Drawdown"||label==="Margin level"?"%":""}</b></div>)}
+   <div><small>Currency</small><b>{accountCurrent?panel?.currency:"—"}</b></div>
+  </div>
+  <WorkspaceTabs slot={slot} panel={accountCurrent?panel:undefined} chart={visibleChart}/>
+ </section>;
+}
+function performanceNow(){return typeof performance==="undefined"?0:performance.now();}
+
+export default function QuadTerminal({panels,synchronized,launcher,onControl,onPanel,onSummary}:{panels:Panel[];synchronized:boolean;
+ launcher:string;onControl:(slot:string,v:boolean)=>void;onPanel:(p:Panel)=>void;onSummary:(s:boolean,r:boolean)=>void}){
+ const {charts,health,transport}=useMarketStream(onPanel,onSummary);
  const [frames,setFrames]=useState<Frame[]>([]);
  useEffect(()=>{let alive=true;api<Frame[]>("/api/demo/timeframes").then(v=>{if(alive)setFrames(v);}).catch(()=>{});
   return()=>{alive=false;};},[]);
- const [clock,setClock]=useState(0),[sync,setSync]=useState(false),[symbol,setSymbol]=useState(""),[tf,setTf]=useState("M15");
+ const [sync,setSync]=useState(false),[symbol,setSymbol]=useState(""),[tf,setTf]=useState("M15");
  const [expanded,setExpanded]=useState<Slot|null>(null),[pending,setPending]=useState<Partial<Record<Slot,number>>>({}),[message,setMessage]=useState("");
- useEffect(()=>{const t=setInterval(()=>setClock(performance.now()),500);
-  const focus=()=>setClock(performance.now());window.addEventListener("focus",focus);document.addEventListener("visibilitychange",focus);
-  return()=>{clearInterval(t);window.removeEventListener("focus",focus);document.removeEventListener("visibilitychange",focus);};
- },[]);
+ const intents=useRef<Partial<Record<Slot,number>>>({});
+ const queues=useRef<Partial<Record<Slot,Promise<void>>>>({});
+ const expand=useCallback((slot:Slot)=>setExpanded(v=>v===slot?null:slot),[]);
  useEffect(()=>{
-  const done=SLOTS.filter(s=>pending[s]!=null&&(charts[s]?.generation===pending[s]||
+  const done=SLOTS.filter(s=>pending[s]!=null&&pending[s]!>=0&&(charts[s]?.generation===pending[s]||
    (health[s]?.selection.generation===pending[s]&&health[s]?.selection.state==="rejected")||
+   (health[s]?.generation===pending[s]&&health[s]?.selection.state==="applied")||
    (health[s]?.selection.generation!=null&&health[s]!.selection.generation>pending[s]!)));
   if(!done.length)return;
-  const errors=done.map(s=>(health[s]?.selection.generation??-1)>pending[s]!?NAMES[s]+": selection superseded":
-   health[s]?.selection.state==="rejected"?NAMES[s]+": "+(health[s]?.selection.reason||"Rejected"):null).filter(Boolean);
+  const errors=done.map(s=>health[s]?.selection.state==="rejected"?NAMES[s]+": "+(health[s]?.selection.reason||"Rejected"):null).filter(Boolean);
   if(errors.length)setMessage(errors.join(" · "));
   setPending(p=>{const next={...p};done.forEach(s=>delete next[s]);return next;});
  },[charts,health,pending]);
+ useEffect(()=>{
+  if(!Object.keys(pending).length)return;
+  const t=setTimeout(()=>{
+   setPending({});setMessage("Selection timed out. Check the active instrument before retrying.");
+  },15000);
+  return()=>clearTimeout(t);
+ },[pending]);
  useEffect(()=>{const esc=(e:KeyboardEvent)=>{if(e.key==="Escape")setExpanded(null);};window.addEventListener("keydown",esc);return()=>window.removeEventListener("keydown",esc);},[]);
- const apply=async(slots:readonly Slot[],s:string,t:string)=>{
-  setMessage("");if(!s.trim()){setMessage("Enter an exact broker symbol.");return;}
-  const results=await Promise.allSettled(slots.map(async slot=>{
-   const current=await api<Selection>("/api/demo/"+slot+"/selection");
-   const result=await api<Selection>("/api/demo/"+slot+"/selection",{symbol:s,timeframe:t,expected_generation:current.generation});
-   setPending(p=>({...p,[slot]:result.generation}));
-  }));
-  const failures=results.flatMap((r,i)=>r.status==="rejected"?[NAMES[slots[i]]+": "+String(r.reason?.message||r.reason)]:[]);
-  if(failures.length)setMessage(failures.join(" · "));
- };
- const choose=(slot:Slot,s:string,t:string)=>{if(sync){setSymbol(s);setTf(t);void apply(SLOTS,s,t);}else void apply([slot],s,t);};
+ const apply=useCallback(async(slots:readonly Slot[],s:string,t:string)=>{
+  setMessage("");
+  if(!s.trim()||!frames.some(f=>f.name===t)){setMessage("Enter an exact broker symbol and supported timeframe.");return;}
+  const ids:Partial<Record<Slot,number>>={};
+  slots.forEach(slot=>{ids[slot]=(intents.current[slot]||0)+1;intents.current[slot]=ids[slot];});
+  const checked=await Promise.allSettled(slots.map(slot=>api("/api/demo/"+slot+"/symbol-info?symbol="+encodeURIComponent(s))));
+  const invalid=checked.flatMap((r,i)=>r.status==="rejected"?[NAMES[slots[i]]+": "+String(r.reason?.message||r.reason)]:[]);
+  if(invalid.length){setMessage(invalid.join(" · "));return;}
+  for(const slot of slots){
+   const id=ids[slot];
+   if(intents.current[slot]!==id)continue;
+   setPending(p=>({...p,[slot]:-1}));
+   const job=(queues.current[slot]||Promise.resolve()).catch(()=>{}).then(async()=>{
+    if(intents.current[slot]!==id)return;
+    try{
+     const current=await api<Selection>("/api/demo/"+slot+"/selection");
+     if(intents.current[slot]!==id)return;
+     const result=await api<Selection>("/api/demo/"+slot+"/selection",{symbol:s,timeframe:t,expected_generation:current.generation});
+     if(intents.current[slot]===id)setPending(p=>({...p,[slot]:result.generation}));
+    }catch(e){
+     if(intents.current[slot]===id){setPending(p=>{const n={...p};delete n[slot];return n;});
+      setMessage(NAMES[slot]+": "+(e as Error).message);}
+    }
+   });
+   queues.current[slot]=job;
+  }
+ },[frames]);
+ const choose=useCallback((slot:Slot,s:string,t:string)=>{
+  if(sync){setSymbol(s);setTf(t);void apply(SLOTS,s,t);}else void apply([slot],s,t);
+ },[sync,apply]);
  const count=panels.filter(p=>p.connected).length;
  const aligned=synchronized&&SLOTS.every(s=>health[s]?.connected&&health[s]?.tick_fresh);
+ const distinct=new Set(panels.filter(p=>p.connected).map(p=>p.symbol)).size>1;
  return <>
   <div className="qt-global"><div><strong>Trading Studio</strong> <span className="cc-badge">DEMO ONLY</span></div>
    <span>Launcher {launcher} · {count}/4 connected · {transport}</span>
    <div className="qt-actions"><button className={!sync?"active":""} onClick={()=>setSync(false)}>Independent</button>
     <button className={sync?"active":""} onClick={()=>{setSync(true);setSymbol(charts.wyckoff?.symbol||"");setTf(charts.wyckoff?.timeframe||"M15");}}>Sync mode</button>
-    <span className={"qt-state "+(aligned?"live":"")}>{aligned?"Bars aligned":"Not synchronized"}</span></div>
-   <div className="qt-actions"><input aria-label="Exact broker symbol for all terminals" placeholder="Exact broker symbol" value={symbol} onChange={e=>setSymbol(e.target.value)}/>
+    <span className={"qt-state "+(aligned?"live":"")}>{aligned?"Bars aligned":!sync&&distinct?"Independent instruments":"Bars not aligned"}</span></div>
+   {sync&&<div className="qt-actions"><input aria-label="Exact broker symbol for all terminals" placeholder="Exact broker symbol" value={symbol} onChange={e=>setSymbol(e.target.value)}/>
     <select aria-label="Timeframe for all terminals" value={tf} onChange={e=>setTf(e.target.value)}>{frames.map(t=><option key={t.name}>{t.name}</option>)}</select>
-    <button onClick={()=>void apply(SLOTS,symbol,tf)}>Apply to all</button></div>
+    <button onClick={()=>void apply(SLOTS,symbol,tf)}>Apply to all</button></div>}
   </div>
   {message&&<div className="alert" role="status">{message}</div>}
   <div className="qt-grid">{SLOTS.map(slot=><Terminal key={slot} slot={slot} frames={frames} panel={panels.find(p=>p.slot===slot)} chart={charts[slot]} health={health[slot]}
-   clock={clock} pending={pending[slot]} expanded={expanded===slot} onExpand={()=>setExpanded(expanded===slot?null:slot)} onSelect={choose} onControl={onControl}/>)}</div>
+   pending={pending[slot]} expanded={expanded===slot} onExpand={expand} onSelect={choose} onControl={onControl}/>)}</div>
  </>;
 }

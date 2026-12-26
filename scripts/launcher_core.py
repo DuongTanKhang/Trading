@@ -78,11 +78,13 @@ def validate_config(root):
     if not isinstance(cfg, dict):
         raise RuntimeError("Missing or invalid MT5 configuration")
     try:
-        rows = [verify_config(cfg[s]) for s in SLOTS]
+        from app.account_manager import AccountStore, terminal_path, identity
+        store=AccountStore(root/"backend"/"data"/"demo")
+        rows = [verify_config(store.config(s,cfg[s])[0] if store.path.exists() else cfg[s]) for s in SLOTS]
         paths = [Path(c["terminal_path"]).resolve() for c in rows]
         if any(p.name.lower() != "terminal64.exe" or not p.is_file() for p in paths):
             raise ValueError()
-        if len({str(p.parent).casefold() for p in paths}) != 4 or len({int(c["login"]) for c in rows}) != 4:
+        if len({str(p.parent).casefold() for p in paths}) != 4 or len({identity(c["server"],c["login"]) for c in rows}) != 4:
             raise ValueError()
     except (ValueError, KeyError, TypeError, OSError):
         raise RuntimeError("Four valid, distinct demo accounts and portable terminals are required") from None
@@ -125,6 +127,8 @@ class Supervisor:
         self.log = None
         self.env = None
         self.web_mode = "development"
+        self.slot_stops = {}
+        self.switches = None
 
     def emit(self, state, detail=""):
         self.phase = state
@@ -232,18 +236,28 @@ class Supervisor:
                    STUDIO_STATE_DIR=str(self.state), BACKEND_URL="http://127.0.0.1:8000")
         return env
 
-    def argv(self, role):
+    def argv(self, role, candidate=None):
         if role == "api":
-            return [self.python, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000"], self.root / "backend"
+            return [self.python, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000", "--timeout-keep-alive", "30"], self.root / "backend"
         if role == "web":
             return [self.node, self.next, "start" if self.web_mode == "production" else "dev",
                     "--hostname", "127.0.0.1", "--port", "3100"], self.root / "frontend"
-        return [self.python, "-m", "app.demo_worker", "--slot", role, "--config", self.root / "mt5" / "demo.config.json"], self.root / "backend"
+        argv=[self.python, "-m", "app.demo_worker", "--slot", role, "--config", self.root / "mt5" / "demo.config.json",
+              "--profile-store", self.state]
+        if candidate:argv += ["--candidate-request",candidate]
+        return argv, self.root / "backend"
 
-    def spawn(self, role):
-        argv, cwd = self.argv(role)
+    def spawn(self, role, candidate=None):
+        argv, cwd = self.argv(role, candidate)
         env = self.child_env()
         env["STUDIO_WORKER_STOP_FILE"] = str(self.home / "requests" / (self.session + ".stop"))
+        if role in SLOTS:
+            previous=self.slot_stops.get(role)
+            if previous:previous.unlink(missing_ok=True)
+            stop=self.home/"requests"/(self.session+"."+role+"."+uuid.uuid4().hex+".stop")
+            stop.parent.mkdir(parents=True,exist_ok=True)
+            self.slot_stops[role]=stop
+            env["STUDIO_SLOT_STOP_FILE"]=str(stop)
         log = self.logger(role)
         p = subprocess.Popen([str(x) for x in argv], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, shell=False,
@@ -307,7 +321,7 @@ class Supervisor:
         for s in SLOTS:
             demo_state.command(s, False)
 
-    def start(self, allow_switch=False):
+    def start(self, allow_switch=False, open_dashboard=True):
         if not self.lock.acquire():
             raise RuntimeError("Launcher already running")
         self.log = self.logger("supervisor")
@@ -317,6 +331,13 @@ class Supervisor:
                 raise RuntimeError("Orphan session detected; use Stop Studio recovery before starting")
             self.emit("PREFLIGHT"); self.preflight(allow_switch)
             self.pause()
+            from app.account_manager import AccountStore
+            from account_switch import SwitchController
+            profiles=AccountStore(self.state).migrate(self.root/"mt5"/"demo.config.json")
+            self.secrets += [str(p[k]) for p in profiles["profiles"].values() for k in ("login","server")]
+            self.secrets += [t["path"] for t in profiles["terminals"].values()]
+            self.switches=SwitchController(self)
+            self.switches.recover()
             self.start_database()
             self.emit("STARTING_API"); self.spawn("api"); self.wait_api()
             self.emit("STARTING_WEB"); self.spawn("web"); self.wait_web()
@@ -326,7 +347,7 @@ class Supervisor:
             self.emit("READY", "Workers run read-only")
             self.publish()
             import webbrowser
-            webbrowser.open("http://localhost:3100")
+            if open_dashboard:webbrowser.open("http://localhost:3100")
             last = time.time()
             while not self.stop_event.wait(2):
                 now = time.time()
@@ -336,6 +357,7 @@ class Supervisor:
                     self.pause()
                 last = now
                 try:
+                    self.switches.tick()
                     self.monitor()
                     health = http_json("http://127.0.0.1:8000/health")
                     if health.get("status") != "ok" or health.get("database") != "postgresql":
@@ -354,6 +376,7 @@ class Supervisor:
 
     def monitor(self):
         for role, p in list(self.processes.items()):
+            if self.switches and role in self.switches.jobs:continue
             if p.poll() is None:
                 continue
             self.pause()
@@ -421,6 +444,7 @@ class Supervisor:
             if current.get("session_id") == self.session:
                 (self.home / "runtime.json").unlink(missing_ok=True)
             stop.unlink(missing_ok=True)
+            for path in self.slot_stops.values():path.unlink(missing_ok=True)
             self.emit("STOPPED", "PostgreSQL and MT5 terminals left running")
 
 

@@ -1,38 +1,38 @@
-# Quad MT5 Demo Terminal
+# Quad MT5 Terminal
 
-Mở [Command Center](http://localhost:3100) và chọn **MT5 Demo**. Windows One-click Launcher vẫn quản lý API, web và đúng bốn worker. PostgreSQL tiếp tục chạy trong Docker. Mỗi worker dùng một terminal portable và một tài khoản demo riêng. Không có đường gửi lệnh thủ công trên biểu đồ.
+Mở [Command Center](http://localhost:3100) và chọn **MT5 Demo**. Windows One-click Launcher quản lý API, web và bốn worker độc lập. PostgreSQL chạy trong Docker. Mỗi worker xác minh terminal portable và tài khoản demo riêng. Launcher luôn khởi động worker ở chế độ chỉ đọc.
 
-## Chọn dữ liệu và điều khiển
+## Danh mục và biểu đồ
 
-- Chọn tên mã trên từng terminal để mở danh mục của chính broker đó. Tìm theo tên hoặc mô tả, đánh dấu Favorites, xem Recent và tải thêm kết quả. Hậu tố của broker được giữ nguyên. Refresh yêu cầu worker tải lại danh mục.
-- Chọn M1, M5, M15, M30, H1, H4 hoặc D1. Khi đổi, chiến lược được Pause. Worker chỉ xác nhận khi đọc được dữ liệu và không có vị thế, lệnh chờ hoặc intent chưa đối chiếu. Không tự Start sau khi đổi.
-- Independent cho phép bốn lựa chọn riêng. Sync mode gửi cùng mã chính xác và timeframe đến từng worker. Mỗi broker tự xác minh mã. Nếu một broker không có mã đó, giao diện báo lỗi của slot tương ứng. Trạng thái Bars aligned cần cùng mã, timeframe và nến đóng ở cả bốn.
-- Kéo biểu đồ để xem lịch sử, dùng con lăn hoặc nút +/− để zoom. Chọn Fit / Reset để về cuối, hoặc Maximize để mở rộng terminal. Có thể đổi Candles/Line, bật tín hiệu, Bid/Ask, Auto-scroll và trục UTC/Việt Nam.
-- Positions và Pending Orders đọc từ tài khoản của slot. History hiển thị 30 ngày, lọc theo tài khoản hoặc magic chiến lược, toàn bộ mã hoặc mã đang xem. Journal là nhật ký nội bộ. Signals chỉ dùng các nến đã đóng. Risk & Settings hiển thị giới hạn và điều kiện chặn.
-- Nến đang hình thành lấy trực tiếp từ MT5 tại index 0. Nến đã đóng dùng index 1 trở đi. Giá Bid/Ask và thời gian tick đến từ đúng worker. Không tạo nến khi không có dữ liệu.
-- Countdown dùng thời gian server và đồng hồ monotonic của trình duyệt. Khi thiếu bằng chứng về khoảng nến, gặp khoảng nghỉ hoặc feed cũ, countdown ẩn. D1 chưa có lịch phiên broker đã xác minh nên không hiển thị thời gian đóng dự đoán hoặc cho phép Start. Vẫn có thể xem lịch sử và phân tích D1. Khi hết giờ mà chưa có nến mới, hiển thị Awaiting next bar.
-- MT5 LIVE chỉ xuất hiện khi worker và tick còn mới. Stale/Waiting/Offline có thể vẫn xem được lịch sử. Feed age và độ trễ HTTP phụ thuộc đồng bộ đồng hồ. Không dùng giá stale để Start.
+- Chọn tên mã trên từng terminal để mở danh mục broker. Tìm theo tên hoặc mô tả, lọc nhóm, lưu Favorites/Recent và tải thêm kết quả. Tên mã và hậu tố được giữ nguyên.
+- Catalog sẵn sàng sau khi xác minh tài khoản và tải danh sách, độc lập với tình trạng nến và strategy. Khi mất kết nối, danh mục đã xác minh có thể hiện ở chế độ Cached / Offline. Không thể chọn mã từ cache.
+- Chọn M1, M5, M15, M30, H1, H4 hoặc D1. Đổi mã hay timeframe sẽ Pause chiến lược. Worker kiểm tra tài khoản, danh mục, vị thế, lệnh chờ và intent trước khi áp dụng.
+- Independent cho phép mỗi slot dùng mã và timeframe riêng. Sync mode kiểm tra mã ở cả bốn broker trước khi gửi yêu cầu. Nếu có lỗi sau bước kiểm tra, giao diện báo slot bị lỗi. Bars aligned yêu cầu cùng mã, timeframe, nến đóng và phiên hợp lệ.
+- Biểu đồ dùng OHLC của MT5, nến đóng từ index 1 và nến đang hình thành từ index 0. Giá Bid/Ask và chart mode lấy từ đúng terminal. Không tạo nến từ giá mid.
+- Biểu đồ cũ được đánh dấu Cached khi phiên hoặc lựa chọn chưa khớp. Nến mới chỉ xuất hiện khi MT5 xác nhận. Positions, Pending Orders và History phân biệt dữ liệu rỗng với dữ liệu chưa có. History hỗ trợ Account / Strategy Only và lọc theo mã.
 
-## Hồ sơ rủi ro
+## Trạng thái và an toàn
 
-Không tự áp dụng lot hoặc stop của mã cũ cho mã mới. Để cho phép Start, người vận hành phải xác minh thông số của từng mã và khai báo trong phần `risk_profiles` của từng slot trong file cấu hình cục bộ `mt5/demo.config.json`. Khóa là tên chính xác do broker trả về. Các trường bắt buộc gồm `verified`, `volume`, `max_spread_points`, `max_tick_age_sec`, `stop_points`, `take_points`, `fill_mode` và `max_loss_pct`. Chỉ đặt `verified: true` sau khi xác minh thực tế. Không thêm mật khẩu vào file.
+MT5 process, tài khoản, feed và strategy có trạng thái riêng. Broker demo còn kết nối khi feed stale hoặc strategy thiếu dữ liệu. History lỗi không làm mất catalog. **Retry connection** chỉ yêu cầu worker do launcher quản lý tự kết nối lại. API xác minh quyền sở hữu và giới hạn một yêu cầu mỗi 30 giây. Không có thao tác chạy shell hoặc đóng terminal từ nút này.
 
-Giới hạn tài khoản như `min_free_margin`, `max_drawdown_pct`, `max_daily_loss_pct` và `max_daily_entries` vẫn lấy từ cấu hình gốc. Việc chuyển mã không xóa ledger. Worker do launcher khởi động vẫn là read-only. Quy trình bật demo có điều kiện trong README vẫn yêu cầu khởi động worker đã xác minh với `--arm-demo` và Start riêng trên dashboard. Pause không đóng vị thế.
+Mỗi kết nối mới có stream ID và epoch tăng dần. Generation xác định lựa chọn, sequence xác định thứ tự bản tin. Client loại phản hồi cũ, lấy snapshot khi mất chuỗi và giữ chart cũ ở trạng thái stale trong lúc chờ.
 
-## Luồng dữ liệu
+Start yêu cầu worker được arm theo quy trình demo có điều kiện, tài khoản demo đã xác minh, dữ liệu hợp lệ, profile đúng mã, ledger và các risk guard đạt yêu cầu. Launcher mặc định không arm. Khi có vị thế hoặc lệnh chờ, strategy có thể tiếp tục quan sát mà không mở thêm lệnh. Pause, reconnect, lỗi risk, đổi mã hoặc restart không tự cấp lại quyền gửi lệnh. Pause không đóng vị thế hoặc sửa SL/TP.
 
-`quad_worker.py` sở hữu kết nối MT5 duy nhất của mỗi slot, lấy quote và forming bar mỗi 250 ms mặc định. Có thể chỉnh `STUDIO_MARKET_POLL_SEC` trong khoảng 0,2–1 giây. Catalog được cache theo tài khoản và phiên worker trong 10 phút. Tài khoản/vị thế được đọc khoảng 2 giây, lịch sử 30 giây. Chiến lược chỉ phân tích lại khi nến mới được xác nhận hoặc đổi mã.
+Hồ sơ rủi ro phải được xác minh riêng cho từng mã trong cấu hình cục bộ. Các giới hạn tài khoản và intent ledger vẫn được giữ nguyên. Không dùng profile của mã này cho mã khác.
 
-`quad_market.py` quản lý IPC atomic, generation và snapshot. API chỉ đọc IPC. SSE tại `/api/demo/stream` multiplex bốn slot, phát snapshot, tick, forming_bar, closed_bar, account, selection_ack, market_status và heartbeat. Khi mất chuỗi, client lấy snapshot mới. Polling dự phòng có backoff. Ledger và intent vẫn dùng ghi bền vững.
+## Thời gian và độ trễ
 
-Đo SSE tại máy cục bộ bằng `.\.venv\Scripts\python.exe scripts\benchmark-quad.py --seconds 20`. Kết quả HTTP client không thay thế phép đo render trình duyệt hoặc đối chiếu tick trực tiếp với MT5.
+Raw tick time và bar timestamp được giữ nguyên. Epoch có vẻ hợp lý chưa đủ để xác nhận cơ sở thời gian broker. Nếu chưa có đối chiếu native MT5, để time_basis_verified chưa bật. Khi cơ sở thời gian đã được xác minh độc lập cho terminal, cờ cục bộ này cho phép hiển thị UTC/Việt Nam và countdown nếu tick mới, nến liên tiếp và các kiểm tra khác đều đạt. D1 luôn khóa dự đoán thời điểm đóng và Start khi chưa có lịch phiên được xác minh.
 
-## Tài liệu MT5
+Countdown dùng mốc server và đồng hồ monotonic của trình duyệt. Khi hết thời gian mà chưa có nến mới, giao diện hiển thị Awaiting next bar. Feed stale hoặc thời gian không đáng tin sẽ ẩn countdown.
 
-- [copy_rates_from_pos](https://www.mql5.com/en/docs/python_metatrader5/mt5copyratesfrompos_py)
-- [symbols_get](https://www.mql5.com/en/docs/python_metatrader5/mt5symbolsget_py)
-- [symbol_info_tick](https://www.mql5.com/en/docs/python_metatrader5/mt5symbolinfotick_py)
-- [positions_get](https://www.mql5.com/en/docs/python_metatrader5/mt5positionsget_py)
-- [orders_get](https://www.mql5.com/en/docs/python_metatrader5/mt5ordersget_py)
+SSE tại /api/demo/stream multiplex bốn slot với snapshot, tick, forming_bar, closed_bar, market_heartbeat, account, selection_ack, market_status và heartbeat. Các mốc worker nhận dữ liệu, worker publish, API publish và client nhận được tách riêng. Feed age không phải độ trễ truyền. Đồng hồ lệch hiển thị Clock mismatch. Heartbeat không tính là tick mới.
 
-MT5 Python trả thời gian theo UTC. Không suy đoán độ lệch múi giờ broker. Trục giờ broker và thời điểm đóng D1 cần bằng chứng lịch phiên riêng trước khi có thể hiển thị.
+Đo SSE bằng .\.venv\Scripts\python.exe scripts\benchmark-quad.py --seconds 20. Đo CPU/RAM nhóm dịch vụ bằng .\scripts\benchmark-runtime.ps1 -Seconds 10. Kiểm thử Chrome độc lập bằng node scripts/acceptance-browser.mjs. Script này đổi lựa chọn read-only rồi khôi phục mã và timeframe ban đầu. Có thể đặt STUDIO_CHROME nếu Chrome nằm ở đường dẫn khác.
+
+## Chẩn đoán
+
+Log worker nằm trong thư mục launcher logs. Bản ghi chẩn đoán có stage, mã lỗi SDK, loại exception, thời điểm và số lần thử. UI không hiển thị đường dẫn terminal hay định danh tài khoản đầy đủ. Các lỗi catalog, history và strategy có chu kỳ thử lại riêng. Xem [kết quả kiểm thử](TEST_RESULTS.md) để biết phạm vi đã xác minh và phần còn chờ.
+
+Tài liệu API MT5 gồm [copy_rates_from_pos](https://www.mql5.com/en/docs/python_metatrader5/mt5copyratesfrompos_py), [symbols_get](https://www.mql5.com/en/docs/python_metatrader5/mt5symbolsget_py) và [symbol_info_tick](https://www.mql5.com/en/docs/python_metatrader5/mt5symbolinfotick_py).

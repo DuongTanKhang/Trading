@@ -11,7 +11,7 @@ from .process_lock import FileLock
 
 TIMEFRAMES = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800,
               "H1": 3600, "H4": 14400, "D1": None}
-KINDS = ("market", "chart", "catalog", "selection", "selection-ack", "catalog-refresh", "active", "history")
+KINDS = ("market", "chart", "catalog", "selection", "selection-ack", "catalog-refresh", "active", "history", "session", "reconnect")
 FIAT = set("USD EUR GBP JPY CHF CAD AUD NZD NOK SEK DKK SGD HKD CNY CNH MXN ZAR TRY PLN HUF CZK".split())
 
 
@@ -26,9 +26,12 @@ def read(slot, kind, default=None):
 
 
 def read_strict(slot, kind, default=None):
-    try:return json.loads(path(slot, kind).read_text(encoding="utf-8"))
-    except FileNotFoundError:return default
-    except (OSError, ValueError):raise RuntimeError("Market state unreadable") from None
+    for attempt in range(6):
+        try:return json.loads(path(slot, kind).read_text(encoding="utf-8"))
+        except FileNotFoundError:return default
+        except (OSError, ValueError):
+            if attempt == 5:raise RuntimeError("Market state unreadable") from None
+            time.sleep(.02 * (attempt+1))
 
 
 def write(slot, kind, data, durable=False):
@@ -60,8 +63,8 @@ def category(s):
     return "Other"
 
 
-def catalog(mt):
-    symbols = mt.symbols_get()
+def catalog(mt, symbols=None):
+    symbols = mt.symbols_get() if symbols is None else symbols
     if symbols is None:raise RuntimeError("MT5 symbol catalog unavailable")
     result = []
     for s in symbols:
@@ -88,7 +91,7 @@ def finite(value):
     try:
         n = float(value)
         return n if math.isfinite(n) else None
-    except (TypeError, ValueError):return None
+    except (TypeError, ValueError, OverflowError):return None
 
 
 def rate(row):
@@ -107,6 +110,27 @@ def rates(raw):
         raise RuntimeError("Invalid MT5 bar order")
     return bars
 
+
+def available_rates(raw):
+    """Keep only valid chart bars. Strategy must also check the rejected count."""
+    if raw is None:return [], 0
+    out, rejected = [], 0
+    for row in raw:
+        try:
+            b = rate(row)
+            if b["time"] <= 0 or b["tick_volume"] < 0 or b["real_volume"] < 0:
+                raise ValueError()
+            if out and b["time"] <= out[-1]["time"]:raise ValueError()
+            out.append(b)
+        except (RuntimeError, ValueError, TypeError, OverflowError, KeyError, IndexError):
+            rejected += 1
+    return out, rejected
+
+def new_session(slot):
+    previous = read_strict(slot, "session", {}) or {}
+    epoch = int(previous.get("epoch", 0)) + 1
+    write(slot, "session", {"epoch": epoch}, durable=True)
+    return epoch, uuid.uuid4().hex
 
 def close_time(tf, forming, closed):
     seconds = TIMEFRAMES.get(tf)
@@ -136,7 +160,7 @@ def selection(slot):
             "reason": ack.get("reason") if ack.get("generation") == req.get("generation") else None}
 
 
-def request_selection(slot, symbol, timeframe, expected):
+def request_selection(slot, symbol, timeframe, expected, account_key=None, stream_id=None):
     lock = FileLock(state.ROOT / f"{slot}.selection.guard")
     if not lock.acquire():raise RuntimeError("Selection busy")
     try:
@@ -144,7 +168,8 @@ def request_selection(slot, symbol, timeframe, expected):
         generation = int(current.get("generation", 0))
         if expected != generation:raise RuntimeError("Selection generation changed")
         req = {"slot": slot, "symbol": symbol, "timeframe": timeframe, "generation": generation+1,
-               "request_id": uuid.uuid4().hex, "requested_at": time.time()}
+               "request_id": uuid.uuid4().hex, "requested_at": time.time(),
+               "account_key": account_key, "stream_id": stream_id}
         state.command(slot, False)
         write(slot, "selection", req, durable=True)
         return selection(slot)
@@ -168,7 +193,7 @@ def acknowledge(slot, req, state_name, reason=None, account_key=None):
 def chart_snapshot(slot):
     chart = read(slot, "chart", {}) or {}
     market = read(slot, "market", {}) or {}
-    if not chart or not market or any(chart.get(k) != market.get(k) for k in ("generation", "stream_id", "symbol", "timeframe", "chart_revision")):
+    if not chart or not market or any(chart.get(k) != market.get(k) for k in ("generation", "stream_id", "stream_epoch", "symbol", "timeframe", "chart_revision")):
         return None
     return {**chart, **market, "type": "snapshot", "slot": slot, "published_at_ms": int(time.time()*1000)}
 
@@ -179,9 +204,9 @@ def stream_update(slot, previous):
     forming = market.get("forming_bar") or {}
     fingerprint = tuple(forming.get(k) for k in ("time","open","high","low","close","tick_volume","real_volume"))
     key = (market.get("stream_id"), market.get("generation"), market.get("sequence"),
-           market.get("chart_revision"), fingerprint)
+           market.get("chart_revision"), fingerprint, market.get("stream_epoch"))
     if key == previous:return None, previous
-    contiguous = previous is not None and key[:2] == previous[:2] and key[2] == previous[2]+1
+    contiguous = previous is not None and key[:2] == previous[:2] and key[5] == previous[5] and key[2] == previous[2]+1
     if not contiguous or key[3] != previous[3]:
         snapshot = chart_snapshot(slot)
         if not snapshot:return None, previous
@@ -191,15 +216,32 @@ def stream_update(slot, previous):
                        "events":snapshot.get("events", []), "published_at_ms":int(time.time()*1000)}
             return message, key
         return snapshot, key
-    kind = "forming_bar" if key[4] != previous[4] else "tick"
+    kind = ("forming_bar" if key[4] != previous[4] else
+            "market_heartbeat" if market.get("new_tick") is False else "tick")
     return {**market, "type":kind, "slot":slot, "published_at_ms":int(time.time()*1000)}, key
 
 
-def list_symbols(slot, query="", category_name="", limit=50, cursor=0):
-    data = read(slot, "catalog", {}) or {}
+_catalog_cache = {}
+
+def cached_catalog(slot):
+    file = path(slot, "catalog")
+    try:
+        stat = file.stat()
+        signature = (stat.st_mtime_ns, stat.st_size)
+        entry = _catalog_cache.get(str(file))
+        if entry and entry[0] == signature:return entry[1]
+        data = read(slot, "catalog", {}) or {}
+        _catalog_cache[str(file)] = (signature, data)
+        return data
+    except OSError:return {}
+
+def filter_symbols(data, query="", category_name="", limit=50, cursor=0):
     rows = data.get("symbols", [])
     q = query.casefold().strip()
     rows = [x for x in rows if (not category_name or category_name == "All" or x["category"] == category_name)
             and (not q or q in x["symbol"].casefold() or q in x["description"].casefold())]
     return {"symbols": rows[cursor:cursor+limit], "next_cursor": cursor+limit if cursor+limit < len(rows) else None,
             "total": len(rows), "updated_at": data.get("updated_at")}
+
+def list_symbols(slot, query="", category_name="", limit=50, cursor=0):
+    return filter_symbols(cached_catalog(slot), query, category_name, limit, cursor)

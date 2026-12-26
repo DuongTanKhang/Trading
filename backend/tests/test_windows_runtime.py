@@ -29,6 +29,7 @@ class WindowsRuntimeTests(unittest.TestCase):
         return {"storage_id": state.storage_id(), "runtime_mode": "WINDOWS_MT5_DEMO",
                 "heartbeat": now, "tick_epoch": now, "tick_max_age_sec": 10,
                 "connected": True, "demo_verified": True, "source": "mt5_demo",
+                "connection_state":"CONNECTED_DEMO", "market_state":"LIVE", "stream_epoch":1, "stream_id":"test",
                 "account_key": f"{i + 1:064x}", "login_key": f"{i + 1:064x}", "armed": True, "trade_ready": True,
                 "state": "PAUSED", "symbol": "EURUSD.a", "timeframe": "H1",
                 "last_bar": self.last_bar, "reconciliation_required": False,
@@ -98,7 +99,7 @@ class WindowsRuntimeTests(unittest.TestCase):
             self.assertLess(abs(time.time()-status["server_time"]), 5)
             self.assertTrue(status["start_all_ready"])
             self.assertNotIn("_account_key", status["panels"][0])
-            for change in ({"account_key": f"{1:064x}"}, {"login_key": f"{1:064x}"}, {"symbol": "OTHER"},
+            for change in ({"account_key": f"{1:064x}"}, {"symbol": "OTHER"},
                            {"last_bar": "different"}, {"timeframe": "INVALID"},
                            {"last_bar": "2999-01-01T00:00:00Z"}, {"armed": False},
                            {"reconciliation_required": True}, {"trade_ready": False},
@@ -163,7 +164,7 @@ class WindowsRuntimeTests(unittest.TestCase):
                   filling_mode=2, trade_exemode=2, trade_stops_level=1)
         send = Mock(side_effect=AssertionError("read-only worker sent an order"))
         mt = NS(ACCOUNT_TRADE_MODE_DEMO=0, TIMEFRAME_H1=1, initialize=lambda **kw: True,
-                terminal_info=lambda: NS(data_path=str(self.root)), account_info=lambda: account,
+                terminal_info=lambda: NS(data_path=str(self.root), connected=True), account_info=lambda: account,
                 symbol_select=lambda *a: True, symbol_info=lambda *a: info,
                 symbol_info_tick=lambda *a: tick, positions_get=lambda: [], shutdown=Mock(), order_send=send)
         bars = synthetic(80)

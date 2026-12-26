@@ -1,3 +1,14 @@
+# Multi-broker Account Manager — Windows verification
+
+- Backend unittest PASS 87/87, gồm migration, identity, giới hạn account xuyên slot, intent UNKNOWN, history, generation, switch và rollback bằng MT5 giả lập.
+- Frontend typecheck, 5/5 bài kiểm thử thời gian và production build PASS.
+- Chrome headless PASS bốn hộp thoại Account, danh sách profile và form không có trường mật khẩu.
+- Windows native PASS khởi động launcher và bốn worker MT5 Demo ở read-only. Migration tạo bốn profile từ config hiện có, giữ nguyên config và ledger cũ, có bản sao lưu cục bộ.
+- Xác minh lại profile Wyckoff hiện có đạt APPLIED. PID Wyckoff thay đổi, ba PID còn lại giữ nguyên. Cả bốn worker không armed, không yêu cầu giao dịch, không có vị thế hay intent cần đối chiếu ở thời điểm kiểm tra.
+- Docker Research PASS build API/web, health và web HTTP 200, chế độ RESEARCH_ONLY, yêu cầu chuyển tài khoản HTTP 403. Dùng PostgreSQL volume hiện có.
+- Chưa nghiệm thu chuyển sang một broker demo mới trên MT5 thật vì chưa có tài khoản demo thứ năm được cung cấp. Các trường hợp login thất bại, tài khoản thật, terminal trùng và chuyển khác profile được kiểm tra bằng dữ liệu giả lập. Chưa thao tác đăng nhập lần đầu trong cửa sổ MT5 native.
+- Không gửi lệnh giao dịch broker trong quá trình nghiệm thu.
+
 # v0.3 verification
 
 ## Windows launcher verification
@@ -88,3 +99,62 @@ Trong khoảng 20,9 giây, nhóm API/web/worker và tiến trình Python/Node co
 - `scripts/benchmark-quad.py`, `README.md`, `docs/QUAD_TERMINAL.md`, `docs/TEST_RESULTS.md` bổ sung đo đạc và hướng dẫn.
 
 Không thay đổi cấu hình MT5, schema nghiên cứu, dữ liệu PostgreSQL hay launcher.
+
+## Ổn định Quad MT5 — nghiệm thu Windows, 2026-12-26
+
+### Nguyên nhân và sửa lỗi
+
+Wyckoff trước đó bị BLOCKED vì kiểm tra strategy gộp OHLC, volume và spread. Đọc trực tiếp BTCU H1 từ MT5 xác nhận 3/300 nến có spread quy đổi vượt 1.000 bps, cao nhất khoảng 3.045 bps. Kết nối demo và portable vẫn hợp lệ. Worker cũ shutdown khi gặp lỗi này, khiến API từ chối catalog do không còn trạng thái connected đã xác minh. Các slot còn lại cũng có thể bị mất catalog khi gặp lỗi history hoặc strategy.
+
+Đã tách connection, market và strategy. Nến OHLC hợp lệ vẫn hiển thị, strategy tiếp tục bị khóa nếu spread không hợp lệ. Worker dùng một lần đọc nến đóng cho chart và strategy. Catalog được publish sau xác minh demo, không chờ phân tích. IPC và SSE có epoch, generation, sequence và kiểm tra phiên. Picker có debounce, hủy request cũ, refresh theo version và trạng thái cache. Lỗi đọc state ngắn hạn trên Windows được thử lại có giới hạn. Bộ điều khiển giữ khóa risk và intent, đồng thời phân biệt vị thế đang mở.
+
+### Kết quả thực tế
+
+| Hạng mục | Kết quả |
+| --- | --- |
+| Windows launcher | PASS, 6/6 role sống, 4/4 terminal64 đúng đường dẫn portable, 4/4 demo verified và storage match |
+| API | PASS, /health PostgreSQL ok, runtime WINDOWS_MT5_DEMO, real execution false, launcher Managed READY |
+| Catalog | PASS, Wyckoff 13.040, SMC 13.040, Elliott 13.040, Hybrid 13.040 |
+| Dữ liệu | PASS, mỗi slot có 300 nến đóng và nến index 0 từ SDK tại thời điểm kiểm tra |
+| Chrome | PASS, mở picker cả bốn slot, tìm XAUUSD, EURUSD, GBPUSD, USDJPY, US30, refresh giữ query |
+| Lựa chọn | PASS, Wyckoff EURUSD M15, SMC GBPUSD H1, Elliott USDJPY M30, Hybrid US30 M5; đồng bộ XAUUSD M15; chuỗi chọn nhanh kết thúc USDJPY |
+| Workspace | PASS, mở History và chuyển Strategy Only trên cả bốn panel; reload trang và khôi phục lựa chọn ban đầu |
+| Reconnect | PASS, yêu cầu reconnect SMC do launcher quản lý, epoch thay đổi và worker vẫn read-only; ba slot khác tiếp tục kết nối |
+| Backend | PASS, 73/73 unittest, gồm lỗi account/portable, spread, session, catalog, vị thế và risk pause bằng mock |
+| Frontend | PASS, 5/5 test thời gian và session fence, typecheck và production build |
+| Docker Research | PASS, build API/web, PostgreSQL health ok, web và research engine HTTP 200, RESEARCH_ONLY và demo control tắt |
+| Dữ liệu | PASS, launcher ghi nhận 1 dataset và 5 backtest trước/sau stop/start; không reset database hoặc sửa config MT5 |
+| Giao dịch | Không gửi lệnh broker. Cả bốn worker giữ read-only trong nghiệm thu |
+
+Trạng thái khi kiểm tra là Connected Demo và Stale Feed ở cả bốn slot. Wyckoff giữ BTCU H1 với strategy bị chặn do spread lịch sử. Ba slot còn lại giữ lựa chọn XAUUSD ban đầu và chưa có risk profile được xác minh cho mã đó.
+
+### Đo hiệu năng
+
+Chrome headless trên máy Windows hiển thị 4 chart, mỗi chart 300 nến đóng và 1 nến hình thành. Mẫu 3,0 giây có 181 frame, khoảng 60,2 FPS, frame dài nhất 17 ms. Thời gian từ client nhận đến layout effect tại bốn slot lần lượt 3, 3, 3 và 2 ms. Chrome dùng khoảng 0,233 giây CPU trong mẫu và khoảng 672 MiB working set. Đây là phép đo headless khi feed stale, không đại diện cho tải tick live.
+
+Thời gian từ thao tác chọn đến khi tên mã hiện trên UI lần lượt 1.249, 2.700, 2.513 và 470 ms. Nhóm API, web, worker và tiến trình con dùng 0,531 giây CPU trong 10,16 giây, trung bình 0,052 lõi và 603,7 MiB working set. Không tính Chrome, MT5, PostgreSQL hoặc Docker vào nhóm này.
+
+Mẫu SSE qua Next.js 20 giây có 40 market_heartbeat và 4 snapshot. Không có tick mới. Với 44 bản tin này, p50 / p95 / max theo mili giây như sau.
+
+| Mốc | p50 | p95 | Max |
+| --- | ---: | ---: | ---: |
+| Worker nhận → publish | 0 | 9 | 13 |
+| Worker publish → API publish | 85,5 | 772 | 1.267 |
+| API publish → HTTP client | 1,5 | 2 | 3 |
+| Worker nhận → HTTP client | 87,9 | 782,2 | 1.273,1 |
+
+Không dùng các số heartbeat để kết luận latency tick live. Thời gian API đến client phụ thuộc đồng bộ đồng hồ.
+
+### Còn chờ
+
+Feed không phát tick mới trong thời gian đo. Chưa xác minh đối chiếu trực quan Bid/Ask, OHLC và cơ sở thời gian với cửa sổ MT5 native khi thị trường mở, countdown tại rollover, hoặc latency tick live. Computer Use trên Windows báo lỗi không ghi được kernel assets sau khi thử lại. Thao tác dashboard đã được kiểm tra bằng Chrome headless thực tế. Start và countdown vẫn bị khóa khi thời gian hoặc điều kiện an toàn chưa được xác minh.
+
+### Tệp thay đổi
+
+- backend/app/quad_worker.py và demo_worker.py tách trạng thái, dùng chung nến đóng và kiểm tra risk trước entry.
+- backend/app/quad_market.py và demo_state.py quản lý IPC, epoch, catalog, cache và heartbeat.
+- backend/app/quad_diagnostics.py và process_lock.py bổ sung chẩn đoán đã lọc và kiểm tra tiến trình portable.
+- backend/app/main.py xác minh phiên cho API, phát SSE và giới hạn reconnect ở worker được quản lý.
+- frontend/app/quad-terminal.tsx, quad-time.ts và command-center.tsx xử lý picker, session fence, workspace, countdown và telemetry.
+- backend/tests, frontend/tests và scripts/benchmark-quad.py, benchmark-runtime.ps1, acceptance-browser.mjs bổ sung kiểm thử và đo đạc.
+- scripts/launcher_core.py và trading_launcher.py hỗ trợ chạy cùng supervisor ở chế độ headless cho nghiệm thu. Giao diện launcher Windows vẫn là điểm vào mặc định.

@@ -1,26 +1,23 @@
-"""One verified MT5 session per slot. SDK calls are serialized in this process."""
+"""One verified MT5 session per slot. All SDK calls run on its worker thread."""
 import math
 import os
 import time
-import uuid
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 
 from . import demo_state as state, quad_market as market
+from .quad_diagnostics import Diagnostics, REASONS, StageError, sdk
+from .process_lock import terminal_process_running
 
+class SavedLoginRequired(RuntimeError):
+    pass
 
 def fields(obj, names):
-    result = {}
+    out = {}
     for name in names.split():
-        value = getattr(obj, name, None)
-        if isinstance(value, (str, bool, int)) or value is None:
-            result[name] = value
-        elif isinstance(value, float):
-            result[name] = value if math.isfinite(value) else None
-        else:
-            result[name] = market.finite(value)
-    return result
-
+        v = getattr(obj, name, None)
+        out[name] = v if isinstance(v, (str, bool, int)) or v is None else market.finite(v)
+    return out
 
 def rows_or_none(rows, names):
     if rows is None:return None
@@ -34,23 +31,20 @@ def rows_or_none(rows, names):
         if not stamp:
             seconds = row.get("time") or row.get("time_setup")
             stamp = seconds*1000 if seconds else None
-        row["time_utc"] = datetime.fromtimestamp(stamp/1000,timezone.utc).isoformat() if stamp else None
+        row["time_utc"] = datetime.fromtimestamp(stamp/1000, timezone.utc).isoformat() if stamp else None
         result.append(row)
     return result
-
 
 def history(mt):
     end = datetime.now(timezone.utc)
-    rows = mt.history_deals_get(end-timedelta(days=30), end)
-    if rows is None:return None
+    rows = sdk(mt, "HISTORY_READ", mt.history_deals_get, end-timedelta(days=30), end)
     result = []
-    for x in rows:
-        row = fields(x, "ticket order time time_msc type entry magic position_id reason volume price commission swap profit fee symbol")
+    for item in rows:
+        row = fields(item, "ticket order time time_msc type entry magic position_id reason volume price commission swap profit fee symbol")
         stamp = row.get("time_msc") or (row["time"]*1000 if row.get("time") else None)
-        row["time_utc"] = datetime.fromtimestamp(stamp/1000,timezone.utc).isoformat() if stamp else None
+        row["time_utc"] = datetime.fromtimestamp(stamp/1000, timezone.utc).isoformat() if stamp else None
         result.append(row)
     return result
-
 
 def tick_data(tick, now):
     if tick is None:return None
@@ -60,6 +54,39 @@ def tick_data(tick, now):
             "source_time_msc": int(getattr(tick, "time_msc", 0)) or None,
             "received_at_msc": int(now*1000)}
 
+def verify_session(mt, base, w):
+    terminal = sdk(mt, "VERIFY_PORTABLE", mt.terminal_info)
+    try:w.verify_portable(mt, base, terminal)
+    except RuntimeError:raise StageError("VERIFY_PORTABLE") from None
+    if not getattr(terminal, "connected", False):
+        raise StageError("VERIFY_DEMO_ACCOUNT", reason="MT5 broker connection unavailable")
+    account = sdk(mt, "VERIFY_DEMO_ACCOUNT", mt.account_info)
+    try:w.require_demo(mt, base, account)
+    except RuntimeError:raise StageError("VERIFY_DEMO_ACCOUNT",reason="Account identity mismatch or non-demo account") from None
+    return account
+
+def connect_saved_demo(mt,base,w):
+    # Check the portable folder before any login attempt.
+    try:w.verify_portable(mt,base)
+    except RuntimeError:raise StageError("VERIFY_PORTABLE") from None
+    current=mt.account_info()
+    if current and int(current.login)==int(base["login"]) and current.server==base["server"]:
+        if current.trade_mode!=mt.ACCOUNT_TRADE_MODE_DEMO:
+            raise StageError("VERIFY_DEMO_ACCOUNT",reason="Account identity mismatch or non-demo account")
+    else:
+        if not mt.login(int(base["login"]),server=base["server"],timeout=10000):
+            raise SavedLoginRequired()
+    return verify_session(mt,base,w)
+
+def validate_switch_account(mt,base,w,intents,slot,key,ledger):
+    try:
+        verify_session(mt,base,w)
+        positions=mt.positions_get()
+        orders=mt.orders_get()
+        return (positions is not None and orders is not None and not positions and not orders
+                and not intents.outstanding(slot,key) and not ledger.get("blocked"))
+    except Exception:
+        return False
 
 def run(slot, base, armed):
     import MetaTrader5 as mt
@@ -68,254 +95,372 @@ def run(slot, base, armed):
     from .strategies import validate_params
 
     state.command(slot, False)
-    ledger = state.read_strict(slot, "ledger", {}) or {}
-    identity = f"{base['server']}:{base['login']}"
-    if ledger.get("identity") not in (None, identity):raise RuntimeError("Ledger account mismatch")
-    ledger["identity"] = identity
     intents = IntentLedger()
-    key = intents.account_key(base["server"], base["login"])
-    stream_id = uuid.uuid4().hex
-    sequence = 0
+    account_key = intents.account_key(base["server"], base["login"])
+    if base.get("_allow_saved_login"):
+        ledger = intents.risk(slot,account_key,base)
+        base = {**base, **ledger.get("limits",{})}
+    else:
+        ledger = state.read_strict(slot, "ledger", {}) or {}
+        identity = f"{base['server']}:{base['login']}"
+        if ledger.get("identity") not in (None, identity):raise RuntimeError("Ledger account mismatch")
+        ledger["identity"] = identity
+    diag = Diagnostics(slot)
+    def write_market(kind, data):
+        try:market.write(slot, kind, data)
+        except OSError as exc:raise StageError("STATE_WRITE", kind=type(exc).__name__) from None
+
+    def write_state(kind, data):
+        try:state.write(slot, kind, data)
+        except OSError as exc:raise StageError("STATE_WRITE", kind=type(exc).__name__) from None
+
     initialized = False
-    selected = None
-    catalog = []
-    catalog_at = 0
-    refresh_token = None
-    last_account = last_history = last_publish = last_status = 0
-    last_market = None
-    account_data = {}
-    chart = None
-    forming_time = None
-    signals = bars = None
-    last_closed = None
-    failures = 0
-    try:
-        poll = max(.2, min(1., float(os.getenv("STUDIO_MARKET_POLL_SEC", ".25"))))
+    epoch, stream = market.new_session(slot)
+    selected = chart = forming_time = last_market = None
+    bars, signals, events = [], [], []
+    catalog_at = account_at = history_at = status_at = history_retry = history_next = 0
+    refresh_id = None
+    account_data, symbols = {}, {}
+    sequence = failures = 0
+    market_state, strategy_state = "WAITING_FOR_TICK", "READ_ONLY"
+    market_error = strategy_error = catalog_error = strategy_issue = None
+    catalog_state = "loading"
+    pending_signal = None
+    reconnect_seen = (market.read(slot, "reconnect", {}) or {}).get("id")
+    try:poll = max(.2, min(1., float(os.getenv("STUDIO_MARKET_POLL_SEC", ".25"))))
     except ValueError:poll = .25
 
+    def publish_status(connection, account=None, reason=None, diagnostic=None):
+        nonlocal status_at
+        connected = connection == "CONNECTED_DEMO"
+        ctl = state.read_strict(slot, "control", {}) or {}
+        requested = bool(ctl.get("enabled")) if connected else False
+        try:running = True if connected else terminal_process_running(base["terminal_path"])
+        except (OSError, ValueError):running = None
+        snap = {"heartbeat":time.time(), "storage_id":state.storage_id(), "runtime_mode":"WINDOWS_MT5_DEMO",
+                "source":"mt5_demo", "worker_parent_pid":os.getppid(), "connected":connected, "demo_verified":connected,
+                "switch_request_id":base.get("_switch_request_id"), "connection_state":connection, "terminal_process":"RUNNING" if running is True else "STOPPED" if running is False else "UNKNOWN",
+                "market_state":market_state if connected else "WAITING_FOR_TICK",
+                "strategy_state":strategy_state if connected else "READ_ONLY",
+                "state":("RUNNING" if requested else "PAUSED" if armed else "READ_ONLY") if connected else "OFFLINE" if connection=="DISCONNECTED" else "BLOCKED",
+                "armed":armed, "stream_id":stream, "stream_epoch":epoch, "configured_key":account_key,
+                "catalog_state":catalog_state if connected else "connection_required", "reason":reason,
+                "diagnostic":diagnostic, "trade_ready":False,
+                "generation":status_extra.get("generation",0), "symbol":status_extra.get("symbol"),
+                "timeframe":status_extra.get("timeframe")}
+        if connected:
+            snap.update(account_key=account_key, login_key=intents.account_key("", base["login"]),
+                        account_alias=f"Demo {w.IDS.index(slot)+1:02}", **account_data)
+            snap.update(status_extra)
+        write_state("status", snap)
+        status_at = time.time()
+
+    status_extra = {}
     try:
         while not w.stop_requested():
             now = time.time()
-            snap = {"heartbeat": now, "storage_id": state.storage_id(), "runtime_mode": "WINDOWS_MT5_DEMO",
-                    "connected": False, "state": "OFFLINE", "armed": armed, "source": "mt5_demo"}
-            try:
-                if not initialized:
-                    initialized = bool(mt.initialize(path=base["terminal_path"], timeout=10000, portable=True))
-                    if not initialized:raise RuntimeError("MT5 initialization failed")
-                    w.verify_portable(mt, base)
-                    w.require_demo(mt, base)
-                    if w.reconcile(mt, slot, base, intents):state.command(slot, False)
-                    catalog_at = last_account = last_history = last_status = 0
-                    selected = None
-                account = w.require_demo(mt, base)
-                w.verify_portable(mt, base)
-                token = market.read(slot, "catalog-refresh", {}) or {}
-                if not catalog_at or now-catalog_at >= 600 or token.get("id") != refresh_token:
-                    catalog = market.catalog(mt)
-                    catalog_at = now
-                    symbols = {s["symbol"]: s for s in catalog}
-                    refresh_token = token.get("id")
-                    market.write(slot, "catalog", {"account_key": key, "stream_id": stream_id,
-                                 "updated_at": now, "symbols": catalog})
-                if selected is None:
-                    saved = market.read_strict(slot, "active", {}) or {}
-                    if saved.get("account_key") == key and saved.get("symbol") in symbols and saved.get("timeframe") in market.TIMEFRAMES:
-                        selected = (saved["symbol"], saved["timeframe"], saved["generation"])
-                    else:
-                        selected = (base["symbol"], base["timeframe"], 0)
-                    if selected[0] not in symbols or selected[1] not in market.TIMEFRAMES or not mt.symbol_select(selected[0], True):
-                        raise RuntimeError("Configured symbol unavailable")
-                    chart = None
-                    forming_time = last_closed = None
-                    last_market = None
-                    last_account = last_history = last_status = 0
-                req = market.read(slot, "selection", {}) or {}
-                ack = market.read(slot, "selection-ack", {}) or {}
-                if req and (ack.get("generation"), ack.get("request_id")) != (req.get("generation"), req.get("request_id")):
-                    state.command(slot, False)
-                    try:
-                        w.verify_portable(mt, base)
-                        w.require_demo(mt, base)
-                        sym, tf = req.get("symbol"), req.get("timeframe")
-                        if req.get("generation", 0) <= selected[2] or sym not in symbols or tf not in market.TIMEFRAMES:
-                            raise RuntimeError("Invalid or stale selection")
-                        positions, orders = mt.positions_get(), mt.orders_get()
-                        if positions is None or orders is None or positions or orders or intents.outstanding(slot, key) or ledger.get("blocked"):
-                            raise RuntimeError("Positions, orders or reconciliation prevent switching")
-                        if not mt.symbol_select(sym, True):raise RuntimeError("Symbol unavailable")
-                        info = mt.symbol_info(sym)
-                        if not info:raise RuntimeError("Symbol metadata unavailable")
-                        tf_id = getattr(mt, "TIMEFRAME_"+tf)
-                        closed = market.rates(mt.copy_rates_from_pos(sym, tf_id, 1, 300))
-                        forming = market.rates(mt.copy_rates_from_pos(sym, tf_id, 0, 1))
-                        if not closed or not forming or closed[-1]["time"] >= forming[0]["time"]:
-                            raise RuntimeError("History unavailable for selection")
-                        mt.symbol_info_tick(sym)
-                        if market.acknowledge(slot, req, "applied", account_key=key):
-                            selected = (sym, tf, req["generation"])
-                            chart = None
-                            forming_time = last_closed = None
-                            last_market = None
-                            last_account = last_history = last_status = 0
-                    except (RuntimeError, AttributeError) as e:
-                        market.acknowledge(slot, req, "rejected", str(e) if type(e) is RuntimeError else "Unsupported timeframe", key)
-
-                symbol, tf, generation = selected
-                tf_id = getattr(mt, "TIMEFRAME_"+tf)
-                info = mt.symbol_info(symbol)
-                if not info:raise RuntimeError("Symbol metadata unavailable")
-                tick = mt.symbol_info_tick(symbol)
-                td = tick_data(tick, time.time())
-                raw = mt.copy_rates_from_pos(symbol, tf_id, 0, 1)
-                raw_forming = market.rates(raw) if raw is not None else []
-                forming = raw_forming[0] if raw_forming else None
-                if (forming and (chart is None or forming["time"] != forming_time)) or (not forming and chart is None):
-                    raw = mt.copy_rates_from_pos(symbol, tf_id, 1, 300)
-                    raw_closed = market.rates(raw) if raw is not None else []
-                    if forming and raw_closed and raw_closed[-1]["time"] >= forming["time"]:
-                        raise RuntimeError("MT5 bar boundaries overlap")
-                    prior_forming = forming_time
-                    if prior_forming is not None and forming and (not raw_closed or raw_closed[-1]["time"] < prior_forming):
-                        time.sleep(poll)
-                        continue
-                    forming_time = forming["time"] if forming else None
-                    if len(raw_closed) >= 60:
-                        bars = w.bars_from_mt(mt, symbol, tf_id, 300, info)
-                        p = validate_params(slot, base.get("params", {}))
-                        if int(datetime.fromisoformat(bars[-1].time.replace("Z", "+00:00")).timestamp()*1000) != raw_closed[-1]["time"]:
-                            raise RuntimeError("Closed-bar history changed during read")
-                        signals, events = w.analyze(bars, slot, p)
-                        last_closed = bars[-1].time
-                    else:
-                        bars, signals, events = [], [], []
-                        last_closed = None
-                    chart = {"slot": slot, "symbol": symbol, "timeframe": tf, "generation": generation,
-                             "stream_id": stream_id, "chart_revision": forming_time,
-                             "closed_bars": raw_closed, "events": [asdict(e) for e in events[-30:]]}
-                    market.write(slot, "chart", chart)
-                    # Never replay a signal at startup or after a selection/reconnect.
-                    if forming and prior_forming is not None and raw_closed and raw_closed[-1]["time"] == prior_forming and tf != "D1" and signals and len(signals)>1:
-                        ctl = state.read_strict(slot, "control", {}) or {}
-                        cfg = market.risk_config(base, symbol)
-                        seconds = market.TIMEFRAMES[tf]
-                        if armed and ctl.get("enabled") and cfg and signals[-1] != signals[-2] and signals[-1]:
-                            w.verify_config({**cfg, "timeframe": tf})
-                            end = (datetime.fromisoformat(bars[-1].time.replace("Z", "+00:00")).timestamp()+seconds
-                                   if seconds else forming["time"]/1000)
-                            if 0 <= now-end <= 30 and float(ctl.get("changed_at", 0)) <= end:
-                                try:w.attempt_open(mt, slot, {**cfg, "timeframe": tf}, bars, signals[-1], account, tick, info, ledger)
-                                except RuntimeError:state.command(slot, False)
-                if now-last_account >= 2:
-                    w.require_demo(mt, base)
-                    positions = mt.positions_get()
-                    orders = mt.orders_get()
-                    account_data = {"account_details": fields(account, "balance equity profit margin margin_free margin_level leverage currency"),
-                        "positions_data": rows_or_none(positions, "ticket symbol type volume price_open price_current sl tp profit swap time time_msc magic"),
-                        "orders_data": rows_or_none(orders, "ticket symbol type volume_initial volume_current price_open price_current sl tp time_setup time_setup_msc magic")}
-                    if ledger.get("day") != datetime.now(timezone.utc).date().isoformat():
-                        ledger["day"] = datetime.now(timezone.utc).date().isoformat()
-                        ledger["day_start_equity"] = float(account.equity)
-                        state.write(slot, "ledger", ledger)
-                    if float(account.equity) > float(ledger.get("peak", 0)):
-                        ledger["peak"] = float(account.equity)
-                        state.write(slot, "ledger", ledger)
-                    last_account = now
-                if now-last_history >= 30:
-                    w.require_demo(mt, base)
-                    rows = history(mt)
-                    market.write(slot, "history", {"account_key": key, "stream_id": stream_id,
-                                 "strategy_magic": base["magic"], "rows": rows})
-                    last_history = now
-                cfg = market.risk_config(base, symbol)
-                if cfg:
-                    try:w.verify_config({**cfg, "timeframe": tf})
-                    except ValueError:cfg = None
-                outstanding = bool(intents.outstanding(slot, key)) or bool(ledger.get("blocked"))
-                ctl = state.read_strict(slot, "control", {}) or {}
-                if outstanding and ctl.get("enabled"):
-                    state.command(slot, False)
-                    ctl = {}
-                requested = bool(ctl.get("enabled"))
-                trade_ready = False
-                instrument = None
-                risk_reason = None
-                if not cfg:
-                    risk_reason = "No verified risk profile for this symbol"
-                elif not tick:
-                    risk_reason = "Quote unavailable"
-                else:
-                    try:
-                        instrument = w.instrument_settings(mt, cfg, info)
-                        w.guard(mt, cfg, tick, info, account, ledger, now)
-                        interval = market.close_time(tf, forming, chart["closed_bars"] if chart else [])
-                        if outstanding:risk_reason = "Reconciliation required"
-                        elif account_data.get("positions_data") != [] or account_data.get("orders_data") != []:
-                            risk_reason = "Positions or orders present or unavailable"
-                        elif interval is None:risk_reason = "Bar interval or session close unverified"
-                        elif not all(instrument[k] for k in ("fill_supported", "volume_valid", "stops_valid")):
-                            risk_reason = "Broker instrument settings do not match profile"
-                        else:trade_ready = True
-                    except RuntimeError as e:risk_reason = str(e)
-                if requested and not trade_ready:
-                    state.command(slot, False)
-                    requested = False
-                bid = td.get("bid") if td else None
-                ask = td.get("ask") if td else None
-                age = now-td["source_time_msc"]/1000 if td and td["source_time_msc"] else None
-                fresh = age is not None and 0 <= age <= base["max_tick_age_sec"] and bid and ask and 0 < bid <= ask
-                basis = {0: "bid", 1: "last"}.get(getattr(info, "chart_mode", None), "unknown")
-                close = market.close_time(tf, forming, chart["closed_bars"] if chart else [])
-                if not fresh:close = None
-                market_state = "live" if fresh and forming else "stale" if td else "waiting"
-                payload = {"slot": slot, "symbol": symbol, "timeframe": tf, "generation": generation,
-                    "stream_id": stream_id, "chart_revision": chart["chart_revision"] if chart else None,
-                    "digits": int(info.digits), "point": market.finite(info.point), "price_basis": basis,
-                    "max_tick_age_sec": base["max_tick_age_sec"],
-                    "forming_bar": forming, "tick": td, "market_state": market_state,
-                    "bar_open_time_msc": forming["time"] if forming else None,
-                    "expected_bar_close_time_msc": close, "time_basis": "utc_epoch" if close else None}
-                comparable = {**payload, "tick": {k:v for k,v in td.items() if k != "received_at_msc"} if td else None}
-                if comparable != last_market or now-last_publish >= 2:
-                    sequence += 1
-                    market.write(slot, "market", {**payload, "sequence": sequence, "worker_published_at_ms": int(time.time()*1000)})
-                    last_market, last_publish = comparable, now
-                if now-last_status >= 2:
-                    peak = max(float(ledger.get("peak", 0)), float(account.equity), 1)
-                    snap.update(connected=True, demo_verified=True, account_key=key,
-                        login_key=intents.account_key("", base["login"]),
-                        state="RUNNING" if armed and requested else "PAUSED" if armed else "READ_ONLY",
-                        symbol=symbol, timeframe=tf, generation=generation, stream_id=stream_id,
-                        bar_open_time_msc=forming["time"] if forming else None, account_alias=f"Demo {w.IDS.index(slot)+1:02}",
-                        balance=float(account.balance), equity=float(account.equity), currency=account.currency,
-                        floating_pnl=float(account.profit), drawdown_pct=round(100*(peak-account.equity)/peak, 2),
-                        bid=bid, ask=ask, spread_points=round((ask-bid)/info.point, 2) if bid and ask else None,
-                        tick_epoch=td["source_time_msc"]/1000 if td and td["source_time_msc"] else None,
-                        tick_time=w.utc(td["source_time_msc"]/1000) if td and td["source_time_msc"] else None,
-                        tick_max_age_sec=base["max_tick_age_sec"], trade_ready=trade_ready, instrument=instrument,
-                        candles=[asdict(b) for b in (bars or [])[-100:]],
-                        events=chart["events"] if chart else [], target=signals[-1] if signals else None,
-                        positions=len(account_data["positions_data"]) if account_data.get("positions_data") is not None else None,
-                        last_bar=last_closed, reconciliation_required=outstanding,
-                        risk={"profile_verified": bool(cfg), "blocked_reason": risk_reason,
-                              **({k:cfg[k] for k in ("volume","max_spread_points","max_tick_age_sec","stop_points","take_points","fill_mode")} if cfg else {}), "bar_interval_observed": market.close_time(tf, forming, chart["closed_bars"] if chart else []) is not None, "max_drawdown_pct": base["max_drawdown_pct"],
-                              "max_loss_pct": cfg["max_loss_pct"] if cfg else None,
-                              "max_daily_loss_pct": base.get("max_daily_loss_pct", 2),
-                              "max_daily_entries": base.get("max_daily_entries", 5),
-                              "day_start_equity": ledger.get("day_start_equity")}, **account_data)
-                    state.write(slot, "status", snap)
-                    last_status = now
-                failures = 0
-            except Exception as e:
+            token = (market.read(slot, "reconnect", {}) or {}).get("id")
+            if token != reconnect_seen:
+                reconnect_seen = token
                 state.command(slot, False)
-                snap.update(state="BLOCKED", reason=str(e)[:180] if type(e) is RuntimeError else "Worker exception; inspect local configuration")
-                state.write(slot, "status", snap)
+                publish_status("RECONNECTING", reason="Reconnect requested")
                 if initialized:mt.shutdown()
                 initialized = False
-                selected = chart = forming_time = last_closed = last_market = None
+                selected = chart = forming_time = last_market = None
+                pending_signal = None
+            try:
+                if not initialized:
+                    sdk(mt, "MT5_INITIALIZE", mt.initialize, path=base["terminal_path"], timeout=10000, portable=True)
+                    initialized = True
+                    account = connect_saved_demo(mt,base,w) if base.get("_allow_saved_login") else verify_session(mt,base,w)
+                    epoch, stream = market.new_session(slot)
+                    sequence = 0
+                    selected = chart = forming_time = last_market = None
+                    bars, signals, events = [], [], []
+                    catalog_at = account_at = history_at = history_retry = history_next = status_at = 0
+                    refresh_id = None
+                    account_data, status_extra, symbols = {}, {}, {}
+                    catalog_state, catalog_error = "loading", None
+                    market_error = strategy_error = strategy_issue = pending_signal = None
+                    market_state, strategy_state = "WAITING_FOR_TICK", "READ_ONLY"
+                    publish_status("CONNECTED_DEMO", account)
+                    try:
+                        if not base.get("_switch_request_id") and w.reconcile(mt, slot, base, intents):state.command(slot, False)
+                    except Exception as exc:
+                        state.command(slot, False)
+                        strategy_error = diag.record(exc)
+                account = verify_session(mt, base, w)
+                failures = 0
+            except Exception as exc:
+                detail = diag.record(exc)
+                state.command(slot, False)
+                if initialized:mt.shutdown()
+                initialized = False
+                selected = chart = forming_time = last_market = pending_signal = None
+                reason = exc.reason if isinstance(exc, StageError) else "MT5 session verification failed"
+                connection = ("AUTH_REQUIRED" if isinstance(exc,SavedLoginRequired) else "PORTABLE_MISMATCH" if isinstance(exc, StageError) and exc.stage=="VERIFY_PORTABLE"
+                    else "ACCOUNT_MISMATCH" if isinstance(exc, StageError) and exc.stage=="VERIFY_DEMO_ACCOUNT"
+                    and "mismatch" in exc.reason else "AUTH_REQUIRED" if isinstance(exc, StageError)
+                    and exc.stage=="VERIFY_DEMO_ACCOUNT" and exc.code is not None else "DISCONNECTED")
+                publish_status(connection, reason=reason, diagnostic=detail)
                 failures += 1
-            time.sleep(poll if not failures else (2, 5, 10, 30)[min(failures-1, 3)])
+                time.sleep((2, 5, 10, 30)[min(failures-1, 3)])
+                continue
+
+            # The live worker alone can attest that its exact account is flat.
+            from .account_manager import AccountStore, atomic
+            store=AccountStore()
+            if base.get("_allow_saved_login"):
+                switch=store.pending(slot)
+                if switch and switch["phase"]=="VALIDATING_OLD_ACCOUNT":
+                    ack_path=state.ROOT/(slot+".switch-validation.json")
+                    state.command(slot,False)
+                    ok=validate_switch_account(mt,base,w,intents,slot,account_key,ledger)
+                    atomic(ack_path,{"request_id":switch["request_id"],"generation":switch["generation"],
+                                     "ok":ok,"time":time.time()})
+            refresh = (market.read(slot, "catalog-refresh", {}) or {}).get("id")
+            if not catalog_at or now-catalog_at >= 600 or refresh != refresh_id:
+                try:
+                    raw_symbols = sdk(mt, "CATALOG_LOAD", mt.symbols_get)
+                    catalog = market.catalog(mt, raw_symbols)
+                    if not catalog:raise StageError("CATALOG_LOAD")
+                    symbols = {s["symbol"]:s for s in catalog}
+                    write_market("catalog", {"account_key":account_key, "stream_id":stream,
+                        "stream_epoch":epoch, "updated_at":now, "refresh_id":refresh, "symbols":catalog})
+                    catalog_at, refresh_id, catalog_state, catalog_error = now, refresh, "ready", None
+                    publish_status("CONNECTED_DEMO", account)
+                except Exception as exc:
+                    catalog_error = diag.record(exc)
+                    catalog_state = "error" if not symbols else "ready"
+                    # Retry without cycling the terminal.
+                    catalog_at, refresh_id = now-590, refresh
+            if not symbols:
+                if now-status_at >= 2:
+                    publish_status("CONNECTED_DEMO", account, "Broker catalog unavailable", catalog_error)
+                time.sleep(poll)
+                continue
+
+            if selected is None:
+                saved = market.read_strict(slot, "active", {}) or {}
+                if saved.get("account_key")==account_key and saved.get("symbol") in symbols and saved.get("timeframe") in market.TIMEFRAMES:
+                    selected = (saved["symbol"], saved["timeframe"], saved["generation"])
+                else:selected = (base["symbol"], base["timeframe"], 0)
+            req = market.read(slot, "selection", {}) or {}
+            ack = market.read(slot, "selection-ack", {}) or {}
+            if req and req.get("account_key")==account_key and (ack.get("generation"), ack.get("request_id")) != (req.get("generation"), req.get("request_id")):
+                state.command(slot, False)
+                try:
+                    # A pending request may survive a reconnect. Revalidate it against
+                    # this session's account, catalog and positions before acknowledging.
+                    sym, tf = req.get("symbol"), req.get("timeframe")
+                    if req.get("account_key") != account_key or req.get("generation", 0)<=selected[2] or sym not in symbols or tf not in market.TIMEFRAMES:
+                        raise RuntimeError("Invalid or stale selection")
+                    positions = sdk(mt, "POSITIONS_READ", mt.positions_get)
+                    orders = sdk(mt, "POSITIONS_READ", mt.orders_get)
+                    if positions or orders or intents.outstanding(slot, account_key) or ledger.get("blocked"):
+                        raise RuntimeError("Positions, orders or reconciliation prevent switching")
+                    sdk(mt, "SYMBOL_SELECT", mt.symbol_select, sym, True)
+                    sdk(mt, "SYMBOL_INFO", mt.symbol_info, sym)
+                    if market.acknowledge(slot, req, "applied", account_key=account_key):
+                        selected = (sym, tf, req["generation"])
+                        chart = forming_time = last_market = pending_signal = None
+                        bars, signals, events = [], [], []
+                        strategy_issue = None
+                        account_at = history_retry = history_next = status_at = 0
+                except Exception as exc:
+                    diag.record(exc)
+                    reason = str(exc) if type(exc) is RuntimeError else (exc.reason if isinstance(exc, StageError) else "Selection unavailable")
+                    market.acknowledge(slot, req, "rejected", reason, account_key)
+
+            symbol, tf, generation = selected
+            info = tick = td = forming = None
+            market_error = None
+            strategy_error = strategy_issue
+            market_state = "WAITING_FOR_TICK"
+            new_closed = False
+            try:
+                if symbol not in symbols:raise StageError("SYMBOL_INFO")
+                sdk(mt, "SYMBOL_SELECT", mt.symbol_select, symbol, True)
+                info = sdk(mt, "SYMBOL_INFO", mt.symbol_info, symbol)
+                try:
+                    tick = sdk(mt, "TICK_LOAD", mt.symbol_info_tick, symbol)
+                    td = tick_data(tick, time.time())
+                except StageError as exc:market_error = diag.record(exc)
+                tf_id = getattr(mt, "TIMEFRAME_"+tf)
+                try:
+                    raw_forming = sdk(mt, "FORMING_BAR_LOAD", mt.copy_rates_from_pos, symbol, tf_id, 0, 1)
+                    forming_rows, bad_forming = market.available_rates(raw_forming)
+                    forming = forming_rows[0] if forming_rows and not bad_forming else None
+                    if not forming:raise StageError("FORMING_BAR_LOAD")
+                except StageError as exc:market_error = diag.record(exc)
+                current_open = forming["time"] if forming else None
+                needs_history = chart is None or current_open != forming_time or now >= history_retry > 0
+                if needs_history and now >= history_next:
+                    raw = sdk(mt, "CLOSED_BAR_LOAD", mt.copy_rates_from_pos, symbol, tf_id, 1, 300)
+                    closed, rejected = market.available_rates(raw)
+                    if forming and closed and closed[-1]["time"] >= forming["time"]:
+                        closed, rejected = [], rejected+1
+                    old_forming = forming_time
+                    forming_time = current_open
+                    new_closed = current_open is not None and old_forming is not None and bool(closed) and closed[-1]["time"] == old_forming
+                    bars, signals, events = [], [], []
+                    strategy_error = None
+                    if rejected:
+                        strategy_error = {"stage":"STRATEGY_ANALYSIS", "reason":"Invalid OHLC or bar order", "rejected":rejected}
+                    elif len(closed)<60:
+                        strategy_error = {"stage":"STRATEGY_ANALYSIS", "reason":"Fewer than 60 closed bars"}
+                    else:
+                        try:
+                            bars = w.bars_from_rates(raw, info)
+                            params = validate_params(slot, base.get("params", {}))
+                            signals, events = w.analyze(bars, slot, params)
+                        except Exception as exc:
+                            safe_reasons = ("Invalid closed-bar OHLC", "Invalid closed-bar volume",
+                                            "Historical spread exceeds strategy validation limits")
+                            reason = str(exc) if type(exc) is RuntimeError and str(exc) in safe_reasons else "Strategy analysis unavailable"
+                            strategy_error = {**diag.record(StageError("STRATEGY_ANALYSIS", kind=type(exc).__name__)),
+                                              "reason":reason}
+                            bars, signals, events = [], [], []
+                    strategy_issue = strategy_error
+                    chart = {"slot":slot, "symbol":symbol, "timeframe":tf, "generation":generation,
+                        "stream_id":stream, "stream_epoch":epoch, "chart_revision":forming_time or (closed[-1]["time"] if closed else 0),
+                        "closed_bars":closed, "events":[asdict(e) for e in events[-30:]]}
+                    write_market("chart", chart)
+                    history_retry = now+10 if strategy_error or not forming else 0
+                    history_next = now+2
+                    if new_closed and not strategy_error and len(signals)>1 and signals[-1]!=signals[-2] and signals[-1]:
+                        pending_signal = (forming_time, bars, signals[-1])
+                age = now-td["source_time_msc"]/1000 if td and td["source_time_msc"] else None
+                sane = bool(age is not None and age>=0 and forming and forming["time"]<=td["source_time_msc"])
+                basis_verified = base.get("time_basis_verified") is True and sane
+                fresh = bool(sane and age<=base["max_tick_age_sec"] and td["bid"] and td["ask"] and 0<td["bid"]<=td["ask"])
+                market_state = ("WAITING_FOR_TICK" if not td or td["source_time_msc"] is None
+                    else "HISTORY_UNAVAILABLE" if not forming else "TIME_BASIS_UNVERIFIED" if not sane else "STALE" if not fresh
+                    else "LIVE" if basis_verified else "TIME_BASIS_UNVERIFIED")
+                close = market.close_time(tf, forming, chart["closed_bars"] if chart else []) if fresh and basis_verified else None
+                payload = {"slot":slot, "symbol":symbol, "timeframe":tf, "generation":generation,
+                    "stream_id":stream, "stream_epoch":epoch, "chart_revision":chart["chart_revision"] if chart else None,
+                    "digits":int(info.digits), "point":market.finite(info.point),
+                    "price_basis":{0:"bid",1:"last"}.get(getattr(info,"chart_mode",None),"unknown"),
+                    "max_tick_age_sec":base["max_tick_age_sec"], "forming_bar":forming, "tick":td,
+                    "market_state":market_state, "bar_open_time_msc":forming["time"] if forming else None,
+                    "expected_bar_close_time_msc":close, "time_basis":"verified" if basis_verified else None}
+                comparable = {**payload, "tick":{k:v for k,v in td.items() if k!="received_at_msc"} if td else None}
+                if comparable != last_market or now-last_market_at>=2:
+                    sequence += 1
+                    write_market("market", {**payload, "sequence":sequence,
+                        "worker_published_at_ms":int(time.time()*1000),
+                        "new_tick":bool(last_market and comparable["tick"]!=last_market.get("tick"))})
+                    last_market, last_market_at = comparable, now
+            except Exception as exc:
+                market_error = diag.record(exc)
+                if isinstance(exc, StageError) and exc.stage=="CLOSED_BAR_LOAD":history_next=now+10
+                market_state = "HISTORY_UNAVAILABLE" if exc and isinstance(exc, StageError) and exc.stage in ("FORMING_BAR_LOAD","CLOSED_BAR_LOAD") else "WAITING_FOR_TICK"
+                pending_signal = None
+                state.command(slot, False)
+            if last_market is None:last_market_at = 0
+
+            if now-account_at>=2 or pending_signal:
+                try:
+                    account = verify_session(mt, base, w)
+                    positions = sdk(mt, "POSITIONS_READ", mt.positions_get)
+                    orders = sdk(mt, "POSITIONS_READ", mt.orders_get)
+                    account_data = {"account_details":fields(account, "balance equity profit margin margin_free margin_level leverage currency"),
+                        "positions_data":rows_or_none(positions, "ticket symbol type volume price_open price_current sl tp profit swap time time_msc magic"),
+                        "orders_data":rows_or_none(orders, "ticket symbol type volume_initial volume_current price_open price_current sl tp time_setup time_setup_msc magic")}
+                    day = datetime.now(timezone.utc).date().isoformat()
+                    changed = False
+                    if ledger.get("day") != day:
+                        ledger.update(day=day, day_start_equity=float(account.equity)); changed = True
+                    if float(account.equity)>float(ledger.get("peak",0)):
+                        ledger["peak"]=float(account.equity); changed = True
+                    if changed:
+                        if base.get("_allow_saved_login"):intents.save_risk(slot,account_key,ledger)
+                        else:write_state("ledger", ledger)
+                    account_at = now
+                except Exception as exc:
+                    diag.record(exc)
+                    account_data = {}
+                    status_extra = {}
+                    pending_signal = None
+                    state.command(slot, False)
+            if now-history_at>=30:
+                try:
+                    rows = history(mt)
+                    if base.get("_allow_saved_login"):intents.snapshot(account_key,rows)
+                    write_market("history", {"account_key":account_key, "stream_id":stream,
+                        "stream_epoch":epoch, "strategy_magic":base["magic"], "rows":rows})
+                    history_at = now
+                except Exception as exc:
+                    diag.record(exc)
+                    write_market("history", {"account_key":account_key, "stream_id":stream,
+                        "stream_epoch":epoch, "strategy_magic":base["magic"], "rows":None})
+                    history_at = now-25
+
+            cfg = market.risk_config(base, symbol)
+            if cfg:
+                try:w.verify_config({**cfg, "timeframe":tf})
+                except ValueError:cfg = None
+            outstanding = bool(intents.outstanding(slot, account_key)) or bool(ledger.get("blocked"))
+            ctl = state.read_strict(slot, "control", {}) or {}
+            requested = bool(ctl.get("enabled"))
+            ready, instrument, risk_reason = False, None, None
+            has_position = bool(account_data.get("positions_data") or account_data.get("orders_data"))
+            if outstanding:risk_reason = "Reconciliation required"
+            elif not cfg:risk_reason = "No verified risk profile for this symbol"
+            elif market_state!="LIVE":risk_reason = "Market feed or broker time basis unverified"
+            elif not bars or strategy_error or market_error:risk_reason = "Closed-bar strategy input unavailable"
+            elif not info or not tick or not account_data:risk_reason = "Account or quote unavailable"
+            elif has_position:risk_reason = "Position or order open — no new entry"
+            elif market.close_time(tf, forming, chart["closed_bars"] if chart else []) is None:risk_reason = "Bar interval or session close unverified"
+            else:
+                try:
+                    instrument = w.instrument_settings(mt, cfg, info)
+                    w.guard(mt, cfg, tick, info, account, ledger, time.time())
+                    if not all(instrument[k] for k in ("fill_supported","volume_valid","stops_valid")):
+                        risk_reason = "Broker instrument settings do not match profile"
+                    else:ready = True
+                except RuntimeError as exc:risk_reason = str(exc)
+            if requested and not ready and not (has_position and risk_reason in ("Position or order open — no new entry", "Market feed or broker time basis unverified")):
+                state.command(slot, False); requested = False
+            if pending_signal:
+                boundary, signal_bars, target = pending_signal
+                pending_signal = None
+                if armed and requested and ready and cfg and tf!="D1" and 0<=time.time()-boundary/1000<=30 and float(ctl.get("changed_at",0))<=boundary/1000:
+                    try:w.attempt_open(mt, slot, {**cfg,"timeframe":tf}, signal_bars, target, account, tick, info, ledger)
+                    except RuntimeError:state.command(slot, False); requested = False
+            strategy_state = ("RECONCILIATION_REQUIRED" if outstanding else "POSITION_OPEN" if has_position
+                else "ERROR" if strategy_error else "RUNNING" if requested and ready
+                else "RISK_BLOCKED" if armed and risk_reason and not ready
+                else "PAUSED" if armed else "READ_ONLY")
+            if now-status_at>=2:
+                equity = float(account.equity)
+                peak = max(float(ledger.get("peak",0)), equity, 1)
+                bid, ask = (td.get("bid"), td.get("ask")) if td else (None,None)
+                source = td.get("source_time_msc") if td else None
+                status_extra = {"symbol":symbol, "timeframe":tf, "generation":generation,
+                    "balance":float(account.balance), "equity":equity, "currency":account.currency,
+                    "floating_pnl":float(account.profit), "drawdown_pct":round(100*(peak-equity)/peak,2),
+                    "bid":bid, "ask":ask, "spread_points":round((ask-bid)/info.point,2) if info and info.point and bid and ask else None,
+                    "tick_epoch":source/1000 if source else None, "tick_time":w.utc(source/1000) if source else None,
+                    "tick_max_age_sec":base["max_tick_age_sec"], "bar_open_time_msc":forming["time"] if forming else None, "trade_ready":ready, "entry_allowed":ready,
+                    "user_requested":requested, "instrument":instrument, "candles": [asdict(b) for b in bars[-100:]],
+                    "events":chart["events"] if chart else [], "target":signals[-1] if signals else None,
+                    "positions":len(account_data["positions_data"]) if account_data.get("positions_data") is not None else None,
+                    "last_bar":w.utc(chart["closed_bars"][-1]["time"]/1000) if chart and chart["closed_bars"] else None, "reconciliation_required":outstanding,
+                    "risk":{"profile_verified":bool(cfg), "blocked_reason":risk_reason,
+                        **({k:cfg[k] for k in ("volume","max_spread_points","max_tick_age_sec","stop_points","take_points","fill_mode")} if cfg else {}),
+                        "bar_interval_observed":market.close_time(tf,forming,chart["closed_bars"] if chart else []) is not None,
+                        "max_drawdown_pct":base["max_drawdown_pct"], "max_loss_pct":cfg["max_loss_pct"] if cfg else None,
+                        "max_daily_loss_pct":base.get("max_daily_loss_pct",2), "max_daily_entries":base.get("max_daily_entries",5),
+                        "day_start_equity":ledger.get("day_start_equity")}}
+                publish_status("CONNECTED_DEMO", account,
+                    ("Select an exact symbol from this broker's catalog" if symbol not in symbols else None) or
+                    (strategy_error or {}).get("reason") or (REASONS.get(market_error.get("stage")) if market_error else None) or risk_reason,
+                    strategy_error or market_error or catalog_error)
+            time.sleep(poll)
     finally:
         state.command(slot, False)
-        state.write(slot, "status", {"heartbeat": time.time(), "storage_id": state.storage_id(),
-                    "runtime_mode": "WINDOWS_MT5_DEMO", "connected": False, "state": "OFFLINE"})
+        market_state = "WAITING_FOR_TICK"
+        publish_status("DISCONNECTED", reason="Worker stopped")
         if initialized:mt.shutdown()

@@ -32,12 +32,15 @@ def read(slot, kind, default=None):
 
 
 def read_strict(slot, kind, default=None):
-    try:
-        return json.loads(path(slot, kind).read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return default
-    except (OSError, ValueError):
-        raise RuntimeError("Local state unreadable; inspect before resuming") from None
+    for attempt in range(6):
+        try:
+            return json.loads(path(slot, kind).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return default
+        except (OSError, ValueError):
+            if attempt == 5:
+                raise RuntimeError("Local state unreadable; inspect before resuming") from None
+            time.sleep(.02 * (attempt+1))
 
 
 def write(slot, kind, data):
@@ -96,6 +99,8 @@ def status(slot, *, include_private=False):
         state = v.get("state", "OFFLINE")
         if state in ("PAUSED", "RUNNING", "READ_ONLY") and not connected:
             state = "OFFLINE"
+    if "market_state" in v:
+        tick_fresh = bool(tick_fresh and connected and v.get("market_state") == "LIVE")
     if connected and not tick_fresh:
         state = "STALE_FEED"
     # Only publish known telemetry. Never pass through paths or account credentials.
@@ -103,7 +108,8 @@ def status(slot, *, include_private=False):
               "currency", "drawdown_pct", "bid", "ask", "spread_points", "tick_time",
               "candles", "events", "target", "positions", "floating_pnl", "last_bar",
               "history", "risk", "reason", "instrument", "trade_ready", "reconciliation_required",
-              "account_details", "positions_data", "orders_data", "history_data", "strategy_history_data", "generation", "stream_id", "bar_open_time_msc")
+              "account_details", "positions_data", "orders_data", "history_data", "strategy_history_data", "generation", "stream_id", "bar_open_time_msc", "stream_epoch", "connection_state",
+              "market_state", "strategy_state", "catalog_state", "diagnostic", "entry_allowed", "bar_open_time_msc", "terminal_process")
     result = {k: v[k] for k in fields if k in v}
     control = read(slot, "control", {})
     result.update(slot=slot, connected=connected, state=state, storage_match=match,
@@ -115,4 +121,5 @@ def status(slot, *, include_private=False):
     if include_private:
         result["_account_key"] = v.get("account_key")
         result["_login_key"] = v.get("login_key")
+        result["_configured_key"] = v.get("configured_key")
     return result

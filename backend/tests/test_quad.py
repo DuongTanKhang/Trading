@@ -131,11 +131,11 @@ class QuadTests(unittest.TestCase):
         now=time.time()
         status={"storage_id":state.storage_id(),"heartbeat":now,"connected":True,"demo_verified":True,
                 "runtime_mode":"WINDOWS_MT5_DEMO","source":"mt5_demo","state":"PAUSED",
-                "account_key":"a"*64,"login_key":"b"*64,"stream_id":"s","symbol":"EURUSD.a",
+                "account_key":"a"*64,"configured_key":"a"*64,"login_key":"b"*64,"stream_id":"s","stream_epoch":1,"symbol":"EURUSD.a",
                 "timeframe":"M5","tick_epoch":now,"positions_data":[],"orders_data":[],
                 "reconciliation_required":False,"trade_ready":True,"armed":True,**changes}
         state.write(slot,"status",status)
-        q.write(slot,"catalog",{"account_key":"a"*64,"stream_id":"s",
+        q.write(slot,"catalog",{"account_key":"a"*64,"stream_id":"s","stream_epoch":1,
                               "symbols":q.catalog(NS(symbols_get=lambda:[symbol(),symbol("XAUUSDm","Metals","XAU")]))})
         return status
 
@@ -182,10 +182,129 @@ class QuadTests(unittest.TestCase):
             self.seed(stream_id="other")
             self.assertEqual(api.get(url).status_code,503)
 
+    def test_catalog_lifecycle_and_identity_fence(self):
+        from app import main
+        from fastapi.testclient import TestClient
+        v=self.seed(connection_state="CONNECTED_DEMO",market_state="STALE")
+        with TestClient(main.app) as api:
+            url="/api/demo/"+self.slot+"/symbols"
+            page=api.get(url).json()
+            self.assertEqual(page["catalog_state"],"ready")
+            self.assertTrue(page["selectable"])
+            self.seed(connected=False,connection_state="DISCONNECTED")
+            page=api.get(url).json()
+            self.assertEqual(page["catalog_state"],"cached")
+            self.assertFalse(page["selectable"])
+            self.seed(connected=False,connection_state="ACCOUNT_MISMATCH")
+            self.assertEqual(api.get(url).json()["symbols"],[])
+            self.seed(stream_id="new",connection_state="CONNECTED_DEMO")
+            self.assertEqual(api.get(url).json()["catalog_state"],"loading")
+            self.seed(configured_key="different",connected=False,connection_state="DISCONNECTED")
+            self.assertEqual(api.get(url).json()["symbols"],[])
+
+    def test_epoch_and_gap_force_full_snapshot(self):
+        common={"slot":self.slot,"symbol":"X","timeframe":"H1","generation":1,"stream_id":"s",
+                "stream_epoch":1,"chart_revision":1}
+        q.write(self.slot,"chart",{**common,"closed_bars":[],"events":[]})
+        q.write(self.slot,"market",{**common,"sequence":1})
+        _,previous=q.stream_update(self.slot,None)
+        q.write(self.slot,"chart",{**common,"stream_epoch":2,"closed_bars":[],"events":[]})
+        q.write(self.slot,"market",{**common,"stream_epoch":2,"sequence":2})
+        msg,_=q.stream_update(self.slot,previous)
+        self.assertEqual(msg["type"],"snapshot")
+        self.assertEqual(msg["stream_epoch"],2)
+
+    def test_invalid_spread_does_not_invalidate_chart_ohlc(self):
+        from app import demo_worker as w
+        raw=[bar(100+i*60,spread=400000000 if i==3 else 1) for i in range(80)]
+        chart,rejected=q.available_rates(raw)
+        self.assertEqual((len(chart),rejected),(80,0))
+        with self.assertRaises(RuntimeError):w.bars_from_rates(raw,NS(point=.00001))
+
+    def test_market_heartbeat_is_not_a_tick(self):
+        common={"slot":self.slot,"symbol":"X","timeframe":"H1","generation":1,"stream_id":"s",
+                "stream_epoch":1,"chart_revision":1}
+        q.write(self.slot,"chart",{**common,"closed_bars":[],"events":[]})
+        q.write(self.slot,"market",{**common,"sequence":1})
+        _,previous=q.stream_update(self.slot,None)
+        q.write(self.slot,"market",{**common,"sequence":2,"new_tick":False})
+        message,_=q.stream_update(self.slot,previous)
+        self.assertEqual(message["type"],"market_heartbeat")
+
+    def test_sdk_error_is_captured_without_private_text(self):
+        from app.quad_diagnostics import sdk, StageError
+        mt=NS(last_error=Mock(return_value=(-100,"private path and login")))
+        with self.assertRaises(StageError) as result:sdk(mt,"TICK_LOAD",lambda:None)
+        self.assertEqual(result.exception.code,-100)
+        self.assertNotIn("private",str(result.exception))
+        mt.last_error.assert_called_once()
+
     def test_four_slot_state_is_independent(self):
         for i,slot in enumerate(IDS):
             q.request_selection(slot,"SYM"+str(i),"M1",0)
         self.assertEqual([q.selection(s)["symbol"] for s in IDS],["SYM0","SYM1","SYM2","SYM3"])
+
+    def test_demo_verification_rejects_real_or_wrong_account(self):
+        from app import quad_worker as worker, demo_worker as w
+        cfg={"terminal_path":str(self.root/"terminal64.exe"),"login":1,"server":"demo"}
+        account=NS(trade_mode=0,login=1,server="demo")
+        mt=NS(ACCOUNT_TRADE_MODE_DEMO=0,terminal_info=lambda:NS(data_path=str(self.root),connected=True),
+              account_info=lambda:account)
+        self.assertIs(worker.verify_session(mt,cfg,w),account)
+        for field,value in (("trade_mode",2),("login",2),("server","other")):
+            original=getattr(account,field);setattr(account,field,value)
+            with self.assertRaises(RuntimeError):worker.verify_session(mt,cfg,w)
+            setattr(account,field,original)
+        mt.terminal_info=lambda:NS(data_path=str(self.root/"other"),connected=True)
+        with self.assertRaises(RuntimeError):worker.verify_session(mt,cfg,w)
+
+    def test_position_observation_and_risk_pause_do_not_send_or_resume(self):
+        from app import quad_worker as worker, demo_worker as w
+        now=time.time()
+        clock=[now]; step=[0]; positions=[[]]; blocked=[False]; snapshots=[]
+        opening=int(now)//3600*3600
+        raw=[bar(opening-3600*(80-i)) for i in range(80)]
+        forming=bar(opening)
+        account=NS(trade_mode=0,login=1,server="demo",equity=10000.,balance=10000.,
+            margin_free=1000.,trade_allowed=True,trade_expert=True,currency="USD",profit=0.)
+        info=NS(**vars(symbol()),filling_mode=2,trade_exemode=2,trade_stops_level=1)
+        tick=NS(bid=1.1,ask=1.1001,last=0.,time_msc=int(now*1000))
+        send=Mock(side_effect=AssertionError("No broker sends"))
+        mt=NS(ACCOUNT_TRADE_MODE_DEMO=0,TIMEFRAME_H1=1,initialize=lambda **kw:True,
+            terminal_info=lambda:NS(data_path=str(self.root),connected=True),account_info=lambda:account,
+            symbols_get=lambda:[symbol()],symbol_select=lambda *a:True,symbol_info=lambda *a:info,
+            symbol_info_tick=lambda *a:tick,copy_rates_from_pos=lambda sym,tf,start,count:[forming] if start==0 else raw,
+            positions_get=lambda:positions[0],orders_get=lambda:[],history_deals_get=lambda *a:[],
+            shutdown=Mock(),order_send=send)
+        profile={"verified":True,"volume":.01,"max_spread_points":20,"max_tick_age_sec":30,
+                 "stop_points":30,"take_points":40,"fill_mode":"IOC","max_loss_pct":.5}
+        cfg={"terminal_path":str(self.root/"terminal64.exe"),"login":1,"server":"demo","symbol":"EURUSD.a",
+             "timeframe":"H1","magic":123,"max_tick_age_sec":30,"max_drawdown_pct":5,
+             "min_free_margin":100,"time_basis_verified":True,"risk_profiles":{"EURUSD.a":profile}}
+        original_write=state.write
+        def capture(slot,kind,value):
+            if kind=="status":snapshots.append(dict(value))
+            return original_write(slot,kind,value)
+        def sleep(_):
+            step[0]+=1;clock[0]+=3
+            if step[0]==1:state.command(self.slot,True);positions[0]=[NS(ticket=1,symbol="EURUSD.a",type=0)]
+            if step[0]==2:positions[0]=[]
+            if step[0]==3:blocked[0]=True
+            if step[0]==4:blocked[0]=False
+            if step[0]==5:raise KeyboardInterrupt
+        def guard(*args):
+            if blocked[0]:raise RuntimeError("Drawdown limit")
+        with patch.dict("sys.modules",{"MetaTrader5":mt}),patch.object(worker.time,"time",side_effect=lambda:clock[0]), \
+             patch.object(worker.time,"sleep",side_effect=sleep),patch.object(state,"write",side_effect=capture), \
+             patch.object(w,"analyze",return_value=([0]*80,[])),patch.object(w,"guard",side_effect=guard), \
+             patch.object(w,"instrument_settings",return_value={"fill_supported":True,"volume_valid":True,"stops_valid":True}), \
+             patch.object(w,"attempt_open",side_effect=AssertionError("No entry expected")) as attempt:
+            with self.assertRaises(KeyboardInterrupt):worker.run(self.slot,cfg,True)
+        self.assertTrue(any(v.get("strategy_state")=="POSITION_OPEN" and v.get("user_requested") for v in snapshots))
+        self.assertTrue(any(v.get("strategy_state")=="RUNNING" for v in snapshots))
+        self.assertFalse(state.read(self.slot,"control")["enabled"])
+        self.assertTrue(any((v.get("risk") or {}).get("blocked_reason")=="Drawdown limit" for v in snapshots))
+        attempt.assert_not_called();send.assert_not_called()
 
     def test_worker_switch_reads_closed_only_and_never_sends(self):
         from app import quad_worker as worker, demo_worker as w
@@ -202,7 +321,7 @@ class QuadTests(unittest.TestCase):
             return [forming] if start==0 else raw
         send=Mock(side_effect=AssertionError("No broker sends"))
         mt=NS(ACCOUNT_TRADE_MODE_DEMO=0,TIMEFRAME_H1=1,TIMEFRAME_M15=2,initialize=lambda **kw:True,
-              terminal_info=lambda:NS(data_path=str(self.root)),account_info=lambda:account,
+              terminal_info=lambda:NS(data_path=str(self.root),connected=True),account_info=lambda:account,
               symbols_get=lambda:[symbol(),symbol("XAUUSDm","Metals","XAU")],symbol_select=lambda *a:True,
               symbol_info=lambda *a:info,symbol_info_tick=lambda *a:tick,copy_rates_from_pos=copy,
               positions_get=lambda:[],orders_get=lambda:[],history_deals_get=lambda *a:[],
@@ -217,7 +336,9 @@ class QuadTests(unittest.TestCase):
             return original_write(slot,kind,value)
         def sleep(_):
             step[0]+=1
-            if step[0]==2:q.request_selection(self.slot,"XAUUSDm","M15",0)
+            if step[0]==2:
+                v=state.read(self.slot,"status")
+                q.request_selection(self.slot,"XAUUSDm","M15",0,v["account_key"],v["stream_id"])
             if step[0]==4:raise KeyboardInterrupt
         with patch.dict("sys.modules",{"MetaTrader5":mt}),patch.object(w,"analyze",return_value=([0]*80,[])) as analyze, \
              patch.object(state,"write",side_effect=capture),patch.object(worker.time,"sleep",side_effect=sleep):
@@ -228,6 +349,7 @@ class QuadTests(unittest.TestCase):
         self.assertEqual(q.read(self.slot,"chart")["symbol"],"XAUUSDm")
         self.assertTrue(any(start==0 for _,start,_ in calls))
         self.assertTrue(any(start==1 for _,start,_ in calls))
+        self.assertEqual(sum(start==1 for _,start,_ in calls),2)
         send.assert_not_called()
         self.assertFalse(state.read(self.slot,"control")["enabled"])
 

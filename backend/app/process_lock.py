@@ -81,3 +81,37 @@ def identity_state(record, identify=process_identity):
         return "alive"
     except (OSError, KeyError, TypeError, ValueError):
         return "unknown"
+
+def terminal_process_running(executable):
+    """Check only terminal64.exe images against the configured path. Return None if unknown."""
+    if os.name != "nt":return None
+    from ctypes import wintypes as w
+    from pathlib import Path
+    class Entry(ctypes.Structure):
+        _fields_ = [("dwSize", w.DWORD), ("cntUsage", w.DWORD), ("th32ProcessID", w.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", w.DWORD),
+                    ("cntThreads", w.DWORD), ("th32ParentProcessID", w.DWORD),
+                    ("pcPriClassBase", w.LONG), ("dwFlags", w.DWORD), ("szExeFile", w.WCHAR * 260)]
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.argtypes = [w.DWORD, w.DWORD]
+    kernel.CreateToolhelp32Snapshot.restype = w.HANDLE
+    kernel.Process32FirstW.argtypes = [w.HANDLE, ctypes.POINTER(Entry)]
+    kernel.Process32NextW.argtypes = [w.HANDLE, ctypes.POINTER(Entry)]
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    handle = kernel.CreateToolhelp32Snapshot(2, 0)
+    if handle == ctypes.c_void_p(-1).value:return None
+    expected = os.path.normcase(str(Path(executable).resolve()))
+    unknown = False
+    try:
+        entry = Entry(); entry.dwSize = ctypes.sizeof(entry)
+        more = kernel.Process32FirstW(handle, ctypes.byref(entry))
+        if not more:return None
+        while more:
+            if entry.szExeFile.casefold() == "terminal64.exe":
+                try:
+                    identity = process_identity(entry.th32ProcessID)
+                    if identity and identity["image"] == expected:return True
+                except OSError:unknown = True
+            more = kernel.Process32NextW(handle, ctypes.byref(entry))
+        return None if unknown else False
+    finally:kernel.CloseHandle(handle)

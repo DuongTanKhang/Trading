@@ -7,7 +7,7 @@ const path=require("node:path");
 const file=path.resolve(__dirname,"../app/quad-time.ts");
 const js=ts.transpileModule(fs.readFileSync(file,"utf8"),{compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText;
 const mod=new Module(file,module);mod.filename=file;mod._compile(js,file);
-const {countdown,freshFeed}=mod.exports;
+const {advanceFence,countdown,freshFeed}=mod.exports;
 test("countdown uses server anchor and monotonic elapsed time",()=>{
  assert.equal(countdown(60000,0,100,1100,"M1"),"00:59");
  assert.equal(countdown(300000,0,0,0,"M5"),"05:00");
@@ -26,4 +26,18 @@ test("stale, future and suspended feeds are not live",()=>{
  assert.equal(freshFeed(105000,101000,0,0,10),false);
  assert.equal(freshFeed(100000,101000,0,7000,30),false);
  assert.equal(freshFeed(null,101000,0,0,10),false);
+});
+
+test("unverified daily session never predicts a close",()=>{
+ assert.equal(countdown(86400000,0,0,0,"D1"),"—");
+});
+test("session and selection fences reject late responses",()=>{
+ const a=advanceFence(undefined,4,"a",3);
+ assert.equal(advanceFence(a,3,"z",99),null);
+ assert.equal(advanceFence(a,4,"z",4),null);
+ assert.equal(advanceFence(a,4,"a",2),null);
+ const b=advanceFence(a,5,"b",0);
+ assert.equal(b.version,2);
+ assert.equal(advanceFence(b,4,"a",10),null);
+ assert.equal(advanceFence(b,5,"b",0),b);
 });

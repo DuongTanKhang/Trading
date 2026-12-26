@@ -17,8 +17,8 @@ from .demo_ledger import IntentLedger
 from .quad_market import TIMEFRAMES
 
 def utc(t):return datetime.fromtimestamp(float(t),timezone.utc).isoformat().replace("+00:00","Z")
-def require_demo(mt, cfg):
-    a=mt.account_info()
+def require_demo(mt, cfg, account=None):
+    a=account if account is not None else mt.account_info()
     if not a or a.trade_mode!=mt.ACCOUNT_TRADE_MODE_DEMO or int(a.login)!=int(cfg["login"]) or a.server!=cfg["server"]:
         raise RuntimeError("Account is not the explicitly configured demo account")
     return a
@@ -37,13 +37,19 @@ def guard(mt,cfg,tick,info,account,ledger,now):
 
 def bars_from_mt(mt,symbol,tf,count,info):
     raw=mt.copy_rates_from_pos(symbol,tf,1,count)
+    return bars_from_rates(raw, info)
+
+def bars_from_rates(raw,info):
     if raw is None or len(raw)<60:raise RuntimeError("Insufficient closed bars")
     bars=[Candle(utc(v["time"]),float(v["open"]),float(v["high"]),float(v["low"]),float(v["close"]),float(v["tick_volume"]),
         float(v["spread"])*float(info.point)/float(v["close"])*10000) for v in raw]
     if any(a.time>=b.time for a,b in zip(bars,bars[1:])):raise RuntimeError("Invalid bar order")
     for b in bars:
-        if not all(math.isfinite(v) and v>0 for v in (b.open,b.high,b.low,b.close)) or b.high<max(b.open,b.close,b.low) or b.low>min(b.open,b.close,b.high) or not math.isfinite(b.volume) or b.volume<0 or b.spread_bps is None or not 0<=b.spread_bps<=1000:
-            raise RuntimeError("Invalid OHLC, volume or spread")
+        if not all(math.isfinite(v) and v>0 for v in (b.open,b.high,b.low,b.close)) or b.high<max(b.open,b.close,b.low) or b.low>min(b.open,b.close,b.high):
+            raise RuntimeError("Invalid closed-bar OHLC")
+        if not math.isfinite(b.volume) or b.volume<0:raise RuntimeError("Invalid closed-bar volume")
+        if b.spread_bps is None or not math.isfinite(b.spread_bps) or not 0<=b.spread_bps<=1000:
+            raise RuntimeError("Historical spread exceeds strategy validation limits")
     return bars
 
 def verify_config(c):
@@ -76,8 +82,8 @@ def instrument_settings(mt,cfg,info):
             "volume_max":float(info.volume_max),"trade_stops_level":int(info.trade_stops_level),
             "fill_mode":fill,"fill_supported":supported,"volume_valid":volume_ok,"stops_valid":stops_ok}
 
-def verify_portable(mt,cfg):
-    terminal=mt.terminal_info()
+def verify_portable(mt,cfg,terminal=None):
+    terminal=terminal if terminal is not None else mt.terminal_info()
     expected=Path(cfg["terminal_path"]).resolve().parent
     if not terminal or not getattr(terminal,"data_path",None) or Path(terminal.data_path).resolve()!=expected:
         raise RuntimeError("Terminal must use its dedicated portable data folder")
@@ -116,16 +122,29 @@ def worker_lock(slot):
 
 def stop_requested():
     path=os.getenv("STUDIO_WORKER_STOP_FILE")
-    return bool(path and Path(path).is_file())
+    slot_path=os.getenv("STUDIO_SLOT_STOP_FILE")
+    return bool((path and Path(path).is_file()) or (slot_path and Path(slot_path).is_file()))
 
-def append_log(slot,event):
-    # Retain last 500 events for dashboard; append-only records in JSONL file for audit.
+def append_log(slot,event,key=None,symbol=None):
+    # Retain the original audit file and index new events by account and slot.
+    if key:
+        import uuid
+        IntentLedger().event(slot,key,symbol,event,uuid.uuid4().hex)
     with (state.ROOT/f"{slot}.audit.jsonl").open("a",encoding="utf-8") as f:
         f.write(json.dumps(event,allow_nan=False)+"\n");f.flush()
     current=state.read(slot,"journal",[]) or []
     state.write(slot,"journal",(current+[event])[-500:])
 
 def attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger):
+    from .account_manager import AccountStore
+    store=AccountStore()
+    if store.path.exists():
+        with store.locked():
+            if store.pending(slot):return
+            return _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger)
+    return _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger)
+
+def _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger):
     # A single account is dedicated to its strategy. Never alter another position/order.
     if not target or stop_requested():return
     account=require_demo(mt,cfg)
@@ -159,12 +178,13 @@ def attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger):
     if not uid:return
     req["comment"]="D"+uid[:22]
     ledger["last_bar"]=bars[-1].time
-    state.write(slot,"ledger",ledger)
+    if cfg.get("_allow_saved_login"):intents.save_risk(slot,key,ledger)
+    else:state.write(slot,"ledger",ledger)
     try:
         check=mt.order_check(req)
         if check is None or check.retcode!=0:
             intents.transition(uid,"RESERVED","CHECK_REJECTED",{"retcode":getattr(check,"retcode",None)})
-            append_log(slot,{"time":utc(time.time()),"event":"REJECTED_CHECK","retcode":getattr(check,"retcode",None),"intent":uid})
+            append_log(slot,{"time":utc(time.time()),"event":"REJECTED_CHECK","retcode":getattr(check,"retcode",None),"intent":uid},key,cfg["symbol"])
             return
         a=require_demo(mt,cfg);latest=mt.symbol_info_tick(cfg["symbol"])
         if not latest:raise RuntimeError("No tick")
@@ -189,13 +209,14 @@ def attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger):
     accepted=result is not None and result.retcode==mt.TRADE_RETCODE_DONE and bool(getattr(result,"deal",0))
     ev={"time":utc(time.time()),"bar":bars[-1].time,"event":"DEMO_FILLED" if accepted else "DEMO_RESULT_RECONCILE","retcode":getattr(result,"retcode",None),"order":getattr(result,"order",None),"deal":getattr(result,"deal",None),"volume":volume,"requested_price":price,"fill_price":getattr(result,"price",None),"latency_ms":elapsed,"side":"BUY" if target==1 else "SELL","sl":sl,"tp":tp,"intent":uid}
     intents.transition(uid,"SENDING","FILLED" if accepted else "UNKNOWN",ev)
-    append_log(slot,ev)
+    append_log(slot,ev,key,cfg["symbol"])
     if not accepted:raise RuntimeError("Demo request outcome uncertain; reconcile")
 
 def reconcile(mt,slot,cfg,intents):
     """Read-only evidence. Never unlock negative/ambiguous results or issue a retry."""
     account=require_demo(mt,cfg);key=intents.account_key(cfg["server"],cfg["login"])
     for row in intents.outstanding(slot,key):
+        if row["slot"]!=slot:continue
         if row["status"]=="RESERVED":
             # Exclusive process lock: RESERVED means order_send was never entered.
             intents.transition(row["id"],"RESERVED","CANCELLED",{"reason":"restart before send"})
@@ -229,13 +250,27 @@ def run(slot,cfg,armed):
 def main():
     if os.name!="nt" or os.getenv("STUDIO_RUNTIME_MODE")!="WINDOWS_MT5_DEMO":
         raise SystemExit("MT5 workers require native Windows demo runtime; use scripts/run-windows.ps1")
-    ap=argparse.ArgumentParser();ap.add_argument("--slot",required=True,choices=IDS);ap.add_argument("--config",required=True);ap.add_argument("--arm-demo",action="store_true")
+    ap=argparse.ArgumentParser();ap.add_argument("--slot",required=True,choices=IDS);ap.add_argument("--config",required=True);ap.add_argument("--arm-demo",action="store_true");ap.add_argument("--profile-store");ap.add_argument("--candidate-request")
     args=ap.parse_args();all_cfg=json.loads(Path(args.config).read_text(encoding="utf-8"))
     entries=[verify_config(all_cfg[k]) for k in IDS]
+    if not args.profile_store and (state.ROOT/"accounts.json").exists():
+        args.profile_store=str(state.ROOT)
+    if args.profile_store:
+        from .account_manager import AccountStore, terminal_path
+        store=AccountStore(args.profile_store)
+        cfg,pid=store.config(args.slot,all_cfg[args.slot],args.candidate_request)
+        terminal_path(cfg["terminal_path"])
+        cfg["_allow_saved_login"]=True
+        cfg["_switch_request_id"]=args.candidate_request
+        verify_config(cfg)
+        if args.candidate_request and args.arm_demo:raise SystemExit("Switch must be read-only")
+        with worker_lock(args.slot):
+            run(args.slot,cfg,args.arm_demo)
+        return
     paths=[Path(c["terminal_path"]).resolve() for c in entries]
     if any(p.name.lower()!="terminal64.exe" or not p.is_file() for p in paths):
         raise SystemExit("Four existing terminal64.exe installations required")
-    if len({str(p.parent).casefold() for p in paths})!=4 or len({int(c["login"]) for c in entries})!=4:
+    if len({str(p.parent).casefold() for p in paths})!=4 or len({IntentLedger.account_key(c["server"],c["login"]) for c in entries})!=4:
         raise SystemExit("Four distinct terminal installations and demo identities required")
     try:
         with worker_lock(args.slot):

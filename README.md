@@ -9,7 +9,7 @@
 5. Dashboard tự mở. Kiểm tra 4/4 worker ở read-only. Có thể đóng browser hoặc thu nhỏ launcher.
 6. Dùng **Stop Studio** khi ngừng sử dụng. PostgreSQL và các terminal MT5 vẫn chạy.
 
-Xem [hướng dẫn launcher](docs/WINDOWS_LAUNCHER.md) để xử lý lỗi và chạy thủ công.
+Xem [hướng dẫn launcher](docs/WINDOWS_LAUNCHER.md) để xử lý lỗi và chạy thủ công. Sau khi khởi động, dùng **Account** cạnh từng terminal để thêm, xác minh hoặc chuyển tài khoản demo. Xem [Account Manager](docs/ACCOUNT_MANAGER.md) để đăng ký MT5 và đăng nhập lần đầu.
 
 Command Center gồm bốn biểu đồ Wyckoff, SMC, Elliott Wave và Hybrid. Dự án hỗ trợ nghiên cứu, backtest, walk-forward và MT5 **demo trên Windows**. Không hỗ trợ tài khoản tiền thật. Các chiến lược là mô hình quy tắc định lượng để nghiên cứu, chưa xác nhận lợi nhuận. Không đưa API ra Internet.
 
@@ -57,7 +57,7 @@ Tạo bốn bản cài MT5 portable ở bốn thư mục riêng. Mỗi terminal 
 
 Sao chép `mt5/demo.config.v0.3.example.json` thành `mt5/demo.config.json` nếu chưa có. Điền bốn đường dẫn `terminal64.exe`, login demo, server, symbol đúng hậu tố và timeframe. Xác minh point, volume step, giới hạn lot, fill mode, stop level và các giới hạn risk theo broker. Giá trị trong ví dụ cần được kiểm tra trước khi dùng. Không lưu mật khẩu MT5 trong file hay Git.
 
-Chạy sáu cửa sổ PowerShell riêng từ thư mục dự án
+Launcher tự quản lý API, web và bốn worker. Chạy thủ công bằng PowerShell khi cần chẩn đoán và bảo đảm Studio chưa chạy.
 
 ```powershell
 .\scripts\run-windows.ps1 -Role api

@@ -1,0 +1,125 @@
+"""Local-only account management HTTP routes. The API never imports MT5."""
+import time
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field
+from .account_manager import AccountStore, FINAL, identity
+from .demo_ledger import IntentLedger
+from . import demo_state as state
+from .advanced import IDS
+from .process_lock import identity_state
+
+router=APIRouter()
+class StrictBody(BaseModel):
+    model_config=ConfigDict(extra="forbid", strict=True)
+class Profile(StrictBody):
+    label:str=Field(min_length=1,max_length=80)
+    login:int=Field(gt=0,lt=2**63)
+    server:str=Field(min_length=1,max_length=128)
+    terminal_id:str=Field(min_length=1,max_length=80)
+    symbol:str=Field(min_length=1,max_length=128)
+    timeframe:str=Field(min_length=1,max_length=8)
+class Switch(StrictBody):
+    profile_id:str=Field(min_length=1,max_length=80)
+    expected_generation:int=Field(ge=0)
+class Empty(StrictBody): pass
+
+def store(): return AccountStore()
+def native(request):
+    from .main import demo_control_enabled, local_mutation
+    local_mutation(request)
+    if not demo_control_enabled(): raise HTTPException(403,"Native Windows demo runtime required")
+def managed():
+    try:
+        import json
+        runtime=json.loads((state.ROOT.parent/"launcher"/"runtime.json").read_text(encoding="utf-8"))
+        if runtime.get("storage_id")!=state.storage_id() or identity_state(runtime["supervisor"])!="alive":
+            raise ValueError()
+    except (OSError,ValueError,KeyError,TypeError):
+        raise HTTPException(409,"Managed Windows launcher required") from None
+def read_store():
+    try:return store().read()
+    except (RuntimeError,OSError,ValueError):raise HTTPException(503,"Account manager unavailable") from None
+def known(slot):
+    if slot not in IDS:raise HTTPException(404,"Unknown slot")
+def safe_profile(d,pid):
+    p=store().public(d,pid)
+    p["connection_state"]="LOGIN_REQUIRED"
+    for slot,r in d["switches"].items():
+        if r["profile_id"]==pid:
+            if r["phase"]=="LOGIN_REQUIRED":p["connection_state"]="LOGIN_REQUIRED"
+            elif r.get("reason")=="SERVER_UNAVAILABLE_OR_WORKER_TIMEOUT":p["connection_state"]="SERVER_UNAVAILABLE"
+            elif r.get("reason")=="TARGET_NOT_CONFIGURED_DEMO":p["connection_state"]="NOT_DEMO"
+    slot=p["assigned_slot"]
+    if slot:
+        v=state.read(slot,"status",{}) or {}
+        raw=d["profiles"][pid]
+        if (v.get("connected") and v.get("demo_verified") and v.get("account_key")==identity(raw["server"],raw["login"])
+            and 0<=time.time()-v.get("heartbeat",0)<10):
+            p["connection_state"]="CONNECTED_DEMO"
+        elif v.get("connection_state")=="AUTH_REQUIRED":p["connection_state"]="LOGIN_REQUIRED"
+        elif v.get("connection_state")=="DISCONNECTED":p["connection_state"]="SERVER_UNAVAILABLE"
+    return p
+
+@router.get("/api/demo/accounts")
+def accounts():
+    d=read_store()
+    return {"profiles":[safe_profile(d,pid) for pid in d["profiles"]],
+            "terminals":[{"id":t["id"],"label":t["label"]} for t in d["terminals"].values()]}
+
+@router.post("/api/demo/accounts",status_code=201)
+def add_account(body:Profile,request:Request):
+    native(request)
+    try:
+        pid=store().add(**body.model_dump())
+        return safe_profile(store().read(),pid)
+    except ValueError as e:raise HTTPException(400,str(e)) from None
+    except (RuntimeError,OSError):raise HTTPException(409,"Account manager unavailable or busy") from None
+
+@router.post("/api/demo/accounts/{pid}/archive")
+def archive_account(pid:str,body:Empty,request:Request):
+    native(request)
+    try:return store().archive(pid)
+    except ValueError:raise HTTPException(404,"Unknown account") from None
+    except RuntimeError:raise HTTPException(409,"Account is in use") from None
+
+@router.post("/api/demo/accounts/{pid}/open-terminal")
+def open_terminal(pid:str,body:Empty,request:Request):
+    native(request); managed()
+    try:return store().open_request(pid)
+    except ValueError:raise HTTPException(404,"Unknown account") from None
+    except RuntimeError as e:raise HTTPException(409,str(e)) from None
+
+@router.get("/api/demo/accounts/open-requests/{rid}")
+def open_status(rid:str):
+    r=read_store()["opens"].get(rid)
+    if not r:raise HTTPException(404,"Unknown request")
+    return {"request_id":rid,"phase":r["phase"]}
+
+@router.get("/api/demo/accounts/{pid}/history")
+def historical(pid:str):
+    d=read_store()
+    if pid not in d["profiles"]:raise HTTPException(404,"Unknown account")
+    p=d["profiles"][pid]
+    ledger=IntentLedger()
+    key=identity(p["server"],p["login"])
+    snap=ledger.history(key)
+    return {"label":"Historical","profile":safe_profile(d,pid),"snapshot":snap,"strategy_events":ledger.events(key)}
+
+@router.get("/api/demo/{slot}/account")
+def slot_account(slot:str):
+    known(slot);d=read_store()
+    r=d["switches"].get(slot)
+    return {"current":safe_profile(d,d["assignments"][slot]),"generation":d["generation"][slot],
+            "switch":dict(r) if r else None}
+
+@router.post("/api/demo/{slot}/account-switch")
+def switch_account(slot:str,body:Switch,request:Request):
+    known(slot);native(request);managed()
+    try:return store().request(slot,body.profile_id,body.expected_generation)
+    except ValueError as e:raise HTTPException(400,str(e)) from None
+    except (RuntimeError,OSError) as e:raise HTTPException(409,str(e) if isinstance(e,RuntimeError) else "Account state unavailable") from None
+
+@router.get("/api/demo/{slot}/account-switch-status")
+def switch_status(slot:str):
+    known(slot);d=read_store();r=d["switches"].get(slot)
+    return {"generation":d["generation"][slot],"switch":r}

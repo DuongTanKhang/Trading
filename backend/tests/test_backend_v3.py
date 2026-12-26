@@ -88,7 +88,8 @@ class TestIntents(unittest.TestCase):
         with self.assertRaises(RuntimeError):l.reserve("wyckoff",key,"bar2","EURUSD",1,{"volume":.01})
         l.transition(z,"UNKNOWN","RECONCILED",{"deal":1})
         self.assertIsNone(l.reserve("wyckoff",key,"bar","EURUSD",-1,{}))
-        self.assertIsNotNone(l.reserve("smc",key,"bar","EURUSD",1,{}))
+        self.assertIsNone(l.reserve("smc",key,"bar","EURUSD",1,{}))
+        self.assertIsNotNone(l.reserve("smc",key,"bar2","EURUSD",1,{}))
         self.assertEqual(l.rows("wyckoff")[0]["status"],"RECONCILED")
     def test_restart_reserved_safe_cancel_and_reconcile_known(self):
         l=IntentLedger(self.root/"db");key=l.account_key("demo",1)
