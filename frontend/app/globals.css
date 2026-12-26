@@ -111,3 +111,18 @@ main{min-width:0;min-height:100vh;display:flex;flex-direction:column}.topbar{hei
  .si-metric-grid,.si-levels{grid-template-columns:repeat(2,minmax(0,1fr))}
  .si-votes{grid-template-columns:1fr}.si-timeline{padding-left:8px}.si-readable-condition{padding:11px}
 }
+.qt-reaction-card{display:grid;gap:9px;padding:14px;margin:12px 0;background:#15202c;border:1px solid #2c3b4a;border-radius:8px}
+.qt-reaction-heading{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.qt-reaction-heading h4,.qt-reaction-card p{margin:0}.qt-reaction-heading small,.qt-reaction-heading span{color:#9aacc0}
+.qt-reaction-card summary{cursor:pointer;color:#a9d2ff}.qt-reaction-list,.qt-reaction-metrics{display:grid;gap:8px;margin:10px 0}
+.qt-reaction-focus{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.qt-reaction-status{display:inline-flex;padding:3px 7px;border:1px solid currentColor;border-radius:4px;font-size:11px;font-weight:600}
+.qt-reaction-status[data-direction="BUY"]{color:#46cba3}.qt-reaction-status[data-direction="SELL"]{color:#ef7182}
+.qt-reaction-status[data-state="TESTING"]{color:#f5c76c}
+.qt-reaction-list{grid-template-columns:repeat(auto-fit,minmax(160px,1fr))}
+.qt-reaction-list button,.qt-reaction-history{display:grid;text-align:left;gap:4px;padding:9px}
+.qt-reaction-dialog{color:#e6edf5;background:#15202c;border:1px solid #34465a;border-radius:12px;width:min(560px,94vw);max-height:88vh;overflow:auto;padding:22px}
+.qt-reaction-dialog::backdrop{background:#0009}.qt-reaction-close{float:right}
+.qt-reaction-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+.qt-reaction-metrics>div{background:#111a24;padding:9px;border-radius:5px;overflow-wrap:anywhere}
+@media(max-width:540px){.qt-reaction-metrics{grid-template-columns:1fr}}

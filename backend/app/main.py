@@ -514,6 +514,8 @@ async def demo_stream(request:Request):
         next_heartbeat=0
         views={}
         telemetry={}
+        reaction_views={}
+        reaction_keys={}
         from .quad_diagnostics import Diagnostics, StageError
         diagnostics={s:Diagnostics(s) for s in IDS}
         def encode(message):
@@ -523,11 +525,19 @@ async def demo_stream(request:Request):
             heartbeat=now>=next_heartbeat
             if heartbeat:
                 views={s:managed_status(s,include_private=True) for s in IDS}
+                from .signal_api import scope as reaction_scope
+                reaction_keys={s:reaction_scope(s)[0] for s in IDS}
                 next_heartbeat=now+2
                 ready=[demo_control_enabled() and can_start(views[s]) for s in IDS]
                 yield encode({"type":"summary","synchronized":aligned(list(views.values())),
                               "start_all_ready":all(ready) and aligned(list(views.values())) and independent(list(views.values()))})
             for slot in IDS:
+                from .reaction_api import current as current_reaction, update as reaction_update
+                reaction=current_reaction(slot, views.get(slot, {}), reaction_keys.get(slot))
+                change=reaction_update(reaction_views.get(slot), reaction)
+                if change:
+                    reaction_views[slot]=reaction
+                    yield encode({"slot":slot, **change, "api_published_at_ms":int(time.time()*1000)})
                 try:
                     message,key=qm.stream_update(slot,previous[slot])
                     if message:
@@ -608,3 +618,5 @@ async def redact_account_validation(request:Request, exc:RequestValidationError)
 
 from .signal_api import router as signal_router
 app.include_router(signal_router)
+from .reaction_api import router as reaction_router
+app.include_router(reaction_router)

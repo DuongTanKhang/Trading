@@ -6,6 +6,9 @@ import AccountManager from "./account-manager";
 import SignalCard from "./signal-insight";
 import type {SignalSnapshot,Highlight} from "./signal-insight";
 import type {SessionFence} from "./quad-time";
+import {applyReactionDelta,type ReactionSnapshot,type ReactionDelta,sameReactionScope} from "./reaction-types";
+import {ReactionOverlay} from "./reaction-overlay";
+import ReactionPanel from "./reaction-panel";
 const SLOTS = ["wyckoff","smc","elliott","hybrid"] as const;
 type Slot = typeof SLOTS[number];
 const NAMES:Record<Slot,string> = {wyckoff:"Wyckoff",smc:"Smart Money Concepts",elliott:"Elliott Wave",hybrid:"Hybrid"};
@@ -42,12 +45,15 @@ function useMarketStream(onPanel:(p:Panel)=>void,onSummary:(s:boolean,r:boolean)
  const [charts,setCharts]=useState<StreamState>({});
  const [health,setHealth]=useState<Health>({});
  const [insights,setInsights]=useState<Partial<Record<Slot,SignalSnapshot>>>({});
+ const [reactions,setReactions]=useState<Partial<Record<Slot,ReactionSnapshot>>>({});
+ const reactionLatest=useRef<Partial<Record<Slot,ReactionSnapshot>>>({});
  const [transport,setTransport]=useState("Connecting");
  const latest=useRef<StreamState>({});
  useEffect(()=>{
   let alive=true,open=false,timer:ReturnType<typeof setTimeout>|undefined,delay=1000;
   const fences:Partial<Record<Slot,SessionFence>>={};
   const requests:Partial<Record<Slot,AbortController>>={};
+  const reactionRequests:Partial<Record<Slot,AbortController>>={};
   let fallback:AbortController|undefined;
   const switching=new Set<Slot>();
   const switchTimers:Partial<Record<Slot,ReturnType<typeof setTimeout>>>={};
@@ -56,12 +62,33 @@ function useMarketStream(onPanel:(p:Panel)=>void,onSummary:(s:boolean,r:boolean)
    if(!next)return false;
    if(next!==old){
     fences[slot]=next;requests[slot]?.abort();delete requests[slot];
+    reactionRequests[slot]?.abort();delete reactionRequests[slot];
+    clearReaction(slot);
    }
    return true;
   };
   const clearInsight=(slot:Slot)=>setInsights(v=>{if(!v[slot])return v;const next={...v};delete next[slot];return next;});
+  function putReaction(slot:Slot,value?:ReactionSnapshot){
+   const old=reactionLatest.current[slot];
+   if(value&&old&&sameReactionScope(old,value)&&
+     (value.zones_revision<old.zones_revision||value.reaction_sequence<old.reaction_sequence))return;
+   const next={...reactionLatest.current};if(value)next[slot]=value;else delete next[slot];
+   reactionLatest.current=next;setReactions(next);
+  }
+  function clearReaction(slot:Slot){if(reactionLatest.current[slot])putReaction(slot);}
+  const recoverReaction=async(slot:Slot)=>{
+   if(switching.has(slot)||reactionRequests[slot])return;
+   const ctl=new AbortController();reactionRequests[slot]=ctl;
+   const version=fences[slot]?.version||0;
+   try{
+    const d=await api<ReactionSnapshot|null>("/api/demo/"+slot+"/reactions",undefined,ctl.signal);
+    if(alive&&!ctl.signal.aborted&&version===(fences[slot]?.version||0)&&d&&
+      fence(slot,d.stream_epoch,d.stream_id,d.generation))putReaction(slot,d);
+   }catch{}finally{if(reactionRequests[slot]===ctl)delete reactionRequests[slot];}
+  };
   const clearSlot=(slot:Slot)=>{
    clearInsight(slot);
+   clearReaction(slot);reactionRequests[slot]?.abort();delete reactionRequests[slot];
    if(latest.current[slot]){const next={...latest.current};delete next[slot];latest.current=next;setCharts(next);}
    requests[slot]?.abort();delete requests[slot];
    setHealth(v=>{const next={...v};delete next[slot];return next;});
@@ -98,6 +125,7 @@ function useMarketStream(onPanel:(p:Panel)=>void,onSummary:(s:boolean,r:boolean)
      await Promise.all(SLOTS.map(async slot=>{
       if(switching.has(slot))return;
       await recover(slot);
+      await recoverReaction(slot);
       try{const v=await api<SignalSnapshot|null>("/api/demo/"+slot+"/signal",undefined,ctl.signal);
        if(!ctl.signal.aborted&&!switching.has(slot)){if(v&&fence(slot,v.stream_epoch||0,v.stream_id,v.generation||0))
         setInsights(old=>({...old,[slot]:v}));else if(!v)clearInsight(slot);}
@@ -144,6 +172,15 @@ function useMarketStream(onPanel:(p:Panel)=>void,onSummary:(s:boolean,r:boolean)
     if(!isSlot(d.slot))return;
     const slot=d.slot as Slot;
     if(switching.has(slot))return;
+    if(d.type==="reaction_update"){
+     if(!d.data){clearReaction(slot);return;}
+     const v=d.data as ReactionSnapshot|ReactionDelta;
+     if(!fence(slot,v.stream_epoch,v.stream_id,v.generation))return;
+     if(d.snapshot){putReaction(slot,v as ReactionSnapshot);return;}
+     const old=reactionLatest.current[slot],next=applyReactionDelta(old,v as ReactionDelta);
+     if(!next){void recoverReaction(slot);return;}
+     putReaction(slot,next);return;
+    }
     if(d.type==="signal_update"){
      if(!d.data){clearInsight(slot);return;}
      if(!fence(slot,d.data.stream_epoch||0,d.data.stream_id,d.data.generation||0))return;
@@ -186,15 +223,15 @@ function useMarketStream(onPanel:(p:Panel)=>void,onSummary:(s:boolean,r:boolean)
    }catch{}
   };
   const resync=()=>{if(document.visibilityState==="visible"){
-   SLOTS.forEach(slot=>void recover(slot));if(!open&&!timer)timer=setTimeout(poll,0);
+   SLOTS.forEach(slot=>{void recover(slot);void recoverReaction(slot);});if(!open&&!timer)timer=setTimeout(poll,0);
   }};
   window.addEventListener("focus",resync);document.addEventListener("visibilitychange",resync);
   return()=>{alive=false;source.close();fallback?.abort();if(timer)clearTimeout(timer);
    window.removeEventListener("studio-account-switch",switchRequested);
    SLOTS.forEach(s=>{if(switchTimers[s])clearTimeout(switchTimers[s]);});
-   SLOTS.forEach(s=>requests[s]?.abort());window.removeEventListener("focus",resync);document.removeEventListener("visibilitychange",resync);};
+   SLOTS.forEach(s=>{requests[s]?.abort();reactionRequests[s]?.abort();});window.removeEventListener("focus",resync);document.removeEventListener("visibilitychange",resync);};
  },[onPanel,onSummary]);
- return {charts,health,insights,transport};
+ return {charts,health,insights,reactions,transport};
 }
 
 const timeFormats=new Map<string,Intl.DateTimeFormat>();
@@ -224,9 +261,11 @@ function CountdownText({data,svg=false,x=0,y=0}:{data?:ChartData;svg?:boolean;x?
   ?countdown(data.expected_bar_close_time_msc,data.api_published_at_ms,data.client_received_perf,now,data.timeframe):"—";
  return svg?<text x={x} y={y} fill="#a9f5dd" fontSize="10">{text==="Awaiting next bar"?"Awaiting":text}</text>:<b>{text}</b>;
 }
-const Chart=memo(function Chart({data,live,expanded,onExpand,highlight,positions,currency}:{data?:ChartData;live:boolean;expanded:boolean;onExpand:()=>void;highlight?:Highlight;positions?:Row[]|null;currency?:string}){
+const Chart=memo(function Chart({data,live,expanded,onExpand,highlight,positions,currency,reaction,onReaction}:{data?:ChartData;live:boolean;expanded:boolean;onExpand:()=>void;highlight?:Highlight;positions?:Row[]|null;currency?:string;reaction?:ReactionSnapshot;onReaction:(id:string)=>void}){
  const [count,setCount]=useState(70),[offset,setOffset]=useState(0),[hover,setHover]=useState<{x:number;y:number}|null>(null);
  const [kind,setKind]=useState("Candles"),[overlay,setOverlay]=useState(true),[quotes,setQuotes]=useState(false),[showPositions,setShowPositions]=useState(true),[zone,setZone]=useState("UTC"),[auto,setAuto]=useState(true);
+ const [showZones,setShowZones]=useState(true),[showEarly,setShowEarly]=useState(true),
+  [showConfirmed,setShowConfirmed]=useState(true),[showEnded,setShowEnded]=useState(false);
  const svg=useRef<SVGSVGElement>(null), drag=useRef<{x:number;offset:number}|null>(null);
  const lastBar=useRef<number|undefined>(undefined);
  useEffect(()=>{
@@ -274,6 +313,8 @@ const Chart=memo(function Chart({data,live,expanded,onExpand,highlight,positions
  const price=data?.price_basis==="last"?data.tick?.last:data?.price_basis==="bid"?data.tick?.bid:data?.forming_bar?.close;
  const digits=data?.digits??2;
  const timer=!!(live&&data?.expected_bar_close_time_msc);
+ const reactionLayer={data:reaction,times:bars.map(b=>b.time),bars,left:L,right:P,top:T,bottom:H-B,step,y,
+  price:price??(lo+hi)/2,close:data?.expected_bar_close_time_msc,showZones,showEarly,showConfirmed,showEnded,onOpen:onReaction};
  const positionLevels=(showPositions&&data&&bars.length?positions||[]:[]).flatMap((p,i)=>{
   if(p.symbol!==data?.symbol)return [];
   const side=typeof p.side==="string"?p.side:p.type===0?"BUY":p.type===1?"SELL":"POSITION";
@@ -296,6 +337,10 @@ const Chart=memo(function Chart({data,live,expanded,onExpand,highlight,positions
    <button onClick={()=>setCount(v=>Math.min(300,Math.round(v*1.2)))} aria-label="Zoom out">−</button>
    <button onClick={reset}>Fit / Reset</button>
    <label><input type="checkbox" checked={overlay} onChange={e=>setOverlay(e.target.checked)}/> Signals</label>
+   <label><input type="checkbox" checked={showZones} onChange={e=>setShowZones(e.target.checked)}/> Vùng phân tích</label>
+   <label><input type="checkbox" checked={showEarly} onChange={e=>setShowEarly(e.target.checked)}/> Tín hiệu sớm</label>
+   <label><input type="checkbox" checked={showConfirmed} onChange={e=>setShowConfirmed(e.target.checked)}/> Tín hiệu xác nhận</label>
+   <label><input type="checkbox" checked={showEnded} onChange={e=>setShowEnded(e.target.checked)}/> Vùng đã kết thúc</label>
    <label><input type="checkbox" checked={quotes} onChange={e=>setQuotes(e.target.checked)}/> Bid/Ask</label>
    <label><input type="checkbox" checked={showPositions} onChange={e=>setShowPositions(e.target.checked)}/> Positions</label>
    <label><input type="checkbox" checked={auto} onChange={e=>{setAuto(e.target.checked);if(e.target.checked)setOffset(0);}}/> Auto-scroll</label>
@@ -310,6 +355,7 @@ const Chart=memo(function Chart({data,live,expanded,onExpand,highlight,positions
    <defs><clipPath id={"plot-"+data?.slot}><rect x={L} y={T} width={P-L} height={H-T-B}/></clipPath></defs>
    {[0,1,2,3,4].map(i=>{const v=hi+pad-i*(hi-lo+2*pad)/4;return <g key={i}><line x1={L} x2={P} y1={y(v)} y2={y(v)} className="qt-gridline"/><text x={P+6} y={y(v)+4} className="qt-axis">{fmt(v,digits)}</text></g>;})}
    <g clipPath={"url(#plot-"+data?.slot+")"}>
+   <ReactionOverlay {...reactionLayer} layer="zones"/>
    {highlight&&bars.map((b,i)=>b.time===Date.parse(highlight.barTime)&&<rect key="highlight" x={x(i)-step/2} y={T}
      width={step} height={H-T-B} fill="#f5c76c" opacity=".18"/>)}
    {highlight&&highlight.levels.map((l,i)=>{
@@ -323,8 +369,8 @@ const Chart=memo(function Chart({data,live,expanded,onExpand,highlight,positions
     <><CandleMarks bars={closedVisible} first={0} step={step} lo={lo} hi={hi} pad={pad} height={H}/>
      <CandleMarks bars={formingVisible} first={closedVisible.length} step={step} lo={lo} hi={hi} pad={pad} height={H}/></>}
    {overlay&&(data?.events||[]).map((ev,i)=>{const j=bars.findIndex(b=>b.time===Date.parse(ev.time));if(j<0||!Number.isFinite(ev.price))return null;
-    return <g key={i}>{ev.zone_low!=null&&ev.zone_high!=null&&ev.zone_high>=ev.zone_low&&
-     <rect x={x(j)} y={y(ev.zone_high)} width={P-x(j)} height={Math.max(1,y(ev.zone_low)-y(ev.zone_high))} fill="#76b8ff" opacity=".10"/>}<circle cx={x(j)} cy={y(ev.price)} r="3.5" fill="#76b8ff"/><text x={x(j)+4} y={Math.max(T+10,y(ev.price)-7)} fill="#a9d2ff" fontSize="10">{ev.kind}</text><title>{ev.detail}</title></g>;})}
+    return <g key={i}><circle cx={x(j)} cy={y(ev.price)} r="3.5" fill="#76b8ff"/><text x={x(j)+4} y={Math.max(T+10,y(ev.price)-7)} fill="#a9d2ff" fontSize="10">{ev.kind}</text><title>{ev.detail}</title></g>;})}
+   <ReactionOverlay {...reactionLayer} layer="markers"/>
    </g>
    {line(price,"#26c6a0","price")}
    {price!=null&&price>=lo-pad&&price<=hi+pad&&timer&&<g>
@@ -519,7 +565,7 @@ function FeedMetrics({chart,health}:{chart?:ChartData;health?:Health[Slot]}){
   <span>Basis {chart?.price_basis||"—"} · Time {chart?.time_basis||"unverified"}</span></div>;
 }
 
-function Terminal({slot,panel,chart,health,insight,pending,expanded,onExpand,onSelect,onControl,frames}:{frames:Frame[];slot:Slot;panel?:Panel;chart?:ChartData;insight?:SignalSnapshot;
+function Terminal({slot,panel,chart,health,insight,reaction,pending,expanded,onExpand,onSelect,onControl,frames}:{frames:Frame[];slot:Slot;panel?:Panel;chart?:ChartData;insight?:SignalSnapshot;reaction?:ReactionSnapshot;
  health?:Health[Slot];pending?:number;expanded:boolean;onExpand:(slot:Slot)=>void;onSelect:(slot:Slot,s:string,t:string)=>void;onControl:(slot:Slot,v:boolean)=>void}){
  const expand=useCallback(()=>onExpand(slot),[onExpand,slot]);
  const matching=!!chart&&!!health&&chart.stream_epoch===health.stream_epoch&&chart.stream_id===health.stream_id&&chart.generation===health.generation;
@@ -532,6 +578,11 @@ function Terminal({slot,panel,chart,health,insight,pending,expanded,onExpand,onS
  const chartBarTimes=useMemo(()=>visibleChart?new Set(visibleChart.closed_bars.map(b=>b.time)):undefined,[visibleChart?.closed_bars]);
  const visibleInsight=insight&&insight.stream_id===panel?.stream_id&&insight.stream_epoch===panel?.stream_epoch&&
   insight.generation===panel?.generation?insight:undefined;
+ const visibleReaction=reaction&&visibleChart&&sameReactionScope(reaction,visibleChart)&&
+  reaction.chart_revision===visibleChart.chart_revision?reaction:undefined;
+ const [selectedReaction,setSelectedReaction]=useState<string|null>(null);
+ const openReaction=useCallback((id:string)=>setSelectedReaction(id),[]);
+ useEffect(()=>{setSelectedReaction(null);},[panel?.stream_id,panel?.generation,panel?.symbol,panel?.timeframe]);
  const [highlight,setHighlight]=useState<Highlight|undefined>();
  useEffect(()=>{setHighlight(undefined);},[panel?.stream_id,panel?.generation]);
  const digits=visibleChart?.digits??2;
@@ -561,8 +612,10 @@ function Terminal({slot,panel,chart,health,insight,pending,expanded,onExpand,onS
   <SignalCard slot={slot} data={visibleInsight} digits={visibleChart?.symbol===visibleInsight?.symbol&&visibleChart?.timeframe===visibleInsight?.timeframe?visibleChart?.digits:undefined}
    chartBarTimes={visibleChart?.symbol===visibleInsight?.symbol&&visibleChart?.timeframe===visibleInsight?.timeframe?chartBarTimes:undefined}
    onHighlight={h=>{setHighlight(h);document.getElementById("qt-chart-"+slot)?.scrollIntoView({behavior:"smooth",block:"center"});}}/>
+  <ReactionPanel data={visibleReaction} current={visibleChart?.price_basis==="last"?visibleChart.tick?.last:visibleChart?.tick?.bid}
+   close={visibleChart?.expected_bar_close_time_msc} digits={digits} selected={selectedReaction} onSelect={setSelectedReaction}/>
   {loading?<div className="qt-empty">Loading verified selection…</div>:
-   <>{visibleChart&&!matching&&<p className="qt-muted">Cached chart · {visibleChart.symbol} {visibleChart.timeframe}</p>}<div id={"qt-chart-"+slot}><Chart data={visibleChart} live={live} expanded={expanded} onExpand={expand} highlight={highlight}
+   <>{visibleChart&&!matching&&<p className="qt-muted">Cached chart · {visibleChart.symbol} {visibleChart.timeframe}</p>}<div id={"qt-chart-"+slot}><Chart data={visibleChart} live={live} expanded={expanded} onExpand={expand} highlight={highlight} reaction={visibleReaction} onReaction={openReaction}
     positions={accountCurrent&&(!real||panel?.portfolio_state==="READY")?panel?.positions_data:undefined} currency={panel?.currency}/></div></>}
   <FeedMetrics chart={visibleChart} health={health}/>
   {real&&<RealPositions panel={panel} current={accountCurrent}/>}
@@ -580,7 +633,7 @@ function performanceNow(){return typeof performance==="undefined"?0:performance.
 
 export default function QuadTerminal({panels,synchronized,launcher,onControl,onPanel,onSummary}:{panels:Panel[];synchronized:boolean;
  launcher:string;onControl:(slot:string,v:boolean)=>void;onPanel:(p:Panel)=>void;onSummary:(s:boolean,r:boolean)=>void}){
- const {charts,health,insights,transport}=useMarketStream(onPanel,onSummary);
+ const {charts,health,insights,reactions,transport}=useMarketStream(onPanel,onSummary);
  const [frames,setFrames]=useState<Frame[]>([]);
  useEffect(()=>{let alive=true;api<Frame[]>("/api/demo/timeframes").then(v=>{if(alive)setFrames(v);}).catch(()=>{});
   return()=>{alive=false;};},[]);
@@ -653,6 +706,6 @@ export default function QuadTerminal({panels,synchronized,launcher,onControl,onP
   </div>
   {message&&<div className="alert" role="status">{message}</div>}
   <div className="qt-grid">{SLOTS.map(slot=><Terminal key={slot} slot={slot} frames={frames} panel={panels.find(p=>p.slot===slot)} chart={charts[slot]} health={health[slot]}
-   insight={insights[slot]} pending={pending[slot]} expanded={expanded===slot} onExpand={expand} onSelect={choose} onControl={onControl}/>)}</div>
+   insight={insights[slot]} reaction={reactions[slot]} pending={pending[slot]} expanded={expanded===slot} onExpand={expand} onSelect={choose} onControl={onControl}/>)}</div>
  </>;
 }

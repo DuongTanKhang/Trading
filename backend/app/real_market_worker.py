@@ -111,6 +111,9 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
     reader=RealMarketReader(mt,profile,path)
     key=profile_key(profile)
     diag=Diagnostics(slot)
+    from .reaction_adapter import AsyncReactionAdapter
+    from .strategy_zones import ReactionScope
+    reactions=AsyncReactionAdapter(real=True)
     epoch=stream=None
     connected=False
     selected=chart=forming_time=last_tick=None
@@ -167,6 +170,7 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
             token=(market.read(slot,"reconnect",{}) or {}).get("id")
             if token!=reconnect_seen:
                 reconnect_seen=token
+                reactions.disconnect(int(time.time()*1000))
                 connected=False
                 publish("RECONNECTING")
                 reader.close()
@@ -247,6 +251,8 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
                         if not closed or utc(closed[-1]["time"]/1000)!=bars[-1].time:
                             raise RuntimeError("Invalid closed bars")
                         result=analyze_with_insight(bars,slot,params)
+                        reactions.safe_closed(ReactionScope(slot,key,symbol,tf,stream,epoch,generation),
+                            params,market.finite(info.point),bars,result,opening,new_closed)
                         insight,records=build(result,bars,slot=slot,account_key=key,symbol=symbol,timeframe=tf,
                             params=params,seconds=market.TIMEFRAMES[tf],forming_time=utc(opening/1000) if opening else None,
                             new_bar=new_closed)
@@ -283,6 +289,13 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
                 last_tick=fingerprint
                 sequence+=1
                 reader.verify_session()
+                reactions.safe_update({"slot":slot,"symbol":symbol,"timeframe":tf,"generation":generation,
+                    "stream_id":stream,"stream_epoch":epoch,"chart_revision":chart["chart_revision"],
+                    "sequence":sequence,"price_basis":{0:"bid",1:"last"}.get(getattr(info,"chart_mode",None),"unknown"),
+                    "forming_bar":forming,"tick":tick_data,"market_state":market_state,"max_tick_age_sec":10,
+                    "basis_verified":bool(sane and opening and market.TIMEFRAMES.get(tf) and
+                        opening <= source < opening+market.TIMEFRAMES[tf]*1000),
+                    "bar_open_time_msc":opening,"worker_published_at_ms":int(now*1000)})
                 market.write(slot,"market",{"slot":slot,"symbol":symbol,"timeframe":tf,"generation":generation,
                     "stream_id":stream,"stream_epoch":epoch,"chart_revision":chart["chart_revision"],
                     "sequence":sequence,"new_tick":new_tick,"digits":int(info.digits),"point":market.finite(info.point),
@@ -300,6 +313,7 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
                 failures=0
                 wait(.5)
             except Exception as exc:
+                reactions.disconnect(int(time.time()*1000))
                 connected=False
                 reason=exc.code if isinstance(exc,ReadOnlySessionError) else "MARKET_DATA_UNAVAILABLE"
                 connection={"ACCOUNT_MISMATCH":"ACCOUNT_MISMATCH","PORTABLE_MISMATCH":"PORTABLE_MISMATCH",
@@ -317,6 +331,7 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
                 # During a manual handoff, recheck promptly without ever logging in.
                 wait(2 if request_id else (2,5,10,30)[min(failures-1,3)])
     finally:
+        reactions.close()
         connected=False
         publish("DISCONNECTED","Market-data worker stopped")
         reader.close()

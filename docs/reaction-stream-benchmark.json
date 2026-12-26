@@ -1,0 +1,37 @@
+{
+  "source": "SYNTHETIC_LOCAL_PRODUCTION_SSE",
+  "samples": 80,
+  "latency": {
+    "observed_to_worker": {
+      "n": 80,
+      "p50_ms": 15,
+      "p95_ms": 18,
+      "max_ms": 43
+    },
+    "worker_to_api": {
+      "n": 80,
+      "p50_ms": 119,
+      "p95_ms": 208,
+      "max_ms": 225
+    },
+    "api_to_browser": {
+      "n": 80,
+      "p50_ms": 2,
+      "p95_ms": 12,
+      "max_ms": 17
+    },
+    "observed_to_paint": {
+      "n": 80,
+      "p50_ms": 139,
+      "p95_ms": 236,
+      "max_ms": 263
+    }
+  },
+  "slots": {
+    "wyckoff": 20,
+    "smc": 20,
+    "elliott": 20,
+    "hybrid": 20
+  },
+  "note": "Same-host wall clocks. Paint is the test page's requestAnimationFrame, not the full Trading Studio chart. No MT5 feed."
+}

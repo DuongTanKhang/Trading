@@ -1,0 +1,60 @@
+{
+  "source": "SYNTHETIC_FOUR_PROCESS",
+  "ticks_per_slot": 1000,
+  "wall_seconds": 0.554,
+  "slots": [
+    {
+      "slot": "wyckoff",
+      "visible_zones": 2,
+      "planning_ms": 71.244,
+      "worker_processing": {
+        "n": 1000,
+        "p50_ms": 0.004,
+        "p95_ms": 0.004,
+        "max_ms": 19.061
+      },
+      "cpu_seconds": 0.016,
+      "peak_working_set_mib": 25.2
+    },
+    {
+      "slot": "smc",
+      "visible_zones": 3,
+      "planning_ms": 107.118,
+      "worker_processing": {
+        "n": 1000,
+        "p50_ms": 0.003,
+        "p95_ms": 0.004,
+        "max_ms": 27.436
+      },
+      "cpu_seconds": 0.078,
+      "peak_working_set_mib": 25.7
+    },
+    {
+      "slot": "elliott",
+      "visible_zones": 0,
+      "planning_ms": 52.317,
+      "worker_processing": {
+        "n": 1000,
+        "p50_ms": 0.003,
+        "p95_ms": 0.004,
+        "max_ms": 0.017
+      },
+      "cpu_seconds": 0.016,
+      "peak_working_set_mib": 25.2
+    },
+    {
+      "slot": "hybrid",
+      "visible_zones": 0,
+      "planning_ms": 244.616,
+      "worker_processing": {
+        "n": 1000,
+        "p50_ms": 0.005,
+        "p95_ms": 0.006,
+        "max_ms": 0.084
+      },
+      "cpu_seconds": 0.094,
+      "peak_working_set_mib": 30.0
+    }
+  ],
+  "note": "Processing includes transition journal writes. Browser, SSE and MT5 latency are excluded."
+}

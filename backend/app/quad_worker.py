@@ -111,6 +111,9 @@ def run(slot, base, armed):
         if ledger.get("identity") not in (None, identity):raise RuntimeError("Ledger account mismatch")
         ledger["identity"] = identity
     diag = Diagnostics(slot)
+    from .reaction_adapter import AsyncReactionAdapter
+    from .strategy_zones import ReactionScope
+    reactions = AsyncReactionAdapter()
     def write_market(kind, data):
         try:market.write(slot, kind, data)
         except OSError as exc:raise StageError("STATE_WRITE", kind=type(exc).__name__) from None
@@ -167,6 +170,7 @@ def run(slot, base, armed):
             token = (market.read(slot, "reconnect", {}) or {}).get("id")
             if token != reconnect_seen:
                 reconnect_seen = token
+                reactions.disconnect(int(time.time()*1000))
                 state.command(slot, False)
                 publish_status("RECONNECTING", reason="Reconnect requested")
                 if initialized:mt.shutdown()
@@ -198,6 +202,7 @@ def run(slot, base, armed):
                 failures = 0
             except Exception as exc:
                 detail = diag.record(exc)
+                reactions.disconnect(int(time.time()*1000))
                 state.command(slot, False)
                 if initialized:mt.shutdown()
                 initialized = False
@@ -320,6 +325,8 @@ def run(slot, base, armed):
                             params = validate_params(slot, base.get("params", {}))
                             analysis = w.analyze_with_insight(bars, slot, params)
                             signals, events = analysis.states, analysis.events
+                            reactions.safe_closed(ReactionScope(slot, account_key, symbol, tf, stream, epoch, generation),
+                                params, market.finite(info.point), bars, analysis, forming_time, new_closed)
                             from .signal_insights import build, SignalStore
                             insight, records = build(analysis,bars,slot=slot,account_key=account_key,
                                 symbol=symbol,timeframe=tf,params=params,seconds=market.TIMEFRAMES[tf],
@@ -367,6 +374,8 @@ def run(slot, base, armed):
                     "market_state":market_state, "bar_open_time_msc":forming["time"] if forming else None,
                     "expected_bar_close_time_msc":close, "time_basis":"verified" if basis_verified else None}
                 comparable = {**payload, "tick":{k:v for k,v in td.items() if k!="received_at_msc"} if td else None}
+                reactions.safe_update({**payload, "basis_verified":basis_verified, "sequence":sequence+1,
+                    "worker_published_at_ms":int(time.time()*1000)})
                 if comparable != last_market or now-last_market_at>=2:
                     sequence += 1
                     write_market("market", {**payload, "sequence":sequence,
@@ -375,6 +384,8 @@ def run(slot, base, armed):
                     last_market, last_market_at = comparable, now
             except Exception as exc:
                 market_error = diag.record(exc)
+                reactions.safe_update({"market_state":"WAITING_FOR_TICK", "worker_published_at_ms":int(time.time()*1000),
+                    "slot":slot,"symbol":symbol,"timeframe":tf,"generation":generation,"stream_id":stream,"stream_epoch":epoch})
                 if isinstance(exc, StageError) and exc.stage=="CLOSED_BAR_LOAD":history_next=now+10
                 market_state = "HISTORY_UNAVAILABLE" if exc and isinstance(exc, StageError) and exc.stage in ("FORMING_BAR_LOAD","CLOSED_BAR_LOAD") else "WAITING_FOR_TICK"
                 pending_signal = None
@@ -481,6 +492,7 @@ def run(slot, base, armed):
                     strategy_error or market_error or catalog_error)
             time.sleep(poll)
     finally:
+        reactions.close()
         state.command(slot, False)
         market_state = "WAITING_FOR_TICK"
         publish_status("DISCONNECTED", reason="Worker stopped")
