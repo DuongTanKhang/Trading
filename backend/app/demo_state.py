@@ -102,7 +102,8 @@ def status(slot, *, include_private=False):
     fields = ("armed", "symbol", "timeframe", "source", "account_alias", "equity", "balance",
               "currency", "drawdown_pct", "bid", "ask", "spread_points", "tick_time",
               "candles", "events", "target", "positions", "floating_pnl", "last_bar",
-              "history", "risk", "reason", "instrument", "trade_ready", "reconciliation_required")
+              "history", "risk", "reason", "instrument", "trade_ready", "reconciliation_required",
+              "account_details", "positions_data", "orders_data", "history_data", "strategy_history_data", "generation", "stream_id", "bar_open_time_msc")
     result = {k: v[k] for k in fields if k in v}
     control = read(slot, "control", {})
     result.update(slot=slot, connected=connected, state=state, storage_match=match,

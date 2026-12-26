@@ -167,6 +167,19 @@ class WindowsRuntimeTests(unittest.TestCase):
                 symbol_select=lambda *a: True, symbol_info=lambda *a: info,
                 symbol_info_tick=lambda *a: tick, positions_get=lambda: [], shutdown=Mock(), order_send=send)
         bars = synthetic(80)
+        def epoch(t):
+            return datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp()
+        raw = [{"time":int(epoch(b.time)), "open":b.open, "high":b.high, "low":b.low,
+                "close":b.close, "tick_volume":int(b.volume), "real_volume":0, "spread":1} for b in bars]
+        forming = {**raw[-1], "time":raw[-1]["time"]+3600}
+        symbol = NS(name="EURUSD", description="Euro", path="Forex", currency_base="EUR",
+                    currency_profit="USD", digits=5, point=.00001, trade_mode=0, visible=True,
+                    chart_mode=0, volume_min=.01, volume_max=1, volume_step=.01, trade_contract_size=100000)
+        info.digits=5; info.chart_mode=0
+        mt.symbols_get=lambda: [symbol]
+        mt.copy_rates_from_pos=lambda sym,tf,start,count: [forming] if start==0 else raw
+        mt.orders_get=lambda: []
+        mt.history_deals_get=lambda *a: []
         state.write(IDS[0], "ledger", {"identity": "demo:1", "peak": 10000., "last_bar": "preserved"})
         state.command(IDS[0], True)
         snapshots = []

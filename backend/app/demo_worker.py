@@ -14,6 +14,7 @@ from .strategies import validate_params
 from .data import Candle
 from . import demo_state as state
 from .demo_ledger import IntentLedger
+from .quad_market import TIMEFRAMES
 
 def utc(t):return datetime.fromtimestamp(float(t),timezone.utc).isoformat().replace("+00:00","Z")
 def require_demo(mt, cfg):
@@ -48,7 +49,7 @@ def bars_from_mt(mt,symbol,tf,count,info):
 def verify_config(c):
     required=("terminal_path","login","server","symbol","timeframe","volume","max_spread_points","max_tick_age_sec","max_drawdown_pct","min_free_margin","stop_points","take_points","magic","fill_mode","max_loss_pct")
     if any(k not in c for k in required):raise ValueError("Missing required config keys")
-    if c["timeframe"] not in ("M5","M15","M30","H1","H4"):raise ValueError("Unsupported timeframe")
+    if c["timeframe"] not in TIMEFRAMES:raise ValueError("Unsupported timeframe")
     for k,lo,hi in [("volume",.01,.1),("max_spread_points",1,1000),("max_tick_age_sec",1,30),("max_drawdown_pct",.1,10),("max_loss_pct",.01,1),("min_free_margin",0,1e9),("stop_points",1,100000),("take_points",1,100000),("magic",1,2147483647)]:
         if not isinstance(c[k],(int,float)) or isinstance(c[k],bool) or not math.isfinite(c[k]) or not lo<=c[k]<=hi:raise ValueError(f"Invalid {k}")
     for k,default,lo,hi in [("max_daily_loss_pct",2,.1,10),("max_daily_entries",5,1,100)]:
@@ -222,90 +223,8 @@ def broker_history(mt,cfg,days=30):
             "recent":[{"ticket":int(d.ticket),"time":utc(d.time),"entry":int(d.entry),"volume":float(d.volume),"price":float(d.price),"net":round(float(d.profit+d.commission+d.swap+d.fee),4)} for d in matched[-100:]]}
 
 def run(slot,cfg,armed):
-    # Optional dependency on Windows; no credential values passed or logged. Login via terminal UI.
-    import MetaTrader5 as mt
-    state.command(slot,False) # never automatically resume on restart
-    tf=getattr(mt,"TIMEFRAME_"+cfg["timeframe"])
-    ledger=state.read_strict(slot,"ledger",{}) or {}
-    if ledger.get("identity") not in (None,f"{cfg['server']}:{cfg['login']}"):raise RuntimeError("Ledger account mismatch")
-    ledger["identity"]=f"{cfg['server']}:{cfg['login']}"
-    initialized=False
-    intents=IntentLedger();key=intents.account_key(cfg["server"],cfg["login"]);last_history=0;history=None;was_initialized=False
-    try:
-        failures=0
-        while not stop_requested():
-            snap={"heartbeat":time.time(),"storage_id":state.storage_id(),"runtime_mode":"WINDOWS_MT5_DEMO","connected":False,"state":"OFFLINE","armed":armed,"symbol":cfg["symbol"],"timeframe":cfg["timeframe"],"source":"mt5_demo"}
-            try:
-                if not initialized:
-                    initialized=bool(mt.initialize(path=cfg["terminal_path"],timeout=10000,portable=True))
-                    if not initialized:raise RuntimeError("MT5 initialization failed")
-                    verify_portable(mt,cfg)
-                account=require_demo(mt,cfg)
-                snap.update(demo_verified=True,account_key=key,login_key=intents.account_key("",cfg["login"]))
-                if not was_initialized:
-                    was_initialized=True
-                    if reconcile(mt,slot,cfg,intents):state.command(slot,False)
-                if not mt.symbol_select(cfg["symbol"],True):raise RuntimeError("Symbol unavailable")
-                info=mt.symbol_info(cfg["symbol"]);tick=mt.symbol_info_tick(cfg["symbol"])
-                if not info or not tick:raise RuntimeError("No instrument/tick")
-                instrument=instrument_settings(mt,cfg,info)
-                bars=bars_from_mt(mt,cfg["symbol"],tf,300,info)
-                p=validate_params(slot,cfg.get("params",{}));signals,events=analyze(bars,slot,p)
-                pos=mt.positions_get()
-                if pos is None:raise RuntimeError("Position reconciliation unavailable")
-                today=datetime.now(timezone.utc).date().isoformat()
-                if ledger.get("day")!=today:
-                    ledger["day"]=today;ledger["day_start_equity"]=float(account.equity)
-                ledger["peak"]=max(float(ledger.get("peak",0)),float(account.equity))
-                state.write(slot,"ledger",ledger)
-                ctl=state.read_strict(slot,"control",{}) or {};requested=ctl.get("enabled")
-                outstanding=bool(intents.outstanding(slot,key)) or bool(ledger.get("blocked"))
-                if outstanding:
-                    state.command(slot,False);requested=False
-                if time.monotonic()-last_history>=30:
-                    history=broker_history(mt,cfg);last_history=time.monotonic()
-                trade_ready=False
-                try:
-                    guard(mt,cfg,tick,info,account,ledger,time.time())
-                    trade_ready=all(instrument[k] for k in ("fill_supported","volume_valid","stops_valid"))
-                except RuntimeError:
-                    pass
-                snap.update(connected=True,state="RUNNING" if armed and requested else "PAUSED" if armed else "READ_ONLY",
-                    account_alias=f"Demo {IDS.index(slot)+1:02}",equity=float(account.equity),balance=float(account.balance),
-                    currency=account.currency,drawdown_pct=round(100*(ledger["peak"]-account.equity)/max(ledger["peak"],1),2),
-                    bid=float(tick.bid),ask=float(tick.ask),spread_points=round((tick.ask-tick.bid)/info.point,2),tick_time=utc(tick.time),tick_epoch=tick.time_msc/1000,tick_max_age_sec=cfg["max_tick_age_sec"],instrument=instrument,trade_ready=trade_ready,
-                    candles=[asdict(b) for b in bars[-100:]],events=[asdict(e) for e in events[-30:]],target=signals[-1],
-                    positions=len(pos),floating_pnl=float(account.profit),last_bar=bars[-1].time,history=history,reconciliation_required=outstanding,
-                    risk={"max_drawdown_pct":cfg["max_drawdown_pct"],"max_loss_pct":cfg["max_loss_pct"],"max_daily_loss_pct":cfg.get("max_daily_loss_pct",2),"max_daily_entries":cfg.get("max_daily_entries",5),"day_start_equity":ledger.get("day_start_equity")})
-                if armed and requested:
-                    guard(mt,cfg,tick,info,account,ledger,time.time())
-                    if not all(instrument[k] for k in ("fill_supported","volume_valid","stops_valid")):
-                        raise RuntimeError("Broker instrument settings do not match configuration")
-                    # Only fresh signal transitions, not stale state repeated after reconnect.
-                    if signals[-1]!=signals[-2] and signals[-1]:
-                        interval={"M5":300,"M15":900,"M30":1800,"H1":3600,"H4":14400}[cfg["timeframe"]]
-                        end=datetime.fromisoformat(bars[-1].time.replace("Z","+00:00")).timestamp()+interval
-                        if 0<=time.time()-end<=30 and float(ctl.get("changed_at",0))<=end:
-                            attempt_open(mt,slot,cfg,bars,signals[-1],account,tick,info,ledger)
-                snap["reconciliation_required"]=bool(ledger.get("blocked")) or bool(intents.outstanding(slot,key))
-            except Exception as e:
-                # Keep messages generic; never echo paths, raw API errors or credentials.
-                snap["state"]="BLOCKED";snap["reason"]=str(e) if isinstance(e,RuntimeError) and type(e) is RuntimeError else "Worker exception; inspect local configuration"
-                snap["reason"]=snap["reason"][:180]
-                state.command(slot,False)
-                if not snap.get("connected"):
-                    if initialized:mt.shutdown()
-                    initialized=False;was_initialized=False
-            snap["heartbeat"]=time.time();state.write(slot,"status",snap)
-            failures=0 if snap.get("connected") else failures+1
-            delay=(2,5,10,30)[min(max(failures-1,0),3)] if failures else 2
-            for _ in range(delay):
-                if stop_requested():break
-                time.sleep(1)
-    finally:
-        state.command(slot,False)
-        state.write(slot,"status",{"heartbeat":time.time(),"storage_id":state.storage_id(),"runtime_mode":"WINDOWS_MT5_DEMO","connected":False,"state":"OFFLINE"})
-        if initialized:mt.shutdown()
+    from .quad_worker import run as run_quad
+    return run_quad(slot,cfg,armed)
 
 def main():
     if os.name!="nt" or os.getenv("STUDIO_RUNTIME_MODE")!="WINDOWS_MT5_DEMO":

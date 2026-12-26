@@ -111,3 +111,7 @@ Xem `docs/TEST_RESULTS.md` cho kết quả thực tế và các mục chưa xác
 - `backend/app/demo_state.py` quản lý IPC atomic và heartbeat. `demo_ledger.py` lưu intent bền vững.
 - `frontend/app/command-center.tsx` hiển thị bốn biểu đồ và trạng thái worker.
 - `docs/BACKEND_V03.md` mô tả API và mô hình nghiên cứu.
+
+## Quad MT5 Terminal
+
+Command Center có bốn workspace độc lập, danh mục broker, biểu đồ MT5, lựa chọn runtime và đồng bộ. Xem [hướng dẫn Quad Terminal](docs/QUAD_TERMINAL.md) để cấu hình hồ sơ rủi ro theo mã, sử dụng countdown và kiểm tra SSE.

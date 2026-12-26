@@ -86,6 +86,7 @@ async def status(ws:WebSocket):
 from .advanced import IDS, analyze
 from .strategies import validate_params
 from . import demo_state
+from . import quad_market as qm
 from dataclasses import asdict
 from datetime import datetime, timezone
 
@@ -149,12 +150,16 @@ def valid_market(v):
     symbol=v.get("symbol")
     timeframe=v.get("timeframe")
     last=v.get("last_bar")
-    seconds={"M5":300,"M15":900,"M30":1800,"H1":3600,"H4":14400}
+    seconds=qm.TIMEFRAMES
     if not isinstance(symbol,str) or not symbol.strip() or len(symbol)>64 or not isinstance(timeframe,str) or timeframe not in seconds or not isinstance(last,str):
         return False
     try:
         opened=datetime.fromisoformat(last.replace("Z","+00:00"))
-        return opened.tzinfo is not None and opened.utcoffset().total_seconds()==0 and opened.timestamp()+seconds[timeframe]<=datetime.now(timezone.utc).timestamp()
+        if opened.tzinfo is None or opened.utcoffset().total_seconds()!=0:return False
+        if seconds[timeframe] is None:
+            boundary=v.get("bar_open_time_msc")
+            return isinstance(boundary,(int,float)) and opened.timestamp()*1000<boundary<=time.time()*1000
+        return opened.timestamp()+seconds[timeframe]<=datetime.now(timezone.utc).timestamp()
     except (ValueError,OverflowError,OSError):
         return False
 
@@ -163,7 +168,7 @@ def can_start(v):
                 and v.get("source")=="mt5_demo" and v.get("runtime_mode")=="WINDOWS_MT5_DEMO"
                 and v.get("armed") and v.get("state")=="PAUSED" and v.get("tick_fresh")
                 and v.get("trade_ready") and v.get("reconciliation_required") is False
-                and not v.get("requested") and valid_market(v)
+                and not v.get("requested") and selection_stable(v["slot"],v.get("generation")) and valid_market(v)
                 and all(isinstance(v.get(k),str) and re.fullmatch(r"[0-9a-f]{64}",v[k]) for k in ("_account_key","_login_key")))
 
 def aligned(views):
@@ -174,33 +179,46 @@ class Control(BaseModel):
     model_config=ConfigDict(extra="forbid")
     enabled:bool
 
+def local_mutation(request):
+    if request.headers.get("origin") not in ("http://localhost:3000", "http://127.0.0.1:3000", "http://localhost:3100", "http://127.0.0.1:3100") or request.headers.get("x-studio-control")!="local-demo":
+        raise HTTPException(403,"Local dashboard only")
+
+
+def selection_stable(slot, generation=None):
+    selection=qm.selection(slot)
+    active=qm.read(slot,"active",{}) or {}
+    return selection["state"]!="pending" and (not active or active.get("generation")==generation)
+
+
 @app.post("/api/demo/{slot}/control")
 def control(slot:str,body:Control,request:Request):
-    # Local-only dashboard mutation. Not an order endpoint, no real account support.
-    origin=request.headers.get("origin")
-    if origin not in ("http://localhost:3000","http://127.0.0.1:3000","http://localhost:3100","http://127.0.0.1:3100") or request.headers.get("x-studio-control")!="local-demo":
-        raise HTTPException(403,"Local dashboard only")
+    local_mutation(request)
     if slot not in (*IDS,"all"):raise HTTPException(404,"Unknown slot")
     slots=IDS if slot=="all" else (slot,)
-    if body.enabled:
-        if not demo_control_enabled():
-            raise HTTPException(403,"MT5 demo requires native Windows runtime")
-        views=[demo_state.status(s,include_private=True) for s in slots]
-        if not all(can_start(v) for v in views):
-            raise HTTPException(409,"Workers must be connected, matched, armed, fresh, paused and reconciled")
-        if slot=="all":
-            if not independent(views):
-                raise HTTPException(409,"Four independent demo accounts required")
-            if not aligned(views):
-                raise HTTPException(409,"All workers must have aligned bars")
+    locks=[]
     try:
-        return [demo_state.command(s,body.enabled) for s in slots]
-    except (RuntimeError,OSError):
         if body.enabled:
+            if not demo_control_enabled():raise HTTPException(403,"MT5 demo requires native Windows runtime")
+            from .process_lock import FileLock
             for s in slots:
-                try:demo_state.command(s,False)
-                except OSError:pass
-        raise HTTPException(409,"Local control state could not be updated") from None
+                lock=FileLock(demo_state.ROOT/f"{s}.selection.guard")
+                if not lock.acquire():raise HTTPException(409,"Selection busy")
+                locks.append(lock)
+            views=[demo_state.status(s,include_private=True) for s in slots]
+            if not all(can_start(v) for v in views):
+                raise HTTPException(409,"Workers must be connected, matched, armed, fresh, paused and reconciled")
+            if slot=="all":
+                if not independent(views):raise HTTPException(409,"Four independent demo accounts required")
+                if not aligned(views):raise HTTPException(409,"All workers must have aligned bars")
+        try:return [demo_state.command(s,body.enabled) for s in slots]
+        except (RuntimeError,OSError):
+            if body.enabled:
+                for s in slots:
+                    try:demo_state.command(s,False)
+                    except OSError:pass
+            raise HTTPException(409,"Local control state could not be updated") from None
+    finally:
+        for lock in reversed(locks):lock.release()
 
 @app.get("/api/demo/{slot}/journal")
 def demo_journal(slot:str):
@@ -281,3 +299,164 @@ def demo_history(slot:str):
     if slot not in IDS:raise HTTPException(404,"Unknown slot")
     v=demo_state.status(slot)
     return {"slot":slot,"source":"mt5_demo","connected":v.get("connected",False),"as_of":v.get("heartbeat"),"history":v.get("history")}
+
+# Market data is supplied only by the independently verified native workers.
+from fastapi import Query
+from fastapi.responses import StreamingResponse
+import json
+import uuid
+
+
+def known_slot(slot):
+    if slot not in IDS:raise HTTPException(404,"Unknown slot")
+
+
+def verified_catalog(slot):
+    view=demo_state.status(slot,include_private=True)
+    data=qm.read(slot,"catalog",{}) or {}
+    if not view.get("connected") or not view.get("_account_key") or data.get("account_key")!=view["_account_key"] or data.get("stream_id")!=view.get("stream_id"):
+        raise HTTPException(503,"Verified worker catalog unavailable")
+    return data,view
+
+
+@app.get("/api/demo/{slot}/symbols")
+def symbols(slot:str,query:str=Query("",max_length=128),category:str=Query("",max_length=32),
+            limit:int=Query(50,ge=1,le=200),cursor:int=Query(0,ge=0)):
+    known_slot(slot)
+    verified_catalog(slot)
+    return qm.list_symbols(slot,query,category,limit,cursor)
+
+
+@app.get("/api/demo/{slot}/symbol-info")
+def symbol_info(slot:str,symbol:str=Query(...,min_length=1,max_length=128)):
+    known_slot(slot)
+    data,_=verified_catalog(slot)
+    row=next((x for x in data["symbols"] if x["symbol"]==symbol),None)
+    if row is None:raise HTTPException(404,"Symbol not in broker catalog")
+    return row
+
+
+@app.post("/api/demo/{slot}/catalog-refresh")
+def refresh_catalog(slot:str,request:Request):
+    local_mutation(request)
+    known_slot(slot)
+    if not demo_control_enabled():raise HTTPException(403,"Native demo runtime required")
+    verified_catalog(slot)
+    qm.write(slot,"catalog-refresh",{"id":uuid.uuid4().hex},durable=True)
+    return {"requested":True}
+
+
+class Selection(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    symbol:str=Field(min_length=1,max_length=128)
+    timeframe:str=Field(min_length=1,max_length=8)
+    expected_generation:int=Field(ge=0,strict=True)
+
+
+@app.get("/api/demo/{slot}/selection")
+def get_selection(slot:str):
+    known_slot(slot)
+    v=demo_state.status(slot)
+    return {**qm.selection(slot),"active_symbol":v.get("symbol"),"active_timeframe":v.get("timeframe"),
+            "active_generation":v.get("generation",0)}
+
+
+@app.post("/api/demo/{slot}/selection")
+def set_selection(slot:str,body:Selection,request:Request):
+    local_mutation(request)
+    known_slot(slot)
+    if not demo_control_enabled():raise HTTPException(403,"Native demo runtime required")
+    if body.timeframe not in qm.TIMEFRAMES or any(ord(c)<32 for c in body.symbol):
+        raise HTTPException(422,"Invalid symbol or timeframe")
+    data,view=verified_catalog(slot)
+    if not any(x["symbol"]==body.symbol for x in data["symbols"]):
+        raise HTTPException(404,"Symbol not in broker catalog")
+    if view.get("positions_data")!=[] or view.get("orders_data")!=[] or view.get("reconciliation_required") is not False:
+        raise HTTPException(409,"Positions, orders or reconciliation prevent switching")
+    try:return qm.request_selection(slot,body.symbol,body.timeframe,body.expected_generation)
+    except (RuntimeError,OSError):raise HTTPException(409,"Selection changed or busy; refresh and retry") from None
+
+
+def public_snapshot(slot, message, view):
+    if not message:return None
+    message=dict(message)
+    tick=message.get("tick") or {}
+    source=tick.get("source_time_msc")
+    limit=message.get("max_tick_age_sec",10)
+    fresh=isinstance(source,(int,float)) and 0<=time.time()-source/1000<=limit
+    message["worker_connected"]=bool(view.get("connected") and view.get("stream_id")==message.get("stream_id"))
+    message["tick_fresh"]=bool(fresh and message["worker_connected"])
+    if not message["tick_fresh"]:
+        message["market_state"]="stale"
+        message["expected_bar_close_time_msc"]=None
+        message["time_basis"]=None
+    return message
+
+
+@app.get("/api/demo/{slot}/chart")
+def chart_data(slot:str):
+    known_slot(slot)
+    view=demo_state.status(slot)
+    return public_snapshot(slot,qm.chart_snapshot(slot),view)
+
+
+@app.get("/api/demo/stream")
+async def demo_stream(request:Request):
+    async def events():
+        previous={s:None for s in IDS}
+        next_heartbeat=0
+        views={}
+        telemetry={}
+        while not await request.is_disconnected():
+            now=time.time()
+            heartbeat=now>=next_heartbeat
+            if heartbeat:
+                views={s:demo_state.status(s) for s in IDS}
+                next_heartbeat=now+2
+            for slot in IDS:
+                message,key=qm.stream_update(slot,previous[slot])
+                if message:
+                    message=public_snapshot(slot,message,views.get(slot,{}))
+                    previous[slot]=key
+                    yield "data: "+json.dumps(message,allow_nan=False,separators=(",",":"))+"\n\n"
+                if heartbeat:
+                    view=views[slot]
+                    msg={"type":"heartbeat","slot":slot,"symbol":view.get("symbol"),
+                         "timeframe":view.get("timeframe"),"generation":view.get("generation",0),
+                         "stream_id":view.get("stream_id"),"sequence":previous[slot][2] if previous[slot] else None,
+                         "published_at_ms":int(now*1000),"connected":view.get("connected"),
+                         "tick_fresh":view.get("tick_fresh"),"selection":qm.selection(slot)}
+                    yield "data: "+json.dumps(msg,separators=(",",":"))+"\n\n"
+                    context={k:msg[k] for k in ("slot","symbol","timeframe","generation","stream_id","sequence","published_at_ms")}
+                    account={k:view.get(k) for k in ("account_details","positions_data","orders_data","drawdown_pct")}
+                    changes={"account":account,"selection_ack":msg["selection"],
+                             "market_status":{"state":view.get("state"),"tick_fresh":view.get("tick_fresh")}}
+                    for kind,value in changes.items():
+                        marker=(slot,kind)
+                        if telemetry.get(marker)!=value:
+                            telemetry[marker]=value
+                            yield "data: "+json.dumps({**context,"type":kind,"data":value},separators=(",",":"))+"\n\n"
+            await asyncio.sleep(.2)
+    return StreamingResponse(events(),media_type="text/event-stream",
+        headers={"Cache-Control":"no-cache, no-transform","X-Accel-Buffering":"no","Connection":"keep-alive"})
+
+@app.get("/api/demo/timeframes")
+def demo_timeframes():
+    return [{"name":name,"seconds":seconds} for name,seconds in qm.TIMEFRAMES.items()]
+
+
+@app.get("/api/demo/{slot}/broker-history")
+def broker_history_page(slot:str,scope:str=Query("account",pattern="^(account|strategy)$"),
+                 symbol:str=Query("",max_length=128),limit:int=Query(50,ge=1,le=200),
+                 cursor:int=Query(0,ge=0)):
+    known_slot(slot)
+    view=demo_state.status(slot,include_private=True)
+    data=qm.read(slot,"history",{}) or {}
+    if not view.get("connected") or data.get("account_key")!=view.get("_account_key") or data.get("stream_id")!=view.get("stream_id") or data.get("rows") is None:
+        raise HTTPException(503,"Broker history unavailable")
+    rows=data["rows"]
+    if scope=="strategy":rows=[r for r in rows if r.get("magic")==data.get("strategy_magic")]
+    if symbol:rows=[r for r in rows if r.get("symbol")==symbol]
+    rows=sorted(rows,key=lambda r:(r.get("time_msc") or 0,r.get("ticket") or 0),reverse=True)
+    return {"rows":rows[cursor:cursor+limit],"next_cursor":cursor+limit if cursor+limit<len(rows) else None,
+            "total":len(rows),"scope":scope}
