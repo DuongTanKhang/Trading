@@ -9,15 +9,17 @@ from . import demo_state as state, quad_market as market
 from .account_manager import AccountMode, AccountStore, account_mode, profile_key, terminal_path, atomic
 from .advanced import IDS, analyze_with_insight
 from .quad_diagnostics import Diagnostics, StageError, sdk
+from . import market_portfolio as portfolio
 from .signal_insights import SignalStore, build, unavailable
 from .strategies import validate_params
 from .worker_common import bars_from_rates, stop_requested, utc, worker_lock
 
 
 class ReadOnlySessionError(RuntimeError):
-    def __init__(self, code):
+    def __init__(self, code, checks=None):
         super().__init__(code)
         self.code=code
+        self.checks=checks or {}
 
 
 class RealMarketReader:
@@ -37,19 +39,44 @@ class RealMarketReader:
     def verify_session(self):
         terminal=self._mt.terminal_info()
         account=self._mt.account_info()
-        if not terminal or not getattr(terminal,"connected",False):
-            raise ReadOnlySessionError("BROKER_DISCONNECTED")
-        if not account:raise ReadOnlySessionError("LOGIN_REQUIRED")
-        data_path=getattr(terminal,"data_path",None)
-        if not data_path or Path(data_path).resolve()!=self.path.parent:
-            raise ReadOnlySessionError("PORTABLE_MISMATCH")
-        if int(account.login)!=int(self.profile["login"]) or account.server!=self.profile["server"]:
-            raise ReadOnlySessionError("ACCOUNT_MISMATCH")
-        if account.trade_mode!=self._mt.ACCOUNT_TRADE_MODE_REAL:
-            raise ReadOnlySessionError("EXPECTED_REAL_ACCOUNT")
-        if getattr(account,"trade_allowed",None) is not False:
-            raise ReadOnlySessionError("INVESTOR_READ_ONLY_REQUIRED")
+        data_path=getattr(terminal,"data_path",None) if terminal else None
+        try:login_matches=int(account.login)==int(self.profile["login"]) if account else None
+        except (ValueError,TypeError,AttributeError):login_matches=False
+        permission=getattr(account,"trade_allowed",None) if account else None
+        checks={
+            "terminal_connected":bool(terminal and getattr(terminal,"connected",False)),
+            "account_present":bool(account),
+            "portable_matches":Path(data_path).resolve()==self.path.parent if data_path else None,
+            "login_matches":login_matches,
+            "server_matches":getattr(account,"server",None)==self.profile["server"] if account else None,
+            "real_account":getattr(account,"trade_mode",None)==self._mt.ACCOUNT_TRADE_MODE_REAL if account else None,
+            "trade_allowed_false":permission is False if permission is not None else None,
+        }
+        self.last_checks=checks
+        if not checks["terminal_connected"]:raise ReadOnlySessionError("BROKER_DISCONNECTED",checks)
+        if not checks["account_present"]:raise ReadOnlySessionError("LOGIN_REQUIRED",checks)
+        if checks["portable_matches"] is not True:raise ReadOnlySessionError("PORTABLE_MISMATCH",checks)
+        if not checks["login_matches"] or not checks["server_matches"]:
+            raise ReadOnlySessionError("ACCOUNT_MISMATCH",checks)
+        if not checks["real_account"]:raise ReadOnlySessionError("EXPECTED_REAL_ACCOUNT",checks)
+        if checks["trade_allowed_false"] is not True:
+            raise ReadOnlySessionError("INVESTOR_READ_ONLY_REQUIRED",checks)
+        self._verified_account=account
         return True
+
+    def read_portfolio(self):
+        self.verify_session()
+        account=self._verified_account
+        positions=sdk(self._mt,"POSITIONS_READ",self._mt.positions_get)
+        self.verify_session()
+        orders=sdk(self._mt,"ORDERS_READ",self._mt.orders_get)
+        self.verify_session()
+        details=portfolio.account_fields(account)
+        return {"portfolio_state":"READY","portfolio_updated_at":time.time(),
+                "account_details":details,"balance":details["balance"],"equity":details["equity"],
+                "floating_pnl":details["profit"],"currency":details["currency"],
+                "positions":len(positions),"positions_data":portfolio.rows(positions,"positions"),
+                "orders_data":portfolio.rows(orders,"orders")}
 
     def get_symbols(self):
         self.verify_session()
@@ -97,6 +124,13 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
 
     def publish(connection,reason=None,extra=None):
         nonlocal status_at
+        account_view={}
+        if connected and connection=="CONNECTED_MARKET_DATA":
+            try:account_view=reader.read_portfolio()
+            except ReadOnlySessionError:raise
+            except (StageError,TypeError,ValueError) as exc:
+                diag.record(exc)
+                account_view={"portfolio_state":"UNAVAILABLE"}
         snap={"heartbeat":time.time(),"storage_id":state.storage_id(),"runtime_mode":"WINDOWS_MT5_DEMO",
               "source":"mt5_market_data","account_mode":"REAL_READ_ONLY","account_verified":connected,
               "market_data_verified":connected,"market_connected":connected,"demo_verified":False,
@@ -109,9 +143,20 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
               "timeframe":selected[1] if selected else profile["timeframe"],"generation":selected[2] if selected else 0,
               "account_alias":profile["label"],"masked_login":"••••"+str(profile["login"])[-4:],
               "broker_server":profile["server"],"reason":reason}
+        snap.update(account_view)
         if extra:snap.update(extra)
         state.write(slot,"status",snap)
         status_at=time.time()
+
+    last_verification=None
+    def save_verification(code,checks):
+        nonlocal last_verification
+        fingerprint=(code,tuple(sorted(checks.items())))
+        if fingerprint==last_verification:return
+        market.write(slot,"real-verification",{
+            "time":time.time(),"storage_id":state.storage_id(),"request_id":request_id,
+            "reason_code":code,"checks":checks})
+        last_verification=fingerprint
 
     def wait(seconds):
         end=time.monotonic()+seconds
@@ -131,6 +176,7 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
             try:
                 if not connected:
                     reader.connect()
+                    save_verification("VERIFIED",reader.last_checks)
                     epoch,stream=market.new_session(slot)
                     connected=True
                     selected=chart=forming_time=last_tick=None
@@ -258,14 +304,18 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
                 reason=exc.code if isinstance(exc,ReadOnlySessionError) else "MARKET_DATA_UNAVAILABLE"
                 connection={"ACCOUNT_MISMATCH":"ACCOUNT_MISMATCH","PORTABLE_MISMATCH":"PORTABLE_MISMATCH",
                             "LOGIN_REQUIRED":"AUTH_REQUIRED"}.get(reason,"MARKET_DATA_BLOCKED")
-                publish(connection,reason)
+                detail=(diag.record(exc) if isinstance(exc,StageError) else diag.session(reason))
+                if isinstance(exc,ReadOnlySessionError):
+                    save_verification(reason,exc.checks)
+                    detail={**detail,"checks":exc.checks}
+                publish(connection,reason,{"diagnostic":detail})
                 reader.close()
                 selected=chart=forming_time=last_tick=None
                 symbols={}
                 catalog_at=0
-                diag.record(exc if isinstance(exc,StageError) else RuntimeError(reason))
                 failures+=1
-                wait((2,5,10,30)[min(failures-1,3)])
+                # During a manual handoff, recheck promptly without ever logging in.
+                wait(2 if request_id else (2,5,10,30)[min(failures-1,3)])
     finally:
         connected=False
         publish("DISCONNECTED","Market-data worker stopped")

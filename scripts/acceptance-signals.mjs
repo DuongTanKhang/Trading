@@ -27,23 +27,48 @@ try{
  const send=(method,params={})=>new Promise((resolve,reject)=>{const i=++id;pending.set(i,{resolve,reject});ws.send(JSON.stringify({id:i,method,params}));});
  const evalPage=async expression=>{const r=await send("Runtime.evaluate",{expression,returnByValue:true,awaitPromise:true});
   if(r.exceptionDetails)throw Error("Page evaluation failed");return r.result.value;};
- await send("Page.enable");await send("Page.navigate",{url:"http://localhost:3100/"});
+ await send("Page.enable");await send("Page.navigate",{url:process.env.STUDIO_URL||"http://localhost:3100/"});
  await until(()=>evalPage('document.querySelector(".qt-global")?.textContent.includes("SSE")'),"hydration");
  await until(()=>evalPage('document.querySelectorAll(".si-card").length===4'),"signal cards");
+ let recordsChecked=0,highlights=0;
  for(let i=0;i<4;i++){
-  await evalPage('document.querySelectorAll(".si-card button")['+i+'].click()');
+  await evalPage('document.querySelectorAll(".si-card > button")['+i+'].click()');
   await until(()=>evalPage('!!document.querySelector("dialog.si-dialog[open]")'),"insight dialog");
-  const ok=await evalPage('document.querySelector("dialog.si-dialog").textContent.includes("Execution")');
-  if(!ok)throw Error("Verified insight not available for terminal "+i);
-  if(i===3){
-   await until(()=>evalPage('document.querySelectorAll("dialog.si-dialog details").length>=3'),"hybrid votes");
-   await evalPage('document.querySelector("dialog.si-dialog details").open=true');
+  const ok=await evalPage('document.querySelector("dialog.si-dialog[open]").textContent.includes("Phân tích tín hiệu")');
+  if(!ok)throw Error("Insight header missing for terminal "+i);
+  const rawClosed=await evalPage('Array.from(document.querySelectorAll("dialog.si-dialog[open] .si-technical")).every(d=>!d.open)');
+  if(!rawClosed)throw Error("Unexpected open technical section");
+  await evalPage('(()=>{const s=Array.from(document.querySelectorAll("dialog.si-dialog[open] summary")).find(s=>s.textContent==="Dữ liệu kỹ thuật");if(s)s.parentElement.open=true;})()');
+  await evalPage('(()=>{const s=Array.from(document.querySelectorAll("dialog.si-dialog[open] summary")).find(s=>s.textContent==="Dữ liệu kỹ thuật");if(s)s.parentElement.open=false;})()');
+  await evalPage('Array.from(document.querySelectorAll("dialog.si-dialog[open] button")).find(b=>b.textContent==="Lịch sử tín hiệu").click()');
+  await until(()=>evalPage('document.querySelector("dialog.si-dialog[open]").textContent.includes("Bản ghi tín hiệu") && !document.querySelector("dialog.si-dialog[open]").textContent.includes("Đang tải lịch sử")'),"signal history");
+  if(await evalPage('document.querySelector("dialog.si-dialog[open]").textContent.includes("Không tải được lịch sử")'))throw Error("History failed for terminal "+i);
+  if(await evalPage('!!document.querySelector("dialog.si-dialog[open] .si-history-row")')){
+   await evalPage('document.querySelector("dialog.si-dialog[open] .si-history-row").click()');recordsChecked++;
+   await until(()=>evalPage('!!document.querySelector("dialog.si-dialog[open] .si-hero")'),"historical record");
+   if(await evalPage('document.querySelector("dialog.si-dialog[open]").textContent.includes("Kiểm tra nến đóng mới nhất")'))throw Error("Current checks leaked into history");
+   const canHighlight=await evalPage('!!Array.from(document.querySelectorAll("dialog.si-dialog[open] .si-link")).find(b=>b.textContent.includes("Xem trên biểu đồ"))');
+   if(canHighlight){
+    await evalPage('Array.from(document.querySelectorAll("dialog.si-dialog[open] .si-link")).find(b=>b.textContent.includes("Xem trên biểu đồ")).click()');
+    const slot=["wyckoff","smc","elliott","hybrid"][i];
+    await sleep(800);
+    const diag=await evalPage('(()=>{const c=document.getElementById("qt-chart-'+slot+'");return {chart:!!c,svg:!!c?.querySelector("svg"),highlight:!!c?.querySelector(\'rect[fill="#f5c76c"]\'),dialog:!!document.querySelector("dialog.si-dialog[open]")}})()');
+    if(!diag.highlight)throw Error("Highlight diagnostic "+slot+" "+JSON.stringify(diag));
+    await until(()=>evalPage('!!document.querySelector(\'#qt-chart-'+slot+' svg rect[fill="#f5c76c"]\')'),"historical chart highlight");
+    highlights++;continue;
+   }
   }
-  await evalPage('Array.from(document.querySelectorAll("dialog.si-dialog button")).find(b=>b.textContent==="Signal history").click()');
-  await until(()=>evalPage('!!document.querySelector("dialog.si-dialog .si-history-list") && !document.querySelector(".si-history-list").textContent.includes("Loading")'),"signal history");
-  await evalPage('Array.from(document.querySelectorAll("dialog.si-dialog button")).find(b=>b.textContent==="Close").click()');
+  await evalPage('document.querySelector("dialog.si-dialog[open] .si-dialog-header button").click()');
  }
- console.log("PASS: four read-only signal cards and insight dialogs");
+ await send("Emulation.setDeviceMetricsOverride",{width:390,height:844,deviceScaleFactor:1,mobile:false});
+ await evalPage('document.querySelector(".si-card > button").click()');
+ await until(()=>evalPage('!!document.querySelector("dialog.si-dialog[open]")'),"mobile dialog");
+ const mobile=await evalPage('(()=>{const d=document.querySelector("dialog.si-dialog[open]");return {width:d.getBoundingClientRect().width,scroll:d.scrollWidth,client:d.clientWidth,focused:d.contains(document.activeElement)}})()');
+ if(mobile.width>390||mobile.scroll>mobile.client+1||!mobile.focused)throw Error("Mobile layout or focus failed: "+JSON.stringify(mobile));
+ await send("Input.dispatchKeyEvent",{type:"keyDown",key:"Escape",code:"Escape",windowsVirtualKeyCode:27});
+ await send("Input.dispatchKeyEvent",{type:"keyUp",key:"Escape",code:"Escape",windowsVirtualKeyCode:27});
+ await until(()=>evalPage('!document.querySelector("dialog.si-dialog[open]")'),"Escape closes dialog");
+ console.log("PASS: four read-only insight dialogs, history, technical accordion, mobile focus and Escape; records "+recordsChecked+", chart highlights "+highlights);
 }finally{
  ws?.close();if(browser){browser.kill();await sleep(1200);}
  if(dirname(profile)===base&&profile.startsWith(join(base,"signal-browser-")))await rm(profile,{recursive:true,force:true,maxRetries:5,retryDelay:300}).catch(()=>{});

@@ -77,6 +77,8 @@ def connect_saved_demo(mt,base,w):
         if current.trade_mode!=mt.ACCOUNT_TRADE_MODE_DEMO:
             raise StageError("VERIFY_DEMO_ACCOUNT",reason="Account identity mismatch or non-demo account")
     else:
+        if os.getenv("STUDIO_NO_AUTO_LOGIN") == "1":
+            raise SavedLoginRequired()
         if not mt.login(int(base["login"]),server=base["server"],timeout=10000):
             raise SavedLoginRequired()
     return verify_session(mt,base,w)

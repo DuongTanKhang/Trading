@@ -8,6 +8,7 @@ from .demo_ledger import IntentLedger
 from . import demo_state as state
 from .advanced import IDS
 from .process_lock import identity_state
+from .quad_diagnostics import SESSION_CODES, safe_session_checks
 
 router=APIRouter()
 class StrictBody(BaseModel):
@@ -119,12 +120,26 @@ def historical(pid:str):
     snap=ledger.history(key)
     return {"label":"Historical","profile":safe_profile(d,pid),"snapshot":snap,"strategy_events":ledger.events(key)}
 
+def switch_public(slot, r):
+    if not r:return None
+    v=state.read(slot,"status",{}) or {}
+    result=dict(r)
+    if v.get("storage_id")==state.storage_id() and v.get("switch_request_id")==r["request_id"]:
+        reason=v.get("reason")
+        result["runtime"]={"connection_state":v.get("connection_state") if v.get("connection_state") in (
+            "CONNECTED_DEMO","CONNECTED_MARKET_DATA","ACCOUNT_MISMATCH","AUTH_REQUIRED",
+            "PORTABLE_MISMATCH","MARKET_DATA_BLOCKED","DISCONNECTED","RECONNECTING") else None,
+            "worker_reason":reason if reason in SESSION_CODES else None,
+            "market_data_verified":v.get("market_data_verified") is True,
+            "checks":safe_session_checks((v.get("diagnostic") or {}).get("checks"))}
+    return result
+
 @router.get("/api/demo/{slot}/account")
 def slot_account(slot:str):
     known(slot);d=read_store()
     r=d["switches"].get(slot)
     return {"current":safe_profile(d,d["assignments"][slot]),"generation":d["generation"][slot],
-            "switch":dict(r) if r else None}
+            "switch":switch_public(slot,r)}
 
 @router.post("/api/demo/{slot}/account-switch")
 def switch_account(slot:str,body:Switch,request:Request):
@@ -136,4 +151,4 @@ def switch_account(slot:str,body:Switch,request:Request):
 @router.get("/api/demo/{slot}/account-switch-status")
 def switch_status(slot:str):
     known(slot);d=read_store();r=d["switches"].get(slot)
-    return {"generation":d["generation"][slot],"switch":r}
+    return {"generation":d["generation"][slot],"switch":switch_public(slot,r)}

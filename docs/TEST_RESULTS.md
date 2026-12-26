@@ -1,4 +1,17 @@
-# MT5 Real Market Data và Multi-Account Read-Only — Windows, 2026-12-26
+# Signal Insight tiếng Việt — Windows, 2026-12-26
+
+| Hạng mục | Kết quả |
+| --- | --- |
+| Frontend | PASS, `npm run typecheck` và `npm run build` |
+| Unit frontend | PASS, 10/10 kiểm thử, gồm fixture Wyckoff, SMC, Elliott, Hybrid, lifecycle và định dạng giá |
+| Backend | PASS, `python -m unittest discover -s tests -q`, 123/123, gồm parity engine |
+| Chrome headless | PASS, bốn dialog, lịch sử, accordion kỹ thuật, mobile 390px, focus và Escape |
+| Biểu đồ | PASS, mở 3 bản ghi lịch sử trong dữ liệu cục bộ và đánh dấu 3 nến xác nhận |
+| Giao dịch | Không gửi lệnh, các worker giữ trạng thái read-only trong lúc kiểm tra |
+
+Kiểm tra Chrome dùng frontend production cục bộ trên cổng 3101 và API đang chạy. Số bản ghi có thể thay đổi theo dữ liệu.
+
+## MT5 Real Market Data và Multi-Account Read-Only — Windows, 2026-12-26
 
 ## Nguyên nhân và thay đổi
 

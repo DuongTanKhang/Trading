@@ -5,7 +5,8 @@ type AccountMode="DEMO"|"REAL_READ_ONLY";
 type Profile={id:string;account_mode:AccountMode;label:string;masked_login:string;server:string;terminal_id:string;terminal_label:string;
  symbol:string;timeframe:string;assigned_slot:string|null;terminal_in_use_slot:string|null;connection_state:string;archived:boolean};
 type Accounts={profiles:Profile[];terminals:{id:string;label:string}[]};
-type Switch={request_id:string;profile_id:string;generation:number;phase:string;reason?:string};
+type Switch={request_id:string;profile_id:string;generation:number;phase:string;reason?:string;failed_phase?:string;
+ error_code?:string;worker_reason?:string;message?:string;runtime?:{connection_state?:string;worker_reason?:string;market_data_verified:boolean}};
 type SlotAccount={current:Profile;generation:number;switch:Switch|null};
 type History={label:string;snapshot:{updated_at:number;rows:Record<string,unknown>[]} | null;strategy_events:Record<string,unknown>[]};
 
@@ -49,7 +50,7 @@ export default function AccountManager({slot}:{slot:string}){
   if(!current||!canUse)return;
   await request(slot+"/account-switch",{profile_id:selected,expected_generation:current.generation});
   window.dispatchEvent(new CustomEvent("studio-account-switch",{detail:{slot}}));
-  setMessage("Verification requested. The strategy will remain read-only.");
+  setMessage("");
  });
  const openMt=()=>action(async()=>{
   if(!pick)return;
@@ -139,7 +140,14 @@ export default function AccountManager({slot}:{slot:string}){
     <p className="qt-muted">Register a portable terminal using Register MT5 in the Windows Launcher. Enter passwords only in MT5.</p>
     <button disabled={busy||!data.terminals.length} type="submit">Save profile</button>
    </form>}
-   {current?.switch&&<p role="status">Switch · {current.switch.phase.replaceAll("_"," ")} {current.switch.reason?.replaceAll("_"," ")}</p>}
+   {current?.switch&&<div role="status">
+    <p>Switch · {current.switch.phase.replaceAll("_"," ")}</p>
+    {current.switch.runtime&&!final.has(current.switch.phase)&&<p className="qt-muted">
+     {current.switch.runtime.connection_state?.replaceAll("_"," ")} · {current.switch.runtime.worker_reason?.replaceAll("_"," ")}
+    </p>}
+    {current.switch.message?<p>{current.switch.message} {current.switch.failed_phase&&"("+current.switch.failed_phase.replaceAll("_"," ")+")"}</p>
+     :current.switch.reason&&<p>{current.switch.reason.replaceAll("_"," ")}</p>}
+   </div>}
    {message&&<p role="status">{message}</p>}
   </dialog>}
  </>;

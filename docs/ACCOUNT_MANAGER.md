@@ -32,7 +32,7 @@ Risk ledger và giới hạn ngày gắn với identity server/login đã chuẩ
 
 Luồng chuyển gồm REQUESTED, VALIDATING_OLD_ACCOUNT, PAUSING, STOPPING_WORKER, CONNECTING_NEW_DEMO, VERIFYING, RELOADING_MARKET rồi APPLIED. Các kết quả thất bại là REJECTED hoặc LOGIN_REQUIRED. Mỗi yêu cầu có ID và generation riêng. Các thao tác chỉ thực hiện trong Windows native runtime với API loopback. Docker Research không kết nối MT5.
 
-Giao dịch trên tài khoản thật bị chặn. Profile REAL_READ_ONLY chỉ đọc dữ liệu thị trường. Một profile mới chưa có risk profile theo symbol được xác minh sẽ không được phép giao dịch. Việc chuyển profile không bật chiến lược hoặc khôi phục quyền gửi lệnh.
+Giao dịch trên tài khoản thật bị chặn. Profile REAL_READ_ONLY đọc dữ liệu thị trường và danh mục vị thế, lệnh chờ, số dư, equity, P&L của đúng tài khoản đã xác minh. Studio không sửa hoặc đóng lệnh. Một profile mới chưa có risk profile theo symbol được xác minh sẽ không được phép giao dịch. Việc chuyển profile không bật chiến lược hoặc khôi phục quyền gửi lệnh.
 
 ## Sửa profile REAL đã lưu nhầm thành DEMO
 

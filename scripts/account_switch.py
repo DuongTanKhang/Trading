@@ -9,6 +9,30 @@ from app.account_manager import AccountStore, FINAL, identity, terminal_path, ac
 from app.demo_ledger import IntentLedger
 from app import demo_state as state
 from app.process_lock import same_process, terminal_process_running
+from app.quad_diagnostics import SESSION_CODES, safe_session_checks
+
+CONNECTION_CODES = frozenset({
+    "CONNECTED_DEMO","CONNECTED_MARKET_DATA","ACCOUNT_MISMATCH","AUTH_REQUIRED",
+    "PORTABLE_MISMATCH","MARKET_DATA_BLOCKED","DISCONNECTED","RECONNECTING",
+})
+WORKER_CODES = SESSION_CODES | frozenset({
+    "REAL_SESSION_PRESENT","DEMO_IDENTITY_MISMATCH","BROKER_UNAVAILABLE","WORKER_STOPPED",
+})
+MESSAGES = {
+    "OLD_ACCOUNT_VALIDATION_TIMEOUT":"Old account validation timed out. Verify the assigned account in MT5.",
+    "OLD_ACCOUNT_NOT_FLAT_OR_UNVERIFIED":"Old account is not flat or could not be verified.",
+    "INVESTOR_READ_ONLY_REQUIRED":"Investor read-only login required.",
+    "ACCOUNT_MISMATCH":"MT5 login or server does not match the target profile.",
+    "TERMINAL_FOLDER_MISMATCH":"MT5 portable folder does not match the registered terminal.",
+    "EXPECTED_REAL_ACCOUNT":"The target requires a REAL account.",
+    "TERMINAL_FOLDER_MISMATCH":"MT5 portable folder does not match the registered terminal.",
+    "CANDIDATE_EXITED":"The candidate worker exited before verification.",
+    "CANDIDATE_CONNECT_TIMEOUT":"The candidate did not verify within the login window.",
+    "REAL_VERIFICATION_TIMEOUT":"The candidate lost verification before commit.",
+    "CATALOG_COMMIT_TIMEOUT":"Account verified but catalog or stream did not become ready.",
+    "WORKER_STOP_TIMEOUT":"The old worker did not release its lock in time.",
+    "SWITCH_CONTROLLER_ERROR":"The switch controller could not complete this phase.",
+}
 
 class SwitchController:
     def __init__(self, supervisor):
@@ -33,13 +57,16 @@ class SwitchController:
             if job["id"] != r["request_id"]: continue
             try: self.advance(slot, r, job)
             except Exception:
-                self.fail(slot, r, job, "REJECTED")
+                self.fail(slot, r, job, "REJECTED", "SWITCH_CONTROLLER_ERROR")
         for slot in list(self.jobs):
             if self.store.read()["switches"].get(slot, {}).get("phase") in FINAL:
                 self.jobs.pop(slot, None)
 
     def phase(self, slot, r, phase, job):
         self.store.phase(slot, r["request_id"], phase)
+        log=getattr(self.sup,"log",None)
+        if log:log.info("switch slot=%s request=%s generation=%s phase=%s",
+                        slot,r["request_id"][:8],r["generation"],phase)
         job["since"] = time.monotonic()
 
     def stop_slot(self, slot):
@@ -60,6 +87,35 @@ class SwitchController:
 
     def fail(self, slot, r, job, result, reason="SWITCH_REJECTED"):
         if job["mode"] == "rollback": return
+        v=state.read(slot,"status",{}) or {}
+        phase=self.store.read()["switches"][slot]["phase"]
+        worker=self.sup.processes.get(slot)
+        exit_code=worker.poll() if worker else None
+        reason_code=reason if reason in MESSAGES or reason in SESSION_CODES or reason in {
+            "SWITCH_REJECTED","LOGIN_REQUIRED_OR_SERVER_UNAVAILABLE"} else "SWITCH_CONTROLLER_ERROR"
+        raw=v.get("reason")
+        worker_reason=raw if raw in WORKER_CODES else {
+            "Real session present; log in to the intended demo account in MT5":"REAL_SESSION_PRESENT",
+            "Account identity mismatch or non-demo account":"DEMO_IDENTITY_MISMATCH",
+            "MT5 broker connection unavailable":"BROKER_UNAVAILABLE",
+            "Worker stopped":"WORKER_STOPPED",
+        }.get(raw)
+        connection=v.get("connection_state")
+        detail={"failed_phase":phase,"error_code":reason_code,"worker_reason":worker_reason,
+                "failure_timestamp":time.time(),"message":MESSAGES.get(reason_code,reason_code.replace("_"," ").capitalize()),
+                "worker_snapshot":{"connection_state":connection if connection in CONNECTION_CODES else None,
+                    "request_matches":v.get("switch_request_id")==r["request_id"],
+                    "storage_matches":v.get("storage_id")==state.storage_id(),
+                    "market_data_verified":v.get("market_data_verified") is True,
+                    "demo_verified":v.get("demo_verified") is True,
+                    "catalog_state":v.get("catalog_state") if v.get("catalog_state") in
+                        ("ready","loading","error","connection_required") else None,
+                    "exit_code":exit_code if isinstance(exit_code,int) else None,
+                    "checks":safe_session_checks((v.get("diagnostic") or {}).get("checks"))}}
+        self.store.record_failure(slot,r["request_id"],detail)
+        log=getattr(self.sup,"log",None)
+        if log:log.info("switch failure slot=%s request=%s phase=%s code=%s worker_reason=%s",
+                        slot,r["request_id"][:8],phase,reason_code,worker_reason)
         if job.get("stopping"):
             self.stop_slot(slot)
             job.update(mode="rollback", result=result, reason=reason, since=time.monotonic())
@@ -97,7 +153,7 @@ class SwitchController:
             if a.get("request_id")==rid and a.get("generation")==r["generation"] and time.time()-a.get("time",0)<10:
                 if not a.get("ok"): self.fail(slot,r,job,"REJECTED","OLD_ACCOUNT_NOT_FLAT_OR_UNVERIFIED"); return
                 self.phase(slot,r,"PAUSING",job)
-            elif age>25: self.fail(slot,r,job,"REJECTED")
+            elif age>25: self.fail(slot,r,job,"REJECTED","OLD_ACCOUNT_VALIDATION_TIMEOUT")
         elif phase == "PAUSING":
             state.command(slot, False)
             self.stop_slot(slot); job["stopping"]=True
@@ -108,9 +164,12 @@ class SwitchController:
                 phase="CONNECTING_NEW_DEMO" if account_mode(p)==AccountMode.DEMO else "CONNECTING_NEW_PROFILE"
                 self.phase(slot,r,phase,job)
                 self.sup.spawn(slot, candidate=rid)
-            elif age>30: self.fail(slot,r,job,"REJECTED")
+            elif age>30: self.fail(slot,r,job,"REJECTED","WORKER_STOP_TIMEOUT")
         elif phase in ("CONNECTING_NEW_DEMO","CONNECTING_NEW_PROFILE"):
             v = state.read(slot,"status",{}) or {}
+            proc=self.sup.processes.get(slot)
+            if not proc or proc.poll() is not None:
+                self.fail(slot,r,job,"REJECTED","CANDIDATE_EXITED"); return
             if v.get("switch_request_id")==rid:
                 d=self.store.read()
                 target=d["profiles"][r["profile_id"]]
@@ -119,9 +178,15 @@ class SwitchController:
                                and target["terminal_id"]==old["terminal_id"])
                 # The old worker has already verified and released this terminal.
                 # Allow the operator to log in to the target in MT5 during the handoff.
-                if same_terminal and (v.get("connection_state")=="ACCOUNT_MISMATCH" or
-                    v.get("reason")=="EXPECTED_REAL_ACCOUNT"):
-                    if age<=90:return
+                if same_terminal and not v.get("connected") and age<=90 and (
+                    v.get("connection_state") in ("ACCOUNT_MISMATCH","AUTH_REQUIRED","MARKET_DATA_BLOCKED")
+                    or v.get("reason") in ("BROKER_DISCONNECTED","INITIALIZATION_FAILED")):
+                    return
+                if same_terminal and age>90 and not v.get("connected"):
+                    reason=v.get("reason")
+                    code=reason if reason in SESSION_CODES else "CANDIDATE_CONNECT_TIMEOUT"
+                    result="LOGIN_REQUIRED" if code in ("LOGIN_REQUIRED","INVESTOR_READ_ONLY_REQUIRED") else "REJECTED"
+                    self.fail(slot,r,job,result,code); return
                 if v.get("connection_state")=="AUTH_REQUIRED":
                     self.fail(slot,r,job,"LOGIN_REQUIRED","LOGIN_REQUIRED_OR_SERVER_UNAVAILABLE"); return
                 if v.get("connection_state")=="ACCOUNT_MISMATCH":
@@ -137,11 +202,11 @@ class SwitchController:
                 if v.get("connected") and verified:
                     self.phase(slot,r,"VERIFYING",job); return
             p = self.sup.processes.get(slot)
-            if not p or p.poll() is not None or age>90: self.fail(slot,r,job,"REJECTED","SERVER_UNAVAILABLE_OR_WORKER_TIMEOUT")
+            if age>90: self.fail(slot,r,job,"REJECTED","CANDIDATE_CONNECT_TIMEOUT")
         elif phase == "VERIFYING":
             if self.verified(slot,r):
                 self.phase(slot,r,"RELOADING_MARKET",job)
-            elif age>15: self.fail(slot,r,job,"REJECTED")
+            elif age>15: self.fail(slot,r,job,"REJECTED","REAL_VERIFICATION_TIMEOUT")
         elif phase == "RELOADING_MARKET":
             from app import quad_market as market
             v = state.read(slot,"status",{}) or {}
@@ -157,7 +222,7 @@ class SwitchController:
                 state.command(slot, False)
                 self.phase(slot,r,"APPLIED",job)
                 self.jobs.pop(slot,None)
-            elif age>120: self.fail(slot,r,job,"REJECTED")
+            elif age>120: self.fail(slot,r,job,"REJECTED","CATALOG_COMMIT_TIMEOUT")
 
     def verified(self, slot, r):
         v=state.read(slot,"status",{}) or {}

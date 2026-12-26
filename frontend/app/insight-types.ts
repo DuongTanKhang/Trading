@@ -1,0 +1,23 @@
+export type Condition = {
+ id:string; label:string; status:string; required_for_signal:boolean;
+ observed?:Record<string,unknown>|null; threshold?:Record<string,unknown>|null;
+ evidence_event_ids?:string[]; confirmed_bar_time?:string|null;
+};
+export type Evidence = {id:string;time:string;confirmed_at?:string|null;occurred_at?:string|null;
+ kind:string;price:number;detail:string;direction:number;zone_low?:number|null;zone_high?:number|null};
+export type Level = {label:string;low:number;high?:number|null;confirmed_bar_time?:string|null};
+export type Pivot = {kind:number;price:number;occurred_at:string;confirmed_bar_time:string;confirmed_at?:string|null};
+export type Decision = {summary:string;setup_stage:string;conditions:Condition[];evidence:Evidence[];
+ levels:Level[];votes?:{strategy:string;target:number;decision:Decision}[];pivots?:Pivot[];
+ trigger?:string|null;termination?:string|null};
+export type Insight = Decision & {methodology:string;missing_conditions:string[];caveats:string[];
+ params:Record<string,number>;current_conditions?:Condition[];current_summary?:string};
+export type SignalSnapshot = {slot:string;strategy:string;strategy_version:string;symbol:string;timeframe:string;
+ analysis_id:string|null;bar_time:string|null;signal:{id:string|null;direction:"BUY"|"SELL"|"WAIT";
+ target:number;lifecycle:string;confirmed_bar_time:string|null;confirmed_at:string|null;
+ reference_price:number|null;trigger:string|null;ended_bar_time?:string|null;invalidation_reason?:string|null};
+ insight:Insight;market_bias?:string;freshness?:string;execution?:{mode:string;entry_allowed:boolean;blocked_reason?:string|null};
+ stream_id?:string;stream_epoch?:number;generation?:number;unavailable?:boolean;origin?:string};
+export type Highlight = {barTime:string;levels:Level[]};
+export type Metric = {label:string;value:string;expected?:string};
+export type PresentedCondition = {title:string;description:string;metrics:Metric[]};

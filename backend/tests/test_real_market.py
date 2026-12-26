@@ -26,7 +26,9 @@ class FakeMT:
 
     def __init__(self,folder):
         self.folder=folder
-        self.account=NS(login=123,server="Live-Test",trade_mode=2,trade_allowed=False)
+        self.account=NS(login=123,server="Live-Test",trade_mode=2,trade_allowed=False,
+            balance=1000,equity=1012.5,profit=12.5,margin=20,margin_free=992.5,margin_level=5062.5,
+            leverage=100,currency="USD")
         self.calls=[]
         self.tick_reads=0
         self.info=NS(name="BTCUSD",description="Bitcoin",path="Crypto\\BTCUSD",point=.01,digits=2,
@@ -48,6 +50,12 @@ class FakeMT:
         times=[opening] if start==0 else [opening-3600*i for i in range(count,0,-1)]
         return [{"time":t,"open":100,"high":102,"low":98,"close":100,"tick_volume":100,
                  "real_volume":0,"spread":2} for t in times]
+    def positions_get(self):
+        return [NS(ticket=17,symbol="BTCUSD",type=0,volume=.1,price_open=100,price_current=112.5,
+                   sl=90,tp=120,profit=12.5,swap=-.1,time=1700000000,comment="private")]
+    def orders_get(self):
+        return [NS(ticket=18,symbol="BTCUSD",type=2,volume_initial=.1,volume_current=.1,
+                   price_open=95,price_current=100,sl=90,tp=110,time_setup=1700000000)]
     def last_error(self):return (0,"")
     def __getattr__(self,name):
         if name in ("login","order_send","order_check","positions_get","orders_get","history_deals_get"):
@@ -120,15 +128,46 @@ class RealMarketTests(unittest.TestCase):
             run(IDS[0],self.real,self.store,mt=self.mt)
         self.assertTrue(any(v["market_data_verified"] and not v["demo_verified"] for v in saved))
         self.assertTrue(all(not v["armed"] and not v["trade_ready"] and not v["entry_allowed"] for v in saved))
-        self.assertTrue(all(not any(k in v for k in ("balance","positions_data","orders_data","account_details")) for v in saved))
+        ready=next(v for v in saved if v.get("portfolio_state")=="READY")
+        self.assertEqual(ready["floating_pnl"],12.5)
+        self.assertEqual(ready["positions_data"][0]["profit"],12.5)
+        self.assertEqual(ready["positions_data"][0]["side"],"BUY")
+        self.assertEqual(ready["orders_data"][0]["side"],"BUY LIMIT")
+        self.assertNotIn("comment",ready["positions_data"][0])
+        self.assertNotIn("login",ready["account_details"])
         chart=market.chart_snapshot(IDS[0])
         self.assertEqual(chart["symbol"],"BTCUSD")
         self.assertEqual(len(chart["closed_bars"]),300)
         self.assertEqual(market.read(IDS[0],"catalog")["symbols"][0]["symbol"],"BTCUSD")
         self.assertEqual(market.read(IDS[0],"insight")["signal"]["direction"],"WAIT")
         self.assertFalse((self.root/"intents.sqlite").exists())
+        self.assertEqual(market.read(IDS[0],"real-verification")["reason_code"],"VERIFIED")
+        self.assertTrue(market.read(IDS[0],"real-verification")["checks"]["trade_allowed_false"])
         self.assertTrue((self.root/"signals-real.sqlite").exists())
         self.assertFalse((self.root/"signals.sqlite").exists())
+
+    def test_portfolio_never_publishes_after_identity_changes(self):
+        reader=RealMarketReader(self.mt,self.real,self.root/"tr"/"terminal64.exe")
+        reader.connect()
+        original=self.mt.positions_get
+        def change_account():
+            rows=original()
+            self.mt.account.login=999
+            return rows
+        with patch.object(self.mt,"positions_get",side_effect=change_account):
+            with self.assertRaises(ReadOnlySessionError) as err:reader.read_portfolio()
+        self.assertEqual(err.exception.code,"ACCOUNT_MISMATCH")
+
+    def test_portfolio_unavailable_is_not_an_empty_account(self):
+        reader=RealMarketReader(self.mt,self.real,self.root/"tr"/"terminal64.exe")
+        reader.connect()
+        from app.quad_diagnostics import StageError
+        with patch.object(self.mt,"positions_get",return_value=None):
+            with self.assertRaises(StageError):reader.read_portfolio()
+        with patch.object(self.mt,"positions_get",return_value=[]),patch.object(self.mt,"orders_get",return_value=[]):
+            result=reader.read_portfolio()
+        self.assertEqual(result["positions_data"],[])
+        self.assertEqual(result["orders_data"],[])
 
     def test_permission_change_stops_publication(self):
         reader=RealMarketReader(self.mt,self.real,self.root/"tr"/"terminal64.exe")
@@ -173,7 +212,7 @@ class RealMarketTests(unittest.TestCase):
         path=Path(__file__).resolve().parents[1]/"app"/"real_market_worker.py"
         tree=ast.parse(path.read_text())
         names={n.func.attr for n in ast.walk(tree) if isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute)}
-        self.assertFalse(names.intersection({"order_send","order_check","login","positions_get","orders_get","attempt_open"}))
+        self.assertFalse(names.intersection({"order_send","order_check","login","history_deals_get","attempt_open"}))
         imports=[n.module or "" for n in ast.walk(tree) if isinstance(n,ast.ImportFrom)]
         self.assertFalse(any("demo_worker" in m or "quad_worker" in m or "demo_ledger" in m for m in imports))
 
@@ -195,6 +234,9 @@ class RealMarketTests(unittest.TestCase):
             run(IDS[0],self.real,self.store,mt=self.mt)
         self.assertIsNone(market.read(IDS[0],"chart"))
         self.assertTrue(any(v.get("reason")=="INVESTOR_READ_ONLY_REQUIRED" and not v["connected"] for v in statuses))
+        evidence=market.read(IDS[0],"real-verification")
+        self.assertEqual(evidence["reason_code"],"INVESTOR_READ_ONLY_REQUIRED")
+        self.assertFalse(evidence["checks"]["trade_allowed_false"])
 
     def test_switch_real_then_demo_uses_verified_profile_and_preserves_assignment(self):
         import account_switch
@@ -311,10 +353,49 @@ class RealMarketTests(unittest.TestCase):
         for phase in ("VALIDATING_OLD_ACCOUNT","PAUSING","STOPPING_WORKER","CONNECTING_NEW_PROFILE"):
             req=self.store.phase(slot,req["request_id"],phase)
         state.write(slot,"status",{"switch_request_id":req["request_id"],"connection_state":"ACCOUNT_MISMATCH"})
-        ctrl=account_switch.SwitchController(NS(state=self.root))
-        ctrl.advance(slot,req,{"since":time.monotonic(),"mode":"normal"})
-        self.assertEqual(self.store.pending(slot)["phase"],"CONNECTING_NEW_PROFILE")
+        proc=NS(poll=lambda:None)
+        ctrl=account_switch.SwitchController(NS(state=self.root,processes={slot:proc}))
+        for connection,reason in (("ACCOUNT_MISMATCH","ACCOUNT_MISMATCH"),
+                ("AUTH_REQUIRED","LOGIN_REQUIRED"),("MARKET_DATA_BLOCKED","INVESTOR_READ_ONLY_REQUIRED"),
+                ("MARKET_DATA_BLOCKED","BROKER_DISCONNECTED")):
+            state.write(slot,"status",{"switch_request_id":req["request_id"],
+                        "connection_state":connection,"reason":reason,"connected":False})
+            ctrl.advance(slot,req,{"since":time.monotonic(),"mode":"normal"})
+            self.assertEqual(self.store.pending(slot)["phase"],"CONNECTING_NEW_PROFILE")
+        state.write(slot,"status",{"switch_request_id":req["request_id"],
+                    "connection_state":"MARKET_DATA_BLOCKED","reason":"INVESTOR_READ_ONLY_REQUIRED"})
+        ctrl.advance(slot,req,{"since":time.monotonic()-91,"mode":"normal"})
+        failure=self.store.read()["switches"][slot]
+        self.assertEqual(failure["phase"],"LOGIN_REQUIRED")
+        self.assertEqual(failure["failed_phase"],"CONNECTING_NEW_PROFILE")
+        self.assertEqual(failure["error_code"],"INVESTOR_READ_ONLY_REQUIRED")
+        self.assertEqual(failure["worker_reason"],"INVESTOR_READ_ONLY_REQUIRED")
+        self.assertTrue(failure["worker_snapshot"]["request_matches"])
+        self.assertEqual(failure["timeline"][-1]["phase"],"LOGIN_REQUIRED")
         self.assertEqual(self.store.read()["assignments"][slot],"p0")
+
+    def test_candidate_verification_distinguishes_login_and_server_without_identity(self):
+        reader=RealMarketReader(self.mt,self.real,self.root/"tr"/"terminal64.exe")
+        self.mt.account.login=999
+        with self.assertRaises(ReadOnlySessionError) as err:reader.verify_session()
+        self.assertEqual(err.exception.code,"ACCOUNT_MISMATCH")
+        self.assertFalse(err.exception.checks["login_matches"])
+        self.assertTrue(err.exception.checks["server_matches"])
+        self.mt.account.login=123;self.mt.account.server="Other"
+        with self.assertRaises(ReadOnlySessionError) as err:reader.verify_session()
+        self.assertTrue(err.exception.checks["login_matches"])
+        self.assertFalse(err.exception.checks["server_matches"])
+        self.assertTrue(all(v is None or isinstance(v,bool) for v in err.exception.checks.values()))
+
+    def test_diagnostic_mode_never_calls_saved_demo_login(self):
+        from app.quad_worker import connect_saved_demo, SavedLoginRequired
+        mt=NS(account_info=lambda:NS(login=999,server="Other",trade_mode=0),
+              ACCOUNT_TRADE_MODE_REAL=2,ACCOUNT_TRADE_MODE_DEMO=0,
+              login=lambda *a,**kw:self.fail("Unexpected login"))
+        w=NS(verify_portable=lambda *a:None)
+        with patch.dict("os.environ",{"STUDIO_NO_AUTO_LOGIN":"1"}):
+            with self.assertRaises(SavedLoginRequired):
+                connect_saved_demo(mt,{"login":123,"server":"Demo"},w)
 
     def test_real_cli_rejects_arm_flag(self):
         import subprocess

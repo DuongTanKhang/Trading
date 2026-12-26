@@ -35,11 +35,17 @@ main{min-width:0;min-height:100vh;display:flex;flex-direction:column}.topbar{hei
 .qt-gridline{stroke:#23303b;stroke-width:.8}.qt-axis{fill:#95a7b9;font-size:11px;font-family:ui-monospace,monospace}
 .qt-chart-foot{display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap;padding:5px 10px;color:#92a7b9;font:10px ui-monospace,monospace}
 .qt-chart-foot b{color:#7dd9bf}.qt-empty{min-height:170px;display:grid;place-items:center;color:#8699ab;font-size:12px;background:#0b1017}
+.qt-position-outside{display:flex;flex-wrap:wrap;gap:4px 10px;padding:5px 9px;font-size:10px;border-top:1px solid #263541}
 .qt-feed{padding:6px 10px;gap:4px 10px;border-bottom:1px solid #263541}
 .qt-account{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;padding:10px}
 .qt-account>div,.qt-risk>span{background:#0d151e;border:1px solid #25323f;border-radius:4px;padding:5px 7px;min-width:0}
 .qt-account small,.qt-account b{display:block}.qt-account small{font-size:10px;color:#91a3b5}.qt-account b{font-size:12px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .qt-workspace{border-top:1px solid #293746}.qt-tabs{padding:5px 8px;gap:3px}.qt-tabs button{padding:4px 6px}
+.qt-real-positions{margin:10px;padding:12px;border:1px solid #368c78;border-radius:8px;background:#102a2a;color:#e5f4ee}
+.qt-real-positions-head,.qt-real-position>div:first-child{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.qt-real-positions-head span,.qt-real-position{font-size:12px}.qt-real-positions-head span{color:#8fd9c3}
+.qt-real-position-list{display:grid;gap:8px;margin-top:8px}.qt-real-position{display:grid;gap:4px;padding:9px;background:#10201f;border:1px solid #285448;border-radius:5px}
+.qt-real-position>div:first-child b{font-size:16px}.qt-real-position>div:first-child span{color:#a9cfc2}
 .qt-tabbody{padding:5px 10px;min-height:58px}.qt-muted{margin:7px 0}.qt-table{overflow:auto;max-height:260px}.qt-table td,.qt-table th{padding:5px 7px;font-size:10px}
 .qt-filter{display:flex;align-items:center;gap:8px;font-size:11px;color:#9aabba}.qt-risk{display:flex;flex-wrap:wrap;gap:5px;font-size:10px}.qt-risk b{margin-left:4px}
 @media(max-width:1150px){.qt-grid{grid-template-columns:1fr}.qt-terminal.qt-expanded{grid-column:1}.qt-svg{height:clamp(200px,35vw,350px)}}
@@ -66,3 +72,42 @@ main{min-width:0;min-height:100vh;display:flex;flex-direction:column}.topbar{hei
 .si-status.pass{color:#66dca6}.si-status.fail,.si-status.invalidated{color:#ff9b9b}.si-status.pending{color:#f2d18c}
 .si-dialog button,.si-card>button{border:1px solid #40516a;border-radius:6px;background:#243449;color:#e4edf7;padding:6px 9px;cursor:pointer}
 .si-history-row{display:block;width:100%;text-align:left;margin-top:4px}.si-dialog details{padding:5px 0}
+
+.si-card>div{min-width:0}.si-card .si-badge{margin-left:7px}
+.si-card.unavailable{color:#a9b7c7;background:#202a35}
+.si-dialog{width:min(920px,94vw);max-width:none;max-height:88vh;padding:0;overflow:auto;
+ border:1px solid #34445b;border-radius:14px;background:#111923;color:#e6edf5;overscroll-behavior:contain}
+.si-dialog .si-dialog-header{position:sticky;top:0;z-index:5;background:#16212d;padding:18px 24px;
+ border-bottom:1px solid #34445b;gap:12px}
+.si-dialog-header h3{margin:0;font-size:19px}.si-dialog-header small{margin-top:4px;font-size:12px}
+.si-dialog-body{padding:24px;display:grid;gap:18px}
+.si-nav{display:flex;gap:8px;flex-wrap:wrap}.si-nav .active{border-color:#58bca4;color:#8de4c9;background:#18392f}
+.si-report{display:grid;gap:22px}.si-report h4,.si-dialog-body h4{margin:0 0 9px;font-size:17px;color:#e6edf5}
+.si-report p{margin:6px 0;line-height:1.6;color:#c6d3e1}
+.si-hero{padding:16px 18px;border-radius:10px;background:#292c30;border-left:4px solid #d8b96d}
+.si-hero.buy{background:#16362b;border-color:#56d5a0}.si-hero.sell{background:#38232b;border-color:#ef8291}
+.si-hero-heading,.si-condition-heading{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.si-hero-heading strong{font-size:21px}.si-hero.buy strong,.si-vote-buy{color:#79e4b0}
+.si-hero.sell strong,.si-vote-sell{color:#ff9da9}.si-vote-wait{color:#e2c47f}
+.si-dialog .si-muted,.si-condition-meta{color:#9aacc0}.si-dialog small{font-size:12px}
+.si-timeline{border-left:2px solid #34465a;padding-left:14px;display:grid;gap:10px}
+.si-readable-condition{padding:15px 16px;border:1px solid #2c3c50;border-radius:10px;background:#151f2b;min-width:0}
+.si-condition-heading h5{margin:0;font-size:15px;color:#e6edf5}.si-readable-condition p{font-size:14px}
+.si-status{font-size:12px;padding:3px 7px}.si-status.not_applicable{color:#a9b7c7}
+.si-metric-grid,.si-levels,.si-votes{display:grid;gap:9px;grid-template-columns:repeat(3,minmax(0,1fr))}
+.si-levels{grid-template-columns:repeat(2,minmax(0,1fr))}
+.si-metric,.si-levels>div{display:grid;gap:4px;padding:9px 11px;border-radius:7px;background:#0e1722;min-width:0}
+.si-metric strong,.si-levels strong{font-size:15px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.si-condition-meta{display:block;margin-top:9px;font-size:12px}
+.si-votes article{padding:12px;background:#151f2b;border-radius:9px;min-width:0}.si-votes article>strong{display:block;margin:4px 0}
+.si-evidence{padding:9px 0;border-bottom:1px solid #29394a}.si-evidence small{margin-top:3px}
+.si-dialog .si-link{display:inline-block;margin-top:5px;background:transparent;border:0;color:#8ac7ff;padding:3px 0;text-align:left}
+.si-dialog summary{cursor:pointer;color:#b9cee3;font-weight:600}.si-dialog .si-technical{border-top:1px solid #34445b;padding-top:12px}
+.si-technical pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow:auto;font-size:12px;color:#a9b7c7}
+.si-table-wrap{overflow:auto}.si-table-wrap td{vertical-align:top}
+.si-dialog .si-history-row{padding:10px;margin:5px 0}
+@media(max-width:640px){
+ .si-dialog{width:96vw;max-height:92vh}.si-dialog .si-dialog-header,.si-dialog-body{padding:16px}
+ .si-metric-grid,.si-levels{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .si-votes{grid-template-columns:1fr}.si-timeline{padding-left:8px}.si-readable-condition{padding:11px}
+}

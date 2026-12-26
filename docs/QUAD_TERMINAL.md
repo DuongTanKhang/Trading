@@ -39,6 +39,6 @@ Tài liệu API MT5 gồm [copy_rates_from_pos](https://www.mql5.com/en/docs/pyt
 
 ## Terminal REAL_READ_ONLY
 
-Profile REAL hiển thị **REAL FEED · READ ONLY** và **ANALYSIS ONLY**. Market Watch, nến, tick, chart và Insight dùng dữ liệu của đúng broker. Không có tab số dư, vị thế, lệnh hoặc lịch sử tài khoản. Không có Start Demo Strategy cho slot REAL. Tín hiệu chỉ phục vụ phân tích và không được chuyển thành lệnh demo.
+Profile REAL hiển thị **REAL FEED · READ ONLY** và **ANALYSIS ONLY**. Market Watch, nến, tick, chart và Insight dùng dữ liệu của đúng broker. Số dư, equity, floating P&L, margin, vị thế và lệnh chờ được đọc từ MT5 đã xác minh. Tab Positions và Pending Orders chỉ hiển thị dữ liệu. Lịch sử và công cụ thực thi vẫn không mở cho REAL. Không có Start Demo Strategy cho slot REAL. Tín hiệu chỉ phục vụ phân tích và không được chuyển thành lệnh demo. Khi dữ liệu tài khoản lỗi hoặc hết hạn, giao diện báo unavailable thay vì hiển thị số 0.
 
 Khi mất kết nối, sai identity hoặc quyền đọc thay đổi, reader ngừng công bố dữ liệu live và xác minh lại với backoff. Feed cũ hiển thị Last known/stale. Timestamp REAL được ghi theo dữ liệu MT5 và chỉ dự đoán countdown khi tick mới và hai nến liên tiếp phù hợp. Cơ sở thời gian broker vẫn cần đối chiếu trên MT5.

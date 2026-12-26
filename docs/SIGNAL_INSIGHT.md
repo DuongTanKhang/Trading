@@ -1,5 +1,19 @@
 # Tín hiệu và Insight
 
+## Báo cáo tiếng Việt
+
+- Chọn **Insight** trong mỗi terminal để xem báo cáo và **Lịch sử tín hiệu**. Khi chưa có snapshot, thẻ hiển thị **Chưa có phân tích**.
+- `insight-presenter.ts` ánh xạ theo ID điều kiện ổn định và định dạng theo digits của symbol đang xem. Trạng thái lấy từ trace. Khoảng cách có hướng được tính từ số gốc, chỉ làm tròn khi hiển thị.
+- Wyckoff trình bày quét vùng, tick volume tương đối và SOS/SOW. Tick volume dưới trung vị không được mô tả là tăng mạnh.
+- SMC phân biệt điều kiện quét, mức xác nhận, displacement và FVG với bối cảnh BOS, CHoCH và OB. Hướng mức xác nhận lấy từ sweep trong cùng trace.
+- Elliott trình bày impulse strict và ABC đơn giản. Giá pivot lấy từ `pivots`, kèm thời điểm xuất hiện và xác nhận riêng. Giá trị normalized không được hiển thị như giá thị trường.
+- Hybrid dùng phiếu trong snapshot của chính Hybrid. Đồng thuận không biểu thị xác suất thắng.
+- Bản ghi lịch sử và bản dựng lại được gắn nhãn riêng. Điều kiện nến hiện tại nằm trong mục riêng và không được ghép vào bản ghi xác nhận. Khi đổi account, symbol hoặc timeframe, dialog và yêu cầu lịch sử cũ được hủy theo phạm vi stream.
+- Dữ liệu gốc, ID bằng chứng, tham số và giới hạn gốc nằm trong accordion **Dữ liệu kỹ thuật**. Các mốc phân tích không phải giá vào lệnh, SL hay TP. Insight không thay đổi engine, kiểm soát rủi ro hoặc thực thi.
+- **Xem trên biểu đồ** đánh dấu nến hoặc vùng nếu dữ liệu còn trong cửa sổ đã tải. Nếu nến nằm ngoài cửa sổ, giao diện hiển thị cảnh báo.
+
+Chạy kiểm thử trình bày bằng `cd frontend; node --test tests/*.test.cjs`. Script Chrome `node scripts/acceptance-signals.mjs` hỗ trợ biến `STUDIO_URL` để kiểm tra một frontend cục bộ khác.
+
 ## Sử dụng
 
 Mở Command Center → MT5 Demo tại http://localhost:3100. Mỗi terminal có thẻ BUY, SELL hoặc WAIT dưới thanh chọn mã và khung thời gian. Chọn **Insight** để xem điều kiện, bằng chứng, mức giá, tham số và trạng thái thực thi. **Highlight on chart** đưa biểu đồ về nến xác nhận nếu nến còn trong cửa sổ dữ liệu. Vùng đánh dấu là bằng chứng phân tích, không phải lệnh hay giá khớp. **Signal history** mở các bản ghi đã lưu với Insight tại thời điểm xác nhận.

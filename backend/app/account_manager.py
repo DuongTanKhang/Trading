@@ -299,6 +299,7 @@ class AccountStore:
                     raise RuntimeError("Terminal switch already pending")
             r = {"request_id": uuid.uuid4().hex, "profile_id": pid, "generation": generation,
                  "old_profile_id": d["assignments"][slot], "phase": "REQUESTED", "updated_at": time.time()}
+            r["timeline"]=[{"phase":"REQUESTED","time":r["updated_at"]}]
             d["switches"][slot] = r
             state.command(slot, False)
             return dict(r)
@@ -317,10 +318,21 @@ class AccountStore:
                     raise RuntimeError("Assignment changed")
                 d["assignments"][slot] = r["profile_id"]
                 d["generation"][slot] += 1
-            r.update(phase=phase, updated_at=time.time())
+            now=time.time()
+            r.update(phase=phase, updated_at=now)
+            r["timeline"]=(r.get("timeline",[])+[{"phase":phase,"time":now}])[-32:]
             if reason:r["reason"]=reason
             return dict(r)
         return self.update(change)
+
+    def record_failure(self, slot, rid, detail):
+        """Persist sanitized evidence before a candidate is stopped or rolled back."""
+        def change(d):
+            r=d["switches"].get(slot,{})
+            if r.get("request_id")!=rid or r.get("phase") in FINAL:
+                raise RuntimeError("Switch superseded")
+            r.update(detail)
+        self.update(change)
 
     def pending(self, slot):
         r = self.read()["switches"].get(slot)
@@ -374,8 +386,8 @@ def managed_status(slot, include_private=False):
             mode=account_mode(p).value
             v["account_mode"]=mode
             if mode=="REAL_READ_ONLY":
-                for k in ("equity","balance","currency","drawdown_pct","floating_pnl","positions","account_details",
-                          "positions_data","orders_data","history","history_data","strategy_history_data","risk","instrument"):
+                # Portfolio telemetry is already fenced and freshness-checked by state.status().
+                for k in ("drawdown_pct","history","history_data","strategy_history_data","risk","instrument"):
                     v.pop(k,None)
                 v.update(armed=False,requested=False,trade_ready=False,entry_allowed=False,demo_verified=False,
                          execution_mode="READ_ONLY")

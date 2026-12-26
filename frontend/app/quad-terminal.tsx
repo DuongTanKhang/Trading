@@ -23,6 +23,7 @@ type Heartbeat = {type:"heartbeat";slot:Slot;connected:boolean;tick_fresh:boolea
 type SymbolInfo = {symbol:string;description:string;category:string;digits:number;trade_mode:number;visible:boolean};
 export type Panel = {slot:string;account_mode?:"DEMO"|"REAL_READ_ONLY";account_alias?:string;masked_login?:string;broker_server?:string;market_data_verified?:boolean;storage_match:boolean;demo_verified?:boolean;terminal_process?:string;stream_id?:string;stream_epoch?:number;generation?:number;connection_state?:string;market_state?:string;strategy_state?:string;entry_allowed?:boolean;connected:boolean;state:string;armed?:boolean;requested:boolean;start_ready:boolean;tick_fresh:boolean;
  symbol?:string;timeframe?:string;currency?:string;balance?:number;equity?:number;floating_pnl?:number;drawdown_pct?:number;
+ portfolio_state?:string;portfolio_updated_at?:number;
  reason?:string;reconciliation_required?:boolean;account_details?:Row;positions_data?:Row[]|null;orders_data?:Row[]|null;
  history_data?:Row[]|null;strategy_history_data?:Row[]|null;risk?:Row;target?:number;last_bar?:string;trade_ready?:boolean};
 type StreamState = Partial<Record<Slot,ChartData>>;
@@ -223,9 +224,9 @@ function CountdownText({data,svg=false,x=0,y=0}:{data?:ChartData;svg?:boolean;x?
   ?countdown(data.expected_bar_close_time_msc,data.api_published_at_ms,data.client_received_perf,now,data.timeframe):"—";
  return svg?<text x={x} y={y} fill="#a9f5dd" fontSize="10">{text==="Awaiting next bar"?"Awaiting":text}</text>:<b>{text}</b>;
 }
-const Chart=memo(function Chart({data,live,expanded,onExpand,highlight}:{data?:ChartData;live:boolean;expanded:boolean;onExpand:()=>void;highlight?:Highlight}){
+const Chart=memo(function Chart({data,live,expanded,onExpand,highlight,positions,currency}:{data?:ChartData;live:boolean;expanded:boolean;onExpand:()=>void;highlight?:Highlight;positions?:Row[]|null;currency?:string}){
  const [count,setCount]=useState(70),[offset,setOffset]=useState(0),[hover,setHover]=useState<{x:number;y:number}|null>(null);
- const [kind,setKind]=useState("Candles"),[overlay,setOverlay]=useState(true),[quotes,setQuotes]=useState(false),[zone,setZone]=useState("UTC"),[auto,setAuto]=useState(true);
+ const [kind,setKind]=useState("Candles"),[overlay,setOverlay]=useState(true),[quotes,setQuotes]=useState(false),[showPositions,setShowPositions]=useState(true),[zone,setZone]=useState("UTC"),[auto,setAuto]=useState(true);
  const svg=useRef<SVGSVGElement>(null), drag=useRef<{x:number;offset:number}|null>(null);
  const lastBar=useRef<number|undefined>(undefined);
  useEffect(()=>{
@@ -273,6 +274,19 @@ const Chart=memo(function Chart({data,live,expanded,onExpand,highlight}:{data?:C
  const price=data?.price_basis==="last"?data.tick?.last:data?.price_basis==="bid"?data.tick?.bid:data?.forming_bar?.close;
  const digits=data?.digits??2;
  const timer=!!(live&&data?.expected_bar_close_time_msc);
+ const positionLevels=(showPositions&&data&&bars.length?positions||[]:[]).flatMap((p,i)=>{
+  if(p.symbol!==data?.symbol)return [];
+  const side=typeof p.side==="string"?p.side:p.type===0?"BUY":p.type===1?"SELL":"POSITION";
+  const entry=typeof p.price_open==="number"?p.price_open:NaN;
+  const profit=typeof p.profit==="number"?p.profit:null;
+  const name=side+" "+(typeof p.volume==="number"?p.volume+" lot":"");
+  return ([{kind:"ENTRY",value:entry,color:"#72b7ff",label:name+(profit!=null?" · "+(profit>0?"+":"")+fmt(profit)+" "+(currency||""):"")},
+   {kind:"SL",value:p.sl,color:"#ef7182",label:name+" SL"},
+   {kind:"TP",value:p.tp,color:"#46cba3",label:name+" TP"}])
+   .filter((l):l is typeof l & {value:number}=>typeof l.value==="number"&&Number.isFinite(l.value)&&l.value>0)
+   .map(l=>({...l,key:String(p.ticket??i)+l.kind}));
+ });
+ const outside=positionLevels.filter(l=>l.value<lo-pad||l.value>hi+pad);
  const line=(v:number|null|undefined,color:string,label:string)=>v!=null&&Number.isFinite(v)&&v>=lo-pad&&v<=hi+pad&&
   <g key={label}><line x1={L} x2={P} y1={y(v)} y2={y(v)} stroke={color} strokeDasharray="5 3"/><rect x={P} y={y(v)-9} width={R} height={18} fill={color}/><text x={P+4} y={y(v)+4} fill="#081018" fontSize="11">{fmt(v,digits)}</text></g>;
  return <div className="qt-chart">
@@ -283,6 +297,7 @@ const Chart=memo(function Chart({data,live,expanded,onExpand,highlight}:{data?:C
    <button onClick={reset}>Fit / Reset</button>
    <label><input type="checkbox" checked={overlay} onChange={e=>setOverlay(e.target.checked)}/> Signals</label>
    <label><input type="checkbox" checked={quotes} onChange={e=>setQuotes(e.target.checked)}/> Bid/Ask</label>
+   <label><input type="checkbox" checked={showPositions} onChange={e=>setShowPositions(e.target.checked)}/> Positions</label>
    <label><input type="checkbox" checked={auto} onChange={e=>{setAuto(e.target.checked);if(e.target.checked)setOffset(0);}}/> Auto-scroll</label>
    <select aria-label="Time axis" disabled={data?.time_basis!=="verified"} value={zone} onChange={e=>setZone(e.target.value)}><option value="UTC">{data?.time_basis==="verified"?"UTC":"Epoch display"}</option><option value="Asia/Ho_Chi_Minh">Vietnam</option></select>
    <button onClick={onExpand}>{expanded?"Collapse":"Expand"}</button>
@@ -315,9 +330,18 @@ const Chart=memo(function Chart({data,live,expanded,onExpand,highlight}:{data?:C
    {price!=null&&price>=lo-pad&&price<=hi+pad&&timer&&<g>
     <rect x={P} y={Math.min(H-B-17,y(price)+9)} width={R} height={16} fill="#17463d"/>
     <CountdownText data={data} svg x={P+4} y={Math.min(H-B-5,y(price)+21)}/></g>}{quotes&&line(data?.tick?.bid,"#6bbaff","bid")}{quotes&&line(data?.tick?.ask,"#efb768","ask")}
+   {positionLevels.filter(l=>l.value>=lo-pad&&l.value<=hi+pad).map(l=>{
+    const py=y(l.value),label=l.label.trim()+" · "+fmt(l.value,digits);
+    const width=Math.min(P-L-8,Math.max(100,label.length*8+14));
+    const ly=Math.max(T+10,Math.min(H-B-10,py));
+    return <g key={l.key} pointerEvents="none"><line x1={L} x2={P} y1={py} y2={py} stroke={l.color} strokeWidth="2" strokeDasharray={l.kind==="ENTRY"?"8 3":"4 4"}/>
+     <rect x={L+3} y={ly-10} width={width} height={20} rx="3" fill="#101a26" stroke={l.color}/>
+     <text x={L+8} y={ly+4} fill={l.color} fontSize="12" fontWeight="600">{label}</text><title>{label}</title></g>;
+   })}
    {[0,Math.floor(bars.length/2),bars.length-1].map((i,k)=>bars[i]&&<text key={k} x={x(i)} y={H-5} textAnchor={k===0?"start":k===2?"end":"middle"} className="qt-axis">{timeText(bars[i].time,data?.time_basis==="verified"?zone:"UTC")}</text>)}
    {hover&&selected&&<g><line x1={x(index)} x2={x(index)} y1={T} y2={H-B} stroke="#8799ad" strokeDasharray="3 3"/><line x1={L} x2={P} y1={Math.max(T,Math.min(H-B,hover.y))} y2={Math.max(T,Math.min(H-B,hover.y))} stroke="#8799ad" strokeDasharray="3 3"/></g>}
   </svg>}
+  {!!outside.length&&<div className="qt-position-outside">{outside.map(l=><span key={l.key} style={{color:l.color}}>{l.value>hi+pad?"↑":"↓"} {l.label} · {fmt(l.value,digits)} · ngoài khung</span>)}</div>}
   <div className="qt-chart-foot"><span>{selected?"O "+fmt(selected.open,digits)+" H "+fmt(selected.high,digits)+" L "+fmt(selected.low,digits)+" C "+fmt(selected.close,digits)+" · Tick vol "+selected.tick_volume:"Price "+fmt(price,digits)}</span><CountdownText data={live?data:undefined}/></div>
  </div>;
 });
@@ -411,8 +435,25 @@ function DataTable({rows,columns}:{rows:Row[]|null|undefined;columns:string[]}){
  <tbody>{rows.slice(0,100).map((r,i)=><tr key={String(r.ticket??r.id??i)}>{columns.map(c=><td key={c}>{r[c]==null?"—":String(r[c])}</td>)}</tr>)}</tbody></table></div>;
 }
 
+function RealPositions({panel,current}:{panel?:Panel;current:boolean}){
+ const ready=current&&panel?.portfolio_state==="READY"&&panel.positions_data!=null;
+ const positions=ready?panel.positions_data!:[];
+ return <section className="qt-real-positions" aria-label="Real account positions">
+  <div className="qt-real-positions-head"><strong>Vị thế đang mở · Positions</strong>
+   <span>{ready?positions.length+" vị thế":"Chưa có dữ liệu"} · Chỉ đọc</span></div>
+  {!ready?<p className="qt-muted">Đang chờ dữ liệu tài khoản MT5 đã xác minh.</p>:
+   !positions.length?<p className="qt-muted">Không có vị thế đang mở trên tài khoản này.</p>:
+   <div className="qt-real-position-list">{positions.map((p,i)=><div className="qt-real-position" key={String(p.ticket??i)}>
+    <div><b>{String(p.symbol??"—")}</b> <span>{String(p.side??"—")} · {String(p.volume??"—")} lot</span></div>
+    <div>Giá mở <b>{String(p.price_open??"—")}</b> · Giá hiện tại <b>{String(p.price_current??"—")}</b></div>
+    <div>P&amp;L <b className={typeof p.profit==="number"&&p.profit<0?"negative":"positive"}>{typeof p.profit==="number"?fmt(p.profit,2):"—"} {panel?.currency||""}</b></div>
+   </div>)}</div>}
+ </section>;
+}
+
 function WorkspaceTabs({slot,panel,chart}:{slot:Slot;panel?:Panel;chart?:ChartData}){
- const tabs=["Positions","Pending Orders","History","Signals","Journal","Risk & Settings"];
+ const real=panel?.account_mode==="REAL_READ_ONLY";
+ const tabs=real?["Positions","Pending Orders"]:["Positions","Pending Orders","History","Signals","Journal","Risk & Settings"];
  const [tab,setTab]=useState("Positions"),[filter,setFilter]=useState("All instruments"),[scope,setScope]=useState("Account"),[journal,setJournal]=useState<Row[]|null>(null);
  useEffect(()=>{
   if(tab!=="Journal")return;
@@ -439,7 +480,7 @@ function WorkspaceTabs({slot,panel,chart}:{slot:Slot;panel?:Panel;chart?:ChartDa
  return <div className="qt-workspace">
   <div className="qt-tabs">{tabs.map(t=><button key={t} className={t===tab?"active":""} onClick={()=>setTab(t)}>{t}</button>)}</div>
   <div className="qt-tabbody">
-   {tab==="Positions"&&<DataTable rows={panel?.positions_data} columns={["ticket","symbol","side","volume","price_open","price_current","sl","tp","profit","time_utc"]}/>}
+   {tab==="Positions"&&<DataTable rows={panel?.positions_data} columns={["ticket","symbol","side","volume","price_open","price_current","sl","tp","profit","swap","time_utc"]}/>}
    {tab==="Pending Orders"&&<DataTable rows={panel?.orders_data} columns={["ticket","symbol","side","volume_current","price_open","sl","tp","time_utc"]}/>}
    {tab==="History"&&<><label className="qt-filter">History · 30 days <select aria-label="History scope" value={scope} onChange={e=>setScope(e.target.value)}><option>Account</option><option>Strategy Only</option></select> <select value={filter} onChange={e=>setFilter(e.target.value)}><option>All instruments</option><option>Selected instrument</option></select></label>
     {historyError&&<p className="qt-muted">{historyError}</p>}
@@ -485,9 +526,10 @@ function Terminal({slot,panel,chart,health,insight,pending,expanded,onExpand,onS
  const live=!!(matching&&chart?.market_state==="LIVE"&&health?.connected&&health.tick_fresh&&panel?.connected&&
   freshFeed(chart?.tick?.source_time_msc,health.server,health.perf,performanceNow(),chart!.max_tick_age_sec));
  const loading=pending!=null;
- const accountCurrent=!!panel?.connected&&panel.stream_epoch===health?.stream_epoch&&panel.stream_id===health?.stream_id;
+ const accountCurrent=!!panel?.connected&&panel.stream_epoch===health?.stream_epoch&&panel.stream_id===health?.stream_id&&panel.generation===health?.generation;
  const a=accountCurrent?panel?.account_details:undefined;
  const visibleChart=matching&&panel?.connected?chart:undefined;
+ const chartBarTimes=useMemo(()=>visibleChart?new Set(visibleChart.closed_bars.map(b=>b.time)):undefined,[visibleChart?.closed_bars]);
  const visibleInsight=insight&&insight.stream_id===panel?.stream_id&&insight.stream_epoch===panel?.stream_epoch&&
   insight.generation===panel?.generation?insight:undefined;
  const [highlight,setHighlight]=useState<Highlight|undefined>();
@@ -516,17 +558,22 @@ function Terminal({slot,panel,chart,health,insight,pending,expanded,onExpand,onS
    <span>Bid <b>{fmt(visibleChart?.tick?.bid,digits)}</b></span><span>Ask <b>{fmt(visibleChart?.tick?.ask,digits)}</b></span>
    <span>Spread <b>{visibleChart?.point&&visibleChart.tick?.bid!=null&&visibleChart.tick.ask!=null?fmt((visibleChart.tick.ask-visibleChart.tick.bid)/visibleChart.point,1):"—"} pts</b></span>
   </div></div>
-  <SignalCard slot={slot} data={visibleInsight} onHighlight={setHighlight}/>
+  <SignalCard slot={slot} data={visibleInsight} digits={visibleChart?.symbol===visibleInsight?.symbol&&visibleChart?.timeframe===visibleInsight?.timeframe?visibleChart?.digits:undefined}
+   chartBarTimes={visibleChart?.symbol===visibleInsight?.symbol&&visibleChart?.timeframe===visibleInsight?.timeframe?chartBarTimes:undefined}
+   onHighlight={h=>{setHighlight(h);document.getElementById("qt-chart-"+slot)?.scrollIntoView({behavior:"smooth",block:"center"});}}/>
   {loading?<div className="qt-empty">Loading verified selection…</div>:
-   <>{visibleChart&&!matching&&<p className="qt-muted">Cached chart · {visibleChart.symbol} {visibleChart.timeframe}</p>}<Chart data={visibleChart} live={live} expanded={expanded} onExpand={expand} highlight={highlight}/></>}
+   <>{visibleChart&&!matching&&<p className="qt-muted">Cached chart · {visibleChart.symbol} {visibleChart.timeframe}</p>}<div id={"qt-chart-"+slot}><Chart data={visibleChart} live={live} expanded={expanded} onExpand={expand} highlight={highlight}
+    positions={accountCurrent&&(!real||panel?.portfolio_state==="READY")?panel?.positions_data:undefined} currency={panel?.currency}/></div></>}
   <FeedMetrics chart={visibleChart} health={health}/>
-  {!real&&<><div className="qt-account">{[["Balance",a?.balance],["Equity",a?.equity],["Floating P&L",a?.profit],["Margin",a?.margin],
-   ["Free margin",a?.margin_free],["Margin level",a?.margin_level],["Drawdown",accountCurrent?panel?.drawdown_pct:undefined],["Leverage",a?.leverage]].map(([label,value])=>
+  {real&&<RealPositions panel={panel} current={accountCurrent}/>}
+  <><div className="qt-account">{[["Balance",a?.balance],["Equity",a?.equity],["Floating P&L",a?.profit],["Margin",a?.margin],
+   ["Free margin",a?.margin_free],["Margin level",a?.margin_level],...(!real?[["Drawdown",accountCurrent?panel?.drawdown_pct:undefined]]:[]),["Leverage",a?.leverage]].map(([label,value])=>
     <div key={String(label)}><small>{String(label)}</small><b>{fmt(value,label==="Leverage"?0:2)}{label==="Drawdown"||label==="Margin level"?"%":""}</b></div>)}
-   <div><small>Currency</small><b>{accountCurrent?panel?.currency:"—"}</b></div>
+   <div><small>Currency</small><b>{accountCurrent?(panel?.currency||a?.currency as string||"—"):"—"}</b></div>
   </div>
-  <WorkspaceTabs slot={slot} panel={accountCurrent?panel:undefined} chart={visibleChart}/></>}
-  {real&&<p className="qt-muted">Market data and strategy analysis only. Account, orders and execution are unavailable.</p>}
+  {real&&<p className="qt-muted">Account and positions · Read only · Trading disabled
+   {panel?.portfolio_state==="READY"&&accountCurrent?" · Updated "+new Date((panel.portfolio_updated_at||0)*1000).toLocaleTimeString():" · Broker account data unavailable"}</p>}
+  <WorkspaceTabs key={real?"real":"demo"} slot={slot} panel={accountCurrent?panel:undefined} chart={visibleChart}/></>
  </section>;
 }
 function performanceNow(){return typeof performance==="undefined"?0:performance.now();}

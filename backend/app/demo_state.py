@@ -114,16 +114,22 @@ def status(slot, *, include_private=False):
               "history", "risk", "reason", "instrument", "trade_ready", "reconciliation_required",
               "account_details", "positions_data", "orders_data", "history_data", "strategy_history_data", "generation", "stream_id", "bar_open_time_msc", "stream_epoch", "connection_state",
               "market_state", "strategy_state", "catalog_state", "diagnostic", "entry_allowed", "bar_open_time_msc", "terminal_process",
-              "broker_server", "masked_login")
+              "broker_server", "masked_login", "portfolio_state", "portfolio_updated_at")
     result = {k: v[k] for k in fields if k in v}
     control = read(slot, "control", {})
     result.update(account_mode=mode,account_verified=bool(connected and (v.get("account_verified") or v.get("demo_verified"))),
                   market_data_verified=bool(connected and (v.get("market_data_verified") or v.get("demo_verified"))),
                   market_connected=connected,execution_mode="READ_ONLY" if mode=="REAL_READ_ONLY" else "DEMO")
     if mode=="REAL_READ_ONLY":
-        for k in ("equity","balance","currency","drawdown_pct","floating_pnl","positions","account_details",
-                  "positions_data","orders_data","history","history_data","strategy_history_data","risk","instrument"):
+        portfolio_age=now-_number(v.get("portfolio_updated_at"))
+        portfolio_ready=(connected and v.get("portfolio_state")=="READY" and 0<=portfolio_age<=10)
+        if not portfolio_ready:
+            for k in ("equity","balance","currency","floating_pnl","positions","account_details",
+                      "positions_data","orders_data"):
+                result.pop(k,None)
+        for k in ("drawdown_pct","history","history_data","strategy_history_data","risk","instrument"):
             result.pop(k,None)
+        result["portfolio_state"]="READY" if portfolio_ready else "UNAVAILABLE"
         result.update(armed=False,trade_ready=False,entry_allowed=False,demo_verified=False)
     result.update(slot=slot, connected=connected, state=state, storage_match=match,
                   demo_verified=v.get("demo_verified") is True, tick_fresh=tick_fresh,
