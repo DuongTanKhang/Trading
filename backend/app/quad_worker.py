@@ -70,6 +70,9 @@ def connect_saved_demo(mt,base,w):
     try:w.verify_portable(mt,base)
     except RuntimeError:raise StageError("VERIFY_PORTABLE") from None
     current=mt.account_info()
+    if current is None:raise SavedLoginRequired()
+    if current and current.trade_mode==getattr(mt,"ACCOUNT_TRADE_MODE_REAL",2):
+        raise StageError("VERIFY_DEMO_ACCOUNT",reason="Real session present; log in to the intended demo account in MT5")
     if current and int(current.login)==int(base["login"]) and current.server==base["server"]:
         if current.trade_mode!=mt.ACCOUNT_TRADE_MODE_DEMO:
             raise StageError("VERIFY_DEMO_ACCOUNT",reason="Account identity mismatch or non-demo account")
@@ -313,7 +316,19 @@ def run(slot, base, armed):
                         try:
                             bars = w.bars_from_rates(raw, info)
                             params = validate_params(slot, base.get("params", {}))
-                            signals, events = w.analyze(bars, slot, params)
+                            analysis = w.analyze_with_insight(bars, slot, params)
+                            signals, events = analysis.states, analysis.events
+                            from .signal_insights import build, SignalStore
+                            insight, records = build(analysis,bars,slot=slot,account_key=account_key,
+                                symbol=symbol,timeframe=tf,params=params,seconds=market.TIMEFRAMES[tf],
+                                forming_time=w.utc(forming_time/1000) if forming_time else None,new_bar=new_closed)
+                            if insight:
+                                try:
+                                    write_market("insight",{**insight,"account_key":account_key,"stream_id":stream,
+                                        "stream_epoch":epoch,"generation":generation})
+                                    SignalStore(state.ROOT/"signals.sqlite").save(account_key,slot,symbol,tf,records)
+                                except Exception as exc:
+                                    diag.record(exc)  # Observation storage must not alter strategy targets.
                         except Exception as exc:
                             safe_reasons = ("Invalid closed-bar OHLC", "Invalid closed-bar volume",
                                             "Historical spread exceeds strategy validation limits")
@@ -321,6 +336,10 @@ def run(slot, base, armed):
                             strategy_error = {**diag.record(StageError("STRATEGY_ANALYSIS", kind=type(exc).__name__)),
                                               "reason":reason}
                             bars, signals, events = [], [], []
+                    if strategy_error:
+                        from .signal_insights import unavailable
+                        write_market("insight",{**unavailable(slot,symbol,tf,strategy_error.get("reason","Analysis unavailable")),
+                            "account_key":account_key,"stream_id":stream,"stream_epoch":epoch,"generation":generation})
                     strategy_issue = strategy_error
                     chart = {"slot":slot, "symbol":symbol, "timeframe":tf, "generation":generation,
                         "stream_id":stream, "stream_epoch":epoch, "chart_revision":forming_time or (closed[-1]["time"] if closed else 0),

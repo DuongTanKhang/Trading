@@ -2,7 +2,8 @@
 import time
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
-from .account_manager import AccountStore, FINAL, identity
+from typing import Literal
+from .account_manager import AccountStore, FINAL, identity, profile_key, account_mode, AccountMode
 from .demo_ledger import IntentLedger
 from . import demo_state as state
 from .advanced import IDS
@@ -18,6 +19,7 @@ class Profile(StrictBody):
     terminal_id:str=Field(min_length=1,max_length=80)
     symbol:str=Field(min_length=1,max_length=128)
     timeframe:str=Field(min_length=1,max_length=8)
+    account_mode:Literal["DEMO","REAL_READ_ONLY"]="DEMO"
 class Switch(StrictBody):
     profile_id:str=Field(min_length=1,max_length=80)
     expected_generation:int=Field(ge=0)
@@ -49,13 +51,16 @@ def safe_profile(d,pid):
             if r["phase"]=="LOGIN_REQUIRED":p["connection_state"]="LOGIN_REQUIRED"
             elif r.get("reason")=="SERVER_UNAVAILABLE_OR_WORKER_TIMEOUT":p["connection_state"]="SERVER_UNAVAILABLE"
             elif r.get("reason")=="TARGET_NOT_CONFIGURED_DEMO":p["connection_state"]="NOT_DEMO"
+            elif r.get("reason")=="ACCOUNT_MISMATCH":p["connection_state"]="ACCOUNT_MISMATCH"
     slot=p["assigned_slot"]
     if slot:
         v=state.read(slot,"status",{}) or {}
         raw=d["profiles"][pid]
-        if (v.get("connected") and v.get("demo_verified") and v.get("account_key")==identity(raw["server"],raw["login"])
+        if (v.get("connected") and (v.get("demo_verified") if account_mode(raw)==AccountMode.DEMO else v.get("market_data_verified")) and v.get("account_key")==profile_key(raw)
             and 0<=time.time()-v.get("heartbeat",0)<10):
-            p["connection_state"]="CONNECTED_DEMO"
+            p["connection_state"]="CONNECTED_DEMO" if account_mode(raw)==AccountMode.DEMO else "CONNECTED_MARKET_DATA"
+        elif v.get("reason")=="ACCOUNT_MISMATCH":p["connection_state"]="ACCOUNT_MISMATCH"
+        elif v.get("reason")=="INVESTOR_READ_ONLY_REQUIRED":p["connection_state"]="INVESTOR_READ_ONLY_REQUIRED"
         elif v.get("connection_state")=="AUTH_REQUIRED":p["connection_state"]="LOGIN_REQUIRED"
         elif v.get("connection_state")=="DISCONNECTED":p["connection_state"]="SERVER_UNAVAILABLE"
     return p
@@ -74,6 +79,13 @@ def add_account(body:Profile,request:Request):
         return safe_profile(store().read(),pid)
     except ValueError as e:raise HTTPException(400,str(e)) from None
     except (RuntimeError,OSError):raise HTTPException(409,"Account manager unavailable or busy") from None
+
+@router.post("/api/demo/accounts/{pid}/mark-real-read-only")
+def mark_real_read_only(pid:str,body:Empty,request:Request):
+    native(request)
+    try:return store().mark_real_read_only(pid)
+    except ValueError as e:raise HTTPException(404,str(e)) from None
+    except RuntimeError as e:raise HTTPException(409,str(e)) from None
 
 @router.post("/api/demo/accounts/{pid}/archive")
 def archive_account(pid:str,body:Empty,request:Request):
@@ -100,6 +112,8 @@ def historical(pid:str):
     d=read_store()
     if pid not in d["profiles"]:raise HTTPException(404,"Unknown account")
     p=d["profiles"][pid]
+    if account_mode(p)==AccountMode.REAL_READ_ONLY:
+        return {"label":"Market data only","profile":safe_profile(d,pid),"snapshot":None,"strategy_events":[]}
     ledger=IntentLedger()
     key=identity(p["server"],p["login"])
     snap=ledger.history(key)

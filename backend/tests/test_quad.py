@@ -296,7 +296,7 @@ class QuadTests(unittest.TestCase):
             if blocked[0]:raise RuntimeError("Drawdown limit")
         with patch.dict("sys.modules",{"MetaTrader5":mt}),patch.object(worker.time,"time",side_effect=lambda:clock[0]), \
              patch.object(worker.time,"sleep",side_effect=sleep),patch.object(state,"write",side_effect=capture), \
-             patch.object(w,"analyze",return_value=([0]*80,[])),patch.object(w,"guard",side_effect=guard), \
+             patch.object(w,"analyze_with_insight",wraps=w.analyze_with_insight),patch.object(w,"guard",side_effect=guard), \
              patch.object(w,"instrument_settings",return_value={"fill_supported":True,"volume_valid":True,"stops_valid":True}), \
              patch.object(w,"attempt_open",side_effect=AssertionError("No entry expected")) as attempt:
             with self.assertRaises(KeyboardInterrupt):worker.run(self.slot,cfg,True)
@@ -340,7 +340,7 @@ class QuadTests(unittest.TestCase):
                 v=state.read(self.slot,"status")
                 q.request_selection(self.slot,"XAUUSDm","M15",0,v["account_key"],v["stream_id"])
             if step[0]==4:raise KeyboardInterrupt
-        with patch.dict("sys.modules",{"MetaTrader5":mt}),patch.object(w,"analyze",return_value=([0]*80,[])) as analyze, \
+        with patch.dict("sys.modules",{"MetaTrader5":mt}),patch.object(w,"analyze_with_insight",wraps=w.analyze_with_insight) as analyze, \
              patch.object(state,"write",side_effect=capture),patch.object(worker.time,"sleep",side_effect=sleep):
             with self.assertRaises(KeyboardInterrupt):worker.run(self.slot,cfg,False)
         self.assertEqual(analyze.call_count,2)
@@ -355,3 +355,12 @@ class QuadTests(unittest.TestCase):
 
 
 if __name__=="__main__":unittest.main()
+
+class BrokerCategoryTests(unittest.TestCase):
+    def test_etfs_are_not_forex_or_crypto(self):
+        from app import quad_market as q
+        self.assertEqual(q.category(symbol("BTC","Nasdaq"+chr(92)+"ETF"+chr(92)+"BTC","USD","USD")),"Stocks")
+        self.assertEqual(q.category(symbol("ETH","Nasdaq"+chr(92)+"ETF"+chr(92)+"ETH","USD","USD")),"Stocks")
+        self.assertEqual(q.category(symbol("BTCUSD","Broker"+chr(92)+"Crypto"+chr(92)+"BTCUSD","BTC","USD")),"Crypto")
+        self.assertEqual(q.category(symbol("US30","Indexes"+chr(92)+"US30","USD","USD")),"Indices")
+        self.assertEqual(q.category(symbol("ABC","Unknown"+chr(92)+"ABC","USD","USD")),"Other")

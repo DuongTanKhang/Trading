@@ -71,6 +71,11 @@ def port_used(port):
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
+def worker_module(mode):
+    if mode=="DEMO":return "app.demo_worker"
+    if mode=="REAL_READ_ONLY":return "app.real_market_worker"
+    raise ValueError("Unsupported account mode")
+
 def validate_config(root):
     sys.path.insert(0, str(root / "backend"))
     from app.demo_worker import verify_config
@@ -78,9 +83,11 @@ def validate_config(root):
     if not isinstance(cfg, dict):
         raise RuntimeError("Missing or invalid MT5 configuration")
     try:
-        from app.account_manager import AccountStore, terminal_path, identity
+        from app.account_manager import AccountStore, terminal_path, identity, account_mode
         store=AccountStore(root/"backend"/"data"/"demo")
         rows = [verify_config(store.config(s,cfg[s])[0] if store.path.exists() else cfg[s]) for s in SLOTS]
+        if store.path.exists():
+            for slot in SLOTS:worker_module(account_mode(store.profile_for(slot)[0]).value)
         paths = [Path(c["terminal_path"]).resolve() for c in rows]
         if any(p.name.lower() != "terminal64.exe" or not p.is_file() for p in paths):
             raise ValueError()
@@ -242,7 +249,10 @@ class Supervisor:
         if role == "web":
             return [self.node, self.next, "start" if self.web_mode == "production" else "dev",
                     "--hostname", "127.0.0.1", "--port", "3100"], self.root / "frontend"
-        argv=[self.python, "-m", "app.demo_worker", "--slot", role, "--config", self.root / "mt5" / "demo.config.json",
+        from app.account_manager import AccountStore, account_mode
+        store=AccountStore(self.state)
+        mode=account_mode(store.profile_for(role,candidate)[0]).value if store.path.exists() else "DEMO"
+        argv=[self.python, "-m", worker_module(mode), "--slot", role, "--config", self.root / "mt5" / "demo.config.json",
               "--profile-store", self.state]
         if candidate:argv += ["--candidate-request",candidate]
         return argv, self.root / "backend"

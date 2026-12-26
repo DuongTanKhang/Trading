@@ -88,7 +88,11 @@ def status(slot, *, include_private=False):
     tick_age = now - _number(v.get("tick_epoch")) if v.get("tick_epoch") is not None else None
     tick_limit = min(30, max(1, _number(v.get("tick_max_age_sec"), 10)))
     tick_fresh = tick_age is not None and 0 <= tick_age <= tick_limit
-    connected = bool(v.get("connected") and fresh and match and v.get("demo_verified") is True)
+    mode=v.get("account_mode","DEMO")
+    verified=(v.get("demo_verified") is True if mode=="DEMO" else
+              mode=="REAL_READ_ONLY" and v.get("account_verified") is True and
+              v.get("market_data_verified") is True and v.get("market_connected") is True)
+    connected = bool(v.get("connected") and fresh and match and verified)
     if not v:
         state = "WAITING_FOR_WORKER"
     elif not match:
@@ -109,15 +113,24 @@ def status(slot, *, include_private=False):
               "candles", "events", "target", "positions", "floating_pnl", "last_bar",
               "history", "risk", "reason", "instrument", "trade_ready", "reconciliation_required",
               "account_details", "positions_data", "orders_data", "history_data", "strategy_history_data", "generation", "stream_id", "bar_open_time_msc", "stream_epoch", "connection_state",
-              "market_state", "strategy_state", "catalog_state", "diagnostic", "entry_allowed", "bar_open_time_msc", "terminal_process")
+              "market_state", "strategy_state", "catalog_state", "diagnostic", "entry_allowed", "bar_open_time_msc", "terminal_process",
+              "broker_server", "masked_login")
     result = {k: v[k] for k in fields if k in v}
     control = read(slot, "control", {})
+    result.update(account_mode=mode,account_verified=bool(connected and (v.get("account_verified") or v.get("demo_verified"))),
+                  market_data_verified=bool(connected and (v.get("market_data_verified") or v.get("demo_verified"))),
+                  market_connected=connected,execution_mode="READ_ONLY" if mode=="REAL_READ_ONLY" else "DEMO")
+    if mode=="REAL_READ_ONLY":
+        for k in ("equity","balance","currency","drawdown_pct","floating_pnl","positions","account_details",
+                  "positions_data","orders_data","history","history_data","strategy_history_data","risk","instrument"):
+            result.pop(k,None)
+        result.update(armed=False,trade_ready=False,entry_allowed=False,demo_verified=False)
     result.update(slot=slot, connected=connected, state=state, storage_match=match,
                   demo_verified=v.get("demo_verified") is True, tick_fresh=tick_fresh,
                   tick_age_sec=round(tick_age, 2) if tick_age is not None else None,
                   heartbeat_age_sec=round(age, 2) if v else None,
                   runtime_mode=v.get("runtime_mode", "UNKNOWN") if match else "UNKNOWN",
-                  requested=bool(isinstance(control, dict) and control.get("enabled", False)))
+                  requested=bool(mode=="DEMO" and isinstance(control, dict) and control.get("enabled", False)))
     if include_private:
         result["_account_key"] = v.get("account_key")
         result["_login_key"] = v.get("login_key")

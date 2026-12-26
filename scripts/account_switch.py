@@ -5,7 +5,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from app.account_manager import AccountStore, FINAL, identity, terminal_path
+from app.account_manager import AccountStore, FINAL, identity, terminal_path, account_mode, AccountMode, profile_key
 from app.demo_ledger import IntentLedger
 from app import demo_state as state
 from app.process_lock import same_process, terminal_process_running
@@ -86,8 +86,7 @@ class SwitchController:
                 self.fail(slot,r,job,"REJECTED"); return
             d = self.store.read()
             p = d["profiles"][r["profile_id"]]
-            ledger = IntentLedger(self.sup.state/"intents.sqlite")
-            if ledger.outstanding(slot, identity(p["server"],p["login"])):
+            if account_mode(p)==AccountMode.DEMO and IntentLedger(self.sup.state/"intents.sqlite").outstanding(slot, identity(p["server"],p["login"])):
                 self.fail(slot,r,job,"REJECTED"); return
             state.command(slot, False)
             self.phase(slot,r,"VALIDATING_OLD_ACCOUNT",job)
@@ -105,19 +104,37 @@ class SwitchController:
             self.phase(slot,r,"STOPPING_WORKER",job)
         elif phase == "STOPPING_WORKER":
             if self.released(slot):
-                self.phase(slot,r,"CONNECTING_NEW_DEMO",job)
+                p=self.store.read()["profiles"][r["profile_id"]]
+                phase="CONNECTING_NEW_DEMO" if account_mode(p)==AccountMode.DEMO else "CONNECTING_NEW_PROFILE"
+                self.phase(slot,r,phase,job)
                 self.sup.spawn(slot, candidate=rid)
             elif age>30: self.fail(slot,r,job,"REJECTED")
-        elif phase == "CONNECTING_NEW_DEMO":
+        elif phase in ("CONNECTING_NEW_DEMO","CONNECTING_NEW_PROFILE"):
             v = state.read(slot,"status",{}) or {}
             if v.get("switch_request_id")==rid:
+                d=self.store.read()
+                target=d["profiles"][r["profile_id"]]
+                old=d["profiles"][r["old_profile_id"]]
+                same_terminal=(account_mode(target)==AccountMode.REAL_READ_ONLY
+                               and target["terminal_id"]==old["terminal_id"])
+                # The old worker has already verified and released this terminal.
+                # Allow the operator to log in to the target in MT5 during the handoff.
+                if same_terminal and (v.get("connection_state")=="ACCOUNT_MISMATCH" or
+                    v.get("reason")=="EXPECTED_REAL_ACCOUNT"):
+                    if age<=90:return
                 if v.get("connection_state")=="AUTH_REQUIRED":
                     self.fail(slot,r,job,"LOGIN_REQUIRED","LOGIN_REQUIRED_OR_SERVER_UNAVAILABLE"); return
                 if v.get("connection_state")=="ACCOUNT_MISMATCH":
-                    self.fail(slot,r,job,"REJECTED","TARGET_NOT_CONFIGURED_DEMO"); return
+                    self.fail(slot,r,job,"REJECTED","ACCOUNT_MISMATCH"); return
+                if v.get("connection_state")=="MARKET_DATA_BLOCKED" and v.get("reason")=="INVESTOR_READ_ONLY_REQUIRED":
+                    self.fail(slot,r,job,"LOGIN_REQUIRED","INVESTOR_READ_ONLY_REQUIRED"); return
+                if v.get("connection_state")=="MARKET_DATA_BLOCKED" and v.get("reason")=="EXPECTED_REAL_ACCOUNT":
+                    self.fail(slot,r,job,"REJECTED","EXPECTED_REAL_ACCOUNT"); return
                 if v.get("connection_state")=="PORTABLE_MISMATCH":
                     self.fail(slot,r,job,"REJECTED","TERMINAL_FOLDER_MISMATCH"); return
-                if v.get("connected") and v.get("demo_verified"):
+                p=self.store.read()["profiles"][r["profile_id"]]
+                verified=v.get("demo_verified") if account_mode(p)==AccountMode.DEMO else v.get("market_data_verified")
+                if v.get("connected") and verified:
                     self.phase(slot,r,"VERIFYING",job); return
             p = self.sup.processes.get(slot)
             if not p or p.poll() is not None or age>90: self.fail(slot,r,job,"REJECTED","SERVER_UNAVAILABLE_OR_WORKER_TIMEOUT")
@@ -129,9 +146,13 @@ class SwitchController:
             from app import quad_market as market
             v = state.read(slot,"status",{}) or {}
             c = market.read(slot,"catalog",{}) or {}
+            p=self.store.read()["profiles"][r["profile_id"]]
+            data_ready=(v.get("market_data_verified") is True and v.get("market_connected") is True
+                        if account_mode(p)==AccountMode.REAL_READ_ONLY else
+                        isinstance(v.get("account_details"),dict) and v.get("positions_data") is not None
+                        and v.get("orders_data") is not None)
             if (self.verified(slot,r) and v.get("catalog_state")=="ready"
-                and isinstance(v.get("account_details"),dict) and v.get("positions_data") is not None
-                and v.get("orders_data") is not None and c.get("account_key")==v.get("account_key")
+                and data_ready and c.get("account_key")==v.get("account_key")
                 and c.get("stream_id")==v.get("stream_id") and c.get("stream_epoch")==v.get("stream_epoch")):
                 state.command(slot, False)
                 self.phase(slot,r,"APPLIED",job)
@@ -142,10 +163,13 @@ class SwitchController:
         v=state.read(slot,"status",{}) or {}
         p=self.store.read()["profiles"][r["profile_id"]]
         proc=self.sup.processes.get(slot)
+        demo=account_mode(p)==AccountMode.DEMO
+        verified=(v.get("demo_verified") and v.get("connection_state")=="CONNECTED_DEMO" if demo else
+                  v.get("market_data_verified") and v.get("market_connected") and
+                  v.get("connection_state")=="CONNECTED_MARKET_DATA" and not v.get("armed"))
         return bool(proc and proc.poll() is None and v.get("switch_request_id")==r["request_id"]
             and v.get("storage_id")==state.storage_id() and 0<=time.time()-v.get("heartbeat",0)<10
-            and v.get("connected") and v.get("demo_verified") and v.get("connection_state")=="CONNECTED_DEMO"
-            and v.get("account_key")==identity(p["server"],p["login"]))
+            and v.get("connected") and verified and v.get("account_key")==profile_key(p))
 
     def open_terminals(self):
         d=self.store.read()

@@ -11,7 +11,7 @@ from .process_lock import FileLock
 
 TIMEFRAMES = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800,
               "H1": 3600, "H4": 14400, "D1": None}
-KINDS = ("market", "chart", "catalog", "selection", "selection-ack", "catalog-refresh", "active", "history", "session", "reconnect")
+KINDS = ("market", "chart", "catalog", "selection", "selection-ack", "catalog-refresh", "active", "history", "session", "reconnect", "insight")
 FIAT = set("USD EUR GBP JPY CHF CAD AUD NZD NOK SEK DKK SGD HKD CNY CNH MXN ZAR TRY PLN HUF CZK".split())
 
 
@@ -50,16 +50,22 @@ def write(slot, kind, data, durable=False):
     finally:tmp.unlink(missing_ok=True)
 
 
+CRYPTO_BASES = set("BTC XBT ETH XRP SOL LTC ADA DOGE BCH DOT AVAX BNB USDT USDC XLM TRX ETC EOS".split())
+
 def category(s):
-    base = str(getattr(s, "currency_base", "")).upper()
-    profit = str(getattr(s, "currency_profit", "")).upper()
-    p = str(getattr(s, "path", "")).lower()
-    if base in ("XAU", "XAG", "XPT", "XPD") or any(k in p for k in ("metal", "gold", "silver")):return "Metals"
-    if any(k in p for k in ("index", "indices", "indexcash")):return "Indices"
-    if any(k in p for k in ("energy", "oil", "gas", "crude")):return "Energies"
-    if any(k in p for k in ("crypto", "bitcoin", "digital")):return "Crypto"
-    if any(k in p for k in ("stock", "share", "equity")):return "Stocks"
-    if any(k in p for k in ("forex", "fx", "currency")) or base in FIAT and profit in FIAT:return "Forex"
+    """Use broker metadata. Tickers and descriptions alone do not establish asset class."""
+    base = str(getattr(s, "currency_base", "") or "").upper()
+    profit = str(getattr(s, "currency_profit", "") or "").upper()
+    parts = str(getattr(s, "path", "") or "").replace("/", chr(92)).casefold().split(chr(92))
+    if parts and parts[-1] == str(getattr(s, "name", "") or "").casefold():
+        parts = parts[:-1]
+    path = " ".join(parts)
+    if any(x in path for x in ("etf", "stock", "share", "equity")):return "Stocks"
+    if any(x in path for x in ("crypto", "bitcoin", "digital asset", "cryptocurrency")) or base in CRYPTO_BASES:return "Crypto"
+    if base in ("XAU", "XAG", "XPT", "XPD") or any(x in path for x in ("metal", "gold", "silver")):return "Metals"
+    if any(x in path for x in ("index", "indices")):return "Indices"
+    if any(x in path for x in ("energy", "oil", "crude", "natural gas")):return "Energies"
+    if any(x in path for x in ("forex", "fx", "currency")) or base in FIAT and profit in FIAT and base != profit:return "Forex"
     return "Other"
 
 

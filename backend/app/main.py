@@ -98,7 +98,7 @@ def demo_control_enabled():
 def demo_runtime():
     return {"runtime_mode":"WINDOWS_MT5_DEMO" if demo_control_enabled() else "RESEARCH_ONLY",
             "storage_id":demo_state.storage_id(),"demo_control_enabled":demo_control_enabled(),
-            "real_account_enabled":False}
+            "real_account_enabled":False,"real_market_data_enabled":demo_control_enabled(),"real_execution_enabled":False}
 
 @app.get("/api/runtime/launcher-status")
 def launcher_status():
@@ -141,7 +141,7 @@ def demo_status():
     synced=aligned(views)
     ready=[demo_control_enabled() and can_start(v) for v in views]
     panels=[{**{k:x for k,x in v.items() if k not in ("_account_key","_login_key","_configured_key")},"start_ready":r} for v,r in zip(views,ready)]
-    return {"mode":"DEMO_ONLY","server_time":time.time(),"panels":panels,"synchronized":synced,
+    return {"mode":"DEMO_AND_MARKET_DATA","server_time":time.time(),"panels":panels,"synchronized":synced,
             "start_all_ready":all(ready) and synced and independent(views)}
 
 def independent(views):
@@ -165,7 +165,7 @@ def valid_market(v):
         return False
 
 def can_start(v):
-    return bool(v.get("connected") and v.get("storage_match") and v.get("demo_verified")
+    return bool(v.get("account_mode","DEMO")=="DEMO" and v.get("connected") and v.get("storage_match") and v.get("demo_verified")
                 and v.get("source")=="mt5_demo" and v.get("runtime_mode")=="WINDOWS_MT5_DEMO"
                 and v.get("connection_state")=="CONNECTED_DEMO" and v.get("market_state")=="LIVE"
                 and isinstance(v.get("stream_epoch"),int) and v["stream_epoch"]>0 and v.get("stream_id")
@@ -189,26 +189,26 @@ def local_mutation(request):
 
 
 def scoped_selection(slot):
-    from .account_manager import AccountStore, identity
+    from .account_manager import AccountStore, profile_key
     store=AccountStore()
     selection=qm.selection(slot)
     if store.path.exists():
         d=store.read();p=d["profiles"][d["assignments"][slot]]
-        key=identity(p["server"],p["login"])
+        key=profile_key(p)
         req=qm.read(slot,"selection",{}) or {}
         if req and req.get("account_key")!=key:
             return {"generation":selection["generation"],"state":"default","request_id":None}
     return selection
 
 def selection_stable(slot, generation=None):
-    from .account_manager import AccountStore, identity
+    from .account_manager import AccountStore, profile_key
     store=AccountStore()
     if store.path.exists() and store.pending(slot):return False
     selection=scoped_selection(slot)
     active=qm.read(slot,"active",{}) or {}
     if store.path.exists():
         d=store.read();p=d["profiles"][d["assignments"][slot]]
-        if active.get("account_key")!=identity(p["server"],p["login"]):active={}
+        if active.get("account_key")!=profile_key(p):active={}
     return selection["state"]!="pending" and (not active or active.get("generation")==generation)
 
 
@@ -226,6 +226,10 @@ def control(slot:str,body:Control,request:Request):
                 guard=__import__("app.process_lock",fromlist=["FileLock"]).FileLock(store.root/"accounts.guard")
                 if not guard.acquire():raise HTTPException(409,"Account manager busy")
                 locks.append(guard)
+                from .account_manager import account_mode, AccountMode
+                d=store.read()
+                if any(account_mode(d["profiles"][d["assignments"][s]])!=AccountMode.DEMO for s in slots):
+                    raise HTTPException(403,"Market-data profiles are read-only")
                 if any(store.pending(s) for s in slots):raise HTTPException(409,"Account switch pending")
             if not demo_control_enabled():raise HTTPException(403,"MT5 demo requires native Windows runtime")
             from .process_lock import FileLock
@@ -257,6 +261,7 @@ def demo_journal(slot:str):
     store=AccountStore()
     if store.path.exists():
         d=store.read();p=d["profiles"][d["assignments"][slot]]
+        if p.get("account_mode","DEMO")!="DEMO":return []
         return IntentLedger().events(identity(p["server"],p["login"]),slot)
     return demo_state.read(slot,"journal",[]) or []
 
@@ -306,6 +311,8 @@ def demo_intents(slot:str,limit:int=100):
     if store.path.exists():
         d=store.read();p=d["profiles"][d["assignments"][slot]]
         key=identity(p["server"],p["login"])
+    if store.path.exists() and p.get("account_mode","DEMO")!="DEMO":
+        raise HTTPException(403,"Market-data profiles have no execution ledger")
     return IntentLedger().rows(slot,limit,key)
 
 
@@ -360,6 +367,9 @@ def catalog_view(slot):
               and view.get("stream_id") and view.get("_account_key") and
               data.get("account_key")==view["_account_key"] and data.get("stream_id")==view.get("stream_id")
               and data.get("stream_epoch")==view.get("stream_epoch"))
+    if live and view.get("account_mode")=="REAL_READ_ONLY":
+        live=bool(view.get("market_data_verified") and view.get("market_connected")
+                  and 0<=time.time()-data.get("updated_at",0)<=900)
     if live:return data,view,"ready"
     connection=view.get("connection_state")
     if not view.get("connected"):
@@ -464,7 +474,10 @@ def set_selection(slot:str,body:Selection,request:Request):
     data,view=verified_catalog(slot)
     if not any(x["symbol"]==body.symbol for x in data["symbols"]):
         raise HTTPException(404,"Symbol not in broker catalog")
-    if view.get("positions_data")!=[] or view.get("orders_data")!=[] or view.get("reconciliation_required") is not False:
+    if view.get("account_mode")=="REAL_READ_ONLY":
+        if not (view.get("market_data_verified") and view.get("market_connected")):
+            raise HTTPException(409,"Verified market-data session required")
+    elif view.get("positions_data")!=[] or view.get("orders_data")!=[] or view.get("reconciliation_required") is not False:
         raise HTTPException(409,"Positions, orders or reconciliation prevent switching")
     try:return qm.request_selection(slot,body.symbol,body.timeframe,body.expected_generation,view.get("_account_key"),view.get("stream_id"))
     except (RuntimeError,OSError):raise HTTPException(409,"Selection changed or busy; refresh and retry") from None
@@ -474,6 +487,7 @@ def public_snapshot(slot, message, view):
     if not message or not view.get("connected") or message.get("stream_id")!=view.get("stream_id") or \
        message.get("stream_epoch")!=view.get("stream_epoch") or message.get("generation")!=view.get("generation"):
         return None
+    if not selection_stable(slot,message.get("generation")):return None
     message=dict(message)
     tick=message.get("tick") or {}
     source=tick.get("source_time_msc")
@@ -541,6 +555,12 @@ async def demo_stream(request:Request):
                                   "tick_fresh":view.get("tick_fresh"),"selection":selection})
                     panel={k:v for k,v in view.items() if k not in ("_account_key","_login_key","_configured_key",
                            "candles","events","history","history_data","strategy_history_data")}
+                    from .signal_api import current as current_signal
+                    signal=current_signal(slot)
+                    marker=(slot,"signal_update")
+                    if telemetry.get(marker,False)!=signal:
+                        telemetry[marker]=signal
+                        yield encode({**context,"type":"signal_update","data":signal})
                     panel["start_ready"]=demo_control_enabled() and can_start(view)
                     if telemetry.get(slot)!=panel:
                         telemetry[slot]=panel
@@ -561,9 +581,11 @@ def broker_history_page(slot:str,scope:str=Query("account",pattern="^(account|st
                  cursor:int=Query(0,ge=0)):
     known_slot(slot)
     view=managed_status(slot,include_private=True)
+    if view.get("account_mode","DEMO")!="DEMO":raise HTTPException(403,"Market-data profiles have no broker history")
     data=qm.read(slot,"history",{}) or {}
     if not view.get("connected") or data.get("account_key")!=view.get("_account_key") or data.get("stream_id")!=view.get("stream_id") or data.get("rows") is None:
         raise HTTPException(503,"Broker history unavailable")
+    if view.get("account_mode","DEMO")!="DEMO":raise HTTPException(403,"Market-data profiles have no broker history")
     rows=data["rows"]
     if scope=="strategy":rows=[r for r in rows if r.get("magic")==data.get("strategy_magic")]
     if symbol:rows=[r for r in rows if r.get("symbol")==symbol]
@@ -583,3 +605,6 @@ async def redact_account_validation(request:Request, exc:RequestValidationError)
     if "/accounts" in request.url.path or "/account-switch" in request.url.path:
         return JSONResponse(status_code=422,content={"detail":"Invalid account request fields"})
     return await request_validation_exception_handler(request,exc)
+
+from .signal_api import router as signal_router
+app.include_router(signal_router)

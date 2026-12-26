@@ -1,6 +1,6 @@
 # Quad MT5 Terminal
 
-Mở [Command Center](http://localhost:3100) và chọn **MT5 Demo**. Windows One-click Launcher quản lý API, web và bốn worker độc lập. PostgreSQL chạy trong Docker. Mỗi worker xác minh terminal portable và tài khoản demo riêng. Launcher luôn khởi động worker ở chế độ chỉ đọc.
+Mở [Command Center](http://localhost:3100) và chọn **MT5 Terminals**. Windows One-click Launcher quản lý API, web và bốn worker độc lập. PostgreSQL chạy trong Docker. Mỗi worker xác minh terminal portable và profile DEMO hoặc REAL_READ_ONLY. Launcher luôn khởi động worker ở chế độ chỉ đọc.
 
 ## Danh mục và biểu đồ
 
@@ -36,3 +36,9 @@ SSE tại /api/demo/stream multiplex bốn slot với snapshot, tick, forming_ba
 Log worker nằm trong thư mục launcher logs. Bản ghi chẩn đoán có stage, mã lỗi SDK, loại exception, thời điểm và số lần thử. UI không hiển thị đường dẫn terminal hay định danh tài khoản đầy đủ. Các lỗi catalog, history và strategy có chu kỳ thử lại riêng. Xem [kết quả kiểm thử](TEST_RESULTS.md) để biết phạm vi đã xác minh và phần còn chờ.
 
 Tài liệu API MT5 gồm [copy_rates_from_pos](https://www.mql5.com/en/docs/python_metatrader5/mt5copyratesfrompos_py), [symbols_get](https://www.mql5.com/en/docs/python_metatrader5/mt5symbolsget_py) và [symbol_info_tick](https://www.mql5.com/en/docs/python_metatrader5/mt5symbolinfotick_py).
+
+## Terminal REAL_READ_ONLY
+
+Profile REAL hiển thị **REAL FEED · READ ONLY** và **ANALYSIS ONLY**. Market Watch, nến, tick, chart và Insight dùng dữ liệu của đúng broker. Không có tab số dư, vị thế, lệnh hoặc lịch sử tài khoản. Không có Start Demo Strategy cho slot REAL. Tín hiệu chỉ phục vụ phân tích và không được chuyển thành lệnh demo.
+
+Khi mất kết nối, sai identity hoặc quyền đọc thay đổi, reader ngừng công bố dữ liệu live và xác minh lại với backoff. Feed cũ hiển thị Last known/stale. Timestamp REAL được ghi theo dữ liệu MT5 và chỉ dự đoán countdown khi tick mới và hai nến liên tiếp phù hợp. Cơ sở thời gian broker vẫn cần đối chiếu trên MT5.

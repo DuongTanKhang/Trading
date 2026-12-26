@@ -1,6 +1,6 @@
 # Account Manager trên Windows
 
-Account Manager quản lý profile MT5 Demo cho Wyckoff, SMC, Elliott Wave và Hybrid. Mỗi slot dùng một tài khoản và một thư mục MT5 portable riêng. Có thể lưu nhiều profile, tối đa bốn profile hoạt động cùng lúc.
+Account Manager quản lý profile MT5 Demo và REAL_READ_ONLY cho Wyckoff, SMC, Elliott Wave và Hybrid. Mỗi slot dùng một tài khoản và một thư mục MT5 portable riêng. Có thể lưu nhiều profile, tối đa bốn profile hoạt động cùng lúc.
 
 ## Khởi động và dữ liệu
 
@@ -32,4 +32,22 @@ Risk ledger và giới hạn ngày gắn với identity server/login đã chuẩ
 
 Luồng chuyển gồm REQUESTED, VALIDATING_OLD_ACCOUNT, PAUSING, STOPPING_WORKER, CONNECTING_NEW_DEMO, VERIFYING, RELOADING_MARKET rồi APPLIED. Các kết quả thất bại là REJECTED hoặc LOGIN_REQUIRED. Mỗi yêu cầu có ID và generation riêng. Các thao tác chỉ thực hiện trong Windows native runtime với API loopback. Docker Research không kết nối MT5.
 
-Tài khoản thật bị chặn. Một profile mới chưa có risk profile theo symbol được xác minh sẽ không được phép giao dịch. Việc chuyển profile không bật chiến lược hoặc khôi phục quyền gửi lệnh.
+Giao dịch trên tài khoản thật bị chặn. Profile REAL_READ_ONLY chỉ đọc dữ liệu thị trường. Một profile mới chưa có risk profile theo symbol được xác minh sẽ không được phép giao dịch. Việc chuyển profile không bật chiến lược hoặc khôi phục quyền gửi lệnh.
+
+## Sửa profile REAL đã lưu nhầm thành DEMO
+
+Trong Account Manager, mở **Manage accounts**, chọn profile chưa được gán đang hiện DEMO rồi chọn **Set REAL read-only**. Xác nhận chỉ khi đó là tài khoản REAL. Profile đang được gán cho slot không thể đổi loại. Nếu MT5 của slot đang đăng nhập REAL trong khi Studio vẫn gán DEMO, đăng nhập lại đúng DEMO cũ để Studio xác minh và dừng worker an toàn.
+
+Khi chuyển sang profile REAL dùng cùng terminal, chọn **Switch account** trước. Sau khi Studio dừng worker cũ và hiện hướng dẫn đăng nhập, đăng nhập tài khoản REAL bằng Investor Password trực tiếp trong MT5. Studio chờ tối đa 90 giây để xác minh. Nếu dùng terminal riêng đang rảnh, đăng nhập Investor trước khi chuyển.
+
+## REAL MARKET DATA · READ ONLY
+
+1. Đăng ký một terminal portable riêng trong Windows Launcher bằng **Register MT5**. Không dùng chung thư mục với slot đang hoạt động.
+2. Trong **Account → Add account**, chọn **REAL MARKET DATA**. Nhập ID, server, terminal đã đăng ký, symbol chính xác và timeframe. Không nhập mật khẩu trên website.
+3. Mở terminal đó, đăng nhập bằng **Investor Password** trong MT5. Nếu tài khoản có quyền giao dịch, reader từ chối kết nối. Cờ trade_allowed chỉ là lớp kiểm tra bổ sung, quy trình đăng nhập Investor vẫn cần thực hiện trong MT5.
+4. Chọn profile và **Verify & Connect**. Studio kiểm tra login, server, loại REAL, quyền chỉ đọc và thư mục portable. Nếu không khớp, sửa phiên đăng nhập trực tiếp trong MT5 rồi thử lại. Reader không gọi login.
+5. Market Watch và biểu đồ lấy catalog và nến của đúng terminal. BTCUSD chỉ xuất hiện nếu broker cung cấp đúng mã đó. Insight và BUY/SELL/WAIT là phân tích. **ANALYSIS ONLY** không cấp quyền thực thi.
+
+Profile cũ mặc định DEMO. Chuyển profile tạm dừng điều khiển, xác minh worker cũ, dừng và nhả lock trước khi xác minh worker mới. DEMO cũ phải không có vị thế, lệnh chờ hoặc intent chưa đối chiếu. Với REAL, worker chỉ xác minh phiên thị trường và không đọc vị thế hay lịch sử riêng tư. Việc chuyển profile không đóng hoặc sửa vị thế. Nếu cần chuyển về demo, dùng terminal demo riêng đã đăng nhập đúng tài khoản.
+
+Reader REAL không có login, order_check, order_send hoặc chức năng sửa/đóng lệnh. Start và Start All bị từ chối khi phạm vi chứa profile REAL. Pause All vẫn an toàn. Dữ liệu REAL và DEMO được phân vùng theo profile và phiên; lịch sử tín hiệu REAL nằm trong signals-real.sqlite, tách khỏi ledger demo.

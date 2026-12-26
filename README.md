@@ -3,15 +3,19 @@
 ## Quick Start Windows
 
 1. Cài Python 3.12 x64, Node.js và Docker Desktop. Tạo `.venv`, cài `backend/requirements-windows.txt` và chạy `npm ci` trong `frontend` một lần.
-2. Cài bốn MT5 portable riêng, đăng nhập bốn tài khoản demo và lưu đăng nhập trong MT5.
+2. Cài bốn MT5 portable riêng. Đăng nhập demo hoặc dùng Investor Password cho profile REAL chỉ đọc trong MT5.
 3. Điền `mt5/demo.config.json` và `.env.windows` trên máy. Không đưa mật khẩu MT5 vào file.
 4. Mở Docker Desktop, double-click **Start Trading Studio.cmd**.
 5. Dashboard tự mở. Kiểm tra 4/4 worker ở read-only. Có thể đóng browser hoặc thu nhỏ launcher.
 6. Dùng **Stop Studio** khi ngừng sử dụng. PostgreSQL và các terminal MT5 vẫn chạy.
 
-Xem [hướng dẫn launcher](docs/WINDOWS_LAUNCHER.md) để xử lý lỗi và chạy thủ công. Sau khi khởi động, dùng **Account** cạnh từng terminal để thêm, xác minh hoặc chuyển tài khoản demo. Xem [Account Manager](docs/ACCOUNT_MANAGER.md) để đăng ký MT5 và đăng nhập lần đầu.
+Xem [hướng dẫn launcher](docs/WINDOWS_LAUNCHER.md) để xử lý lỗi và chạy thủ công. Sau khi khởi động, dùng **Account** cạnh từng terminal để thêm, xác minh hoặc chuyển profile demo và market data. Xem [Account Manager](docs/ACCOUNT_MANAGER.md) để đăng ký MT5 và đăng nhập lần đầu.
 
-Command Center gồm bốn biểu đồ Wyckoff, SMC, Elliott Wave và Hybrid. Dự án hỗ trợ nghiên cứu, backtest, walk-forward và MT5 **demo trên Windows**. Không hỗ trợ tài khoản tiền thật. Các chiến lược là mô hình quy tắc định lượng để nghiên cứu, chưa xác nhận lợi nhuận. Không đưa API ra Internet.
+Command Center gồm bốn biểu đồ Wyckoff, SMC, Elliott Wave và Hybrid. Dự án hỗ trợ nghiên cứu, backtest, walk-forward và MT5 trên Windows với DEMO và REAL_READ_ONLY. Tài khoản REAL chỉ cung cấp dữ liệu thị trường. Mọi lệnh thật đều bị chặn. Các chiến lược là mô hình quy tắc định lượng để nghiên cứu, chưa xác nhận lợi nhuận. Không đưa API ra Internet.
+
+## Strategy Signals và Insight
+
+Mỗi terminal hiển thị BUY, SELL hoặc WAIT từ engine tương ứng trên nến đã đóng. Chọn **Insight** để xem điều kiện, bằng chứng, mức giá, tham số và trạng thái thực thi riêng. Tín hiệu có thể là Last known khi feed cũ. Insight không bật giao dịch. Xem [hướng dẫn và quy tắc](docs/SIGNAL_INSIGHT.md).
 
 ## Hai chế độ chạy
 
@@ -25,7 +29,7 @@ docker compose -f compose.yaml up -d --build
 
 Mở http://localhost:3000. PostgreSQL, FastAPI và Next.js chạy trong Docker. Chế độ này chỉ dùng nghiên cứu và backtest. Start MT5 bị từ chối. Dữ liệu synthetic được ghi nhãn rõ trong Historical research. Có thể nhập CSV MT5 ở Market Data với múi giờ, point và cơ sở giá phù hợp.
 
-### Windows MT5 Demo Mode
+### Windows MT5 Demo và Market Data
 
 PostgreSQL chạy trong Docker. API, giao diện và bốn worker chạy trực tiếp trên Windows, cùng sử dụng thư mục `backend/data/demo`. Không chia sẻ SQLite WAL qua bind mount Docker Desktop. Giữ nguyên project Compose và volume `forex_db`.
 
@@ -53,7 +57,7 @@ Tạo `.env.windows` từ `.env.windows.example` nếu chưa có. Điền mật 
 
 ### Chuẩn bị MT5
 
-Tạo bốn bản cài MT5 portable ở bốn thư mục riêng. Mỗi terminal cần một tài khoản **demo** riêng, đăng nhập trực tiếp qua giao diện MT5. Kiểm tra Open Data Folder trỏ về thư mục cài đặt tương ứng. Không đăng nhập tài khoản thật vào các terminal này.
+Tạo bốn bản cài MT5 portable ở bốn thư mục riêng. Mỗi terminal cần một tài khoản **demo** riêng, đăng nhập trực tiếp qua giao diện MT5. Kiểm tra Open Data Folder trỏ về thư mục cài đặt tương ứng. Giữ terminal demo tách biệt với terminal REAL chỉ đọc.
 
 Sao chép `mt5/demo.config.v0.3.example.json` thành `mt5/demo.config.json` nếu chưa có. Điền bốn đường dẫn `terminal64.exe`, login demo, server, symbol đúng hậu tố và timeframe. Xác minh point, volume step, giới hạn lot, fill mode, stop level và các giới hạn risk theo broker. Giá trị trong ví dụ cần được kiểm tra trước khi dùng. Không lưu mật khẩu MT5 trong file hay Git.
 
@@ -68,7 +72,11 @@ Launcher tự quản lý API, web và bốn worker. Chạy thủ công bằng Po
 .\scripts\run-windows.ps1 -Role hybrid
 ```
 
-Mở http://localhost:3100 → Command Center → MT5 Demo. Script luôn khởi động worker ở chế độ read-only. Kiểm tra bốn kết nối, storage khớp, heartbeat, thời gian tick UTC, bid/ask, spread và nến đã đóng. Khi thị trường đóng cửa, tick có thể cũ. Giao diện đánh dấu feed cũ và không cho Start.
+Mở http://localhost:3100 → Command Center → MT5 Terminals. Script luôn khởi động worker ở chế độ read-only. Kiểm tra bốn kết nối, storage khớp, heartbeat, thời gian tick UTC, bid/ask, spread và nến đã đóng. Khi thị trường đóng cửa, tick có thể cũ. Giao diện đánh dấu feed cũ và không cho Start.
+
+### Dùng dữ liệu tài khoản REAL
+
+Đăng ký một MT5 portable riêng bằng **Register MT5**. Trong Account Manager, thêm profile **REAL MARKET DATA** với login, server, terminal và symbol chính xác. Mở MT5 và đăng nhập trực tiếp bằng Investor Password. Chọn **Verify & Connect**. Studio không nhận mật khẩu, không đổi login của reader và chỉ hiển thị mã broker cung cấp. Xem [Account Manager](docs/ACCOUNT_MANAGER.md).
 
 ### Bật demo có điều kiện
 

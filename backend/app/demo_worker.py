@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from contextlib import contextmanager
 from .process_lock import FileLock, process_identity, same_process
-from .advanced import IDS,analyze
+from .advanced import IDS,analyze,analyze_with_insight
 from .strategies import validate_params
 from .data import Candle
 from . import demo_state as state
@@ -39,18 +39,7 @@ def bars_from_mt(mt,symbol,tf,count,info):
     raw=mt.copy_rates_from_pos(symbol,tf,1,count)
     return bars_from_rates(raw, info)
 
-def bars_from_rates(raw,info):
-    if raw is None or len(raw)<60:raise RuntimeError("Insufficient closed bars")
-    bars=[Candle(utc(v["time"]),float(v["open"]),float(v["high"]),float(v["low"]),float(v["close"]),float(v["tick_volume"]),
-        float(v["spread"])*float(info.point)/float(v["close"])*10000) for v in raw]
-    if any(a.time>=b.time for a,b in zip(bars,bars[1:])):raise RuntimeError("Invalid bar order")
-    for b in bars:
-        if not all(math.isfinite(v) and v>0 for v in (b.open,b.high,b.low,b.close)) or b.high<max(b.open,b.close,b.low) or b.low>min(b.open,b.close,b.high):
-            raise RuntimeError("Invalid closed-bar OHLC")
-        if not math.isfinite(b.volume) or b.volume<0:raise RuntimeError("Invalid closed-bar volume")
-        if b.spread_bps is None or not math.isfinite(b.spread_bps) or not 0<=b.spread_bps<=1000:
-            raise RuntimeError("Historical spread exceeds strategy validation limits")
-    return bars
+from .worker_common import bars_from_rates
 
 def verify_config(c):
     required=("terminal_path","login","server","symbol","timeframe","volume","max_spread_points","max_tick_age_sec","max_drawdown_pct","min_free_margin","stop_points","take_points","magic","fill_mode","max_loss_pct")
@@ -88,42 +77,7 @@ def verify_portable(mt,cfg,terminal=None):
     if not terminal or not getattr(terminal,"data_path",None) or Path(terminal.data_path).resolve()!=expected:
         raise RuntimeError("Terminal must use its dedicated portable data folder")
 
-@contextmanager
-def worker_lock(slot):
-    if slot not in IDS:raise ValueError("Invalid slot")
-    lock=state.ROOT/f"{slot}.lock"
-    guard=FileLock(state.ROOT/f"{slot}.guard")
-    if not guard.acquire():raise RuntimeError("Worker already running")
-    token=None
-    try:
-        if lock.exists():
-            raw=lock.read_text(encoding="utf-8").strip()
-            try:
-                record=json.loads(raw)
-                if isinstance(record,int):
-                    if process_identity(record) is not None:raise RuntimeError("Legacy worker lock still active")
-                elif isinstance(record,dict):
-                    identity=process_identity(record["pid"])
-                    if identity is not None and (identity==record or identity["created"]==record["created"]):
-                        raise RuntimeError("Worker lock still active")
-                else:raise ValueError()
-            except (ValueError,KeyError,OSError,TypeError):
-                raise RuntimeError("Worker lock ownership cannot be verified") from None
-            lock.unlink()
-        token=json.dumps(process_identity(os.getpid()),sort_keys=True)
-        try:
-            with lock.open("x",encoding="utf-8") as out:out.write(token)
-        except FileExistsError:raise RuntimeError("Worker already running") from None
-        yield
-    finally:
-        if token and lock.exists() and lock.read_text(encoding="utf-8")==token:
-            lock.unlink()
-        guard.release()
-
-def stop_requested():
-    path=os.getenv("STUDIO_WORKER_STOP_FILE")
-    slot_path=os.getenv("STUDIO_SLOT_STOP_FILE")
-    return bool((path and Path(path).is_file()) or (slot_path and Path(slot_path).is_file()))
+from .worker_common import worker_lock, stop_requested
 
 def append_log(slot,event,key=None,symbol=None):
     # Retain the original audit file and index new events by account and slot.
@@ -244,6 +198,7 @@ def broker_history(mt,cfg,days=30):
             "recent":[{"ticket":int(d.ticket),"time":utc(d.time),"entry":int(d.entry),"volume":float(d.volume),"price":float(d.price),"net":round(float(d.profit+d.commission+d.swap+d.fee),4)} for d in matched[-100:]]}
 
 def run(slot,cfg,armed):
+    if cfg.get("_account_mode","DEMO")!="DEMO":raise RuntimeError("Demo worker requires a DEMO profile")
     from .quad_worker import run as run_quad
     return run_quad(slot,cfg,armed)
 
@@ -260,6 +215,7 @@ def main():
         store=AccountStore(args.profile_store)
         cfg,pid=store.config(args.slot,all_cfg[args.slot],args.candidate_request)
         terminal_path(cfg["terminal_path"])
+        if cfg.get("_account_mode","DEMO")!="DEMO":raise SystemExit("Demo worker requires a DEMO profile")
         cfg["_allow_saved_login"]=True
         cfg["_switch_request_id"]=args.candidate_request
         verify_config(cfg)

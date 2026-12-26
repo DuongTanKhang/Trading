@@ -134,6 +134,9 @@ class AccountTests(unittest.TestCase):
         with self.assertRaises(StageError):connect_saved_demo(mt,base,worker)
         self.assertFalse(calls)
         acct.login=43
+        with self.assertRaises(StageError):connect_saved_demo(mt,base,worker)
+        self.assertFalse(calls)
+        acct.trade_mode=0
         mt.login=lambda *a,**kw:False
         with self.assertRaises(SavedLoginRequired):connect_saved_demo(mt,base,worker)
         mt.terminal_info=lambda:NS(data_path=str(self.root/"wrong"),connected=True)

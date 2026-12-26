@@ -3,6 +3,8 @@ import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState
 import type {PointerEvent as ReactPointerEvent} from "react";
 import {advanceFence,countdown,freshFeed} from "./quad-time";
 import AccountManager from "./account-manager";
+import SignalCard from "./signal-insight";
+import type {SignalSnapshot,Highlight} from "./signal-insight";
 import type {SessionFence} from "./quad-time";
 const SLOTS = ["wyckoff","smc","elliott","hybrid"] as const;
 type Slot = typeof SLOTS[number];
@@ -19,7 +21,7 @@ type ChartData = {type:string;slot:Slot;symbol:string;timeframe:string;generatio
 type Selection = {generation:number;state:string;reason?:string|null;symbol?:string;timeframe?:string};
 type Heartbeat = {type:"heartbeat";slot:Slot;connected:boolean;tick_fresh:boolean;selection:Selection;published_at_ms:number};
 type SymbolInfo = {symbol:string;description:string;category:string;digits:number;trade_mode:number;visible:boolean};
-export type Panel = {slot:string;storage_match:boolean;demo_verified?:boolean;terminal_process?:string;stream_id?:string;stream_epoch?:number;generation?:number;connection_state?:string;market_state?:string;strategy_state?:string;entry_allowed?:boolean;connected:boolean;state:string;armed?:boolean;requested:boolean;start_ready:boolean;tick_fresh:boolean;
+export type Panel = {slot:string;account_mode?:"DEMO"|"REAL_READ_ONLY";account_alias?:string;masked_login?:string;broker_server?:string;market_data_verified?:boolean;storage_match:boolean;demo_verified?:boolean;terminal_process?:string;stream_id?:string;stream_epoch?:number;generation?:number;connection_state?:string;market_state?:string;strategy_state?:string;entry_allowed?:boolean;connected:boolean;state:string;armed?:boolean;requested:boolean;start_ready:boolean;tick_fresh:boolean;
  symbol?:string;timeframe?:string;currency?:string;balance?:number;equity?:number;floating_pnl?:number;drawdown_pct?:number;
  reason?:string;reconciliation_required?:boolean;account_details?:Row;positions_data?:Row[]|null;orders_data?:Row[]|null;
  history_data?:Row[]|null;strategy_history_data?:Row[]|null;risk?:Row;target?:number;last_bar?:string;trade_ready?:boolean};
@@ -38,6 +40,7 @@ function isSlot(s:string):s is Slot {return (SLOTS as readonly string[]).include
 function useMarketStream(onPanel:(p:Panel)=>void,onSummary:(s:boolean,r:boolean)=>void){
  const [charts,setCharts]=useState<StreamState>({});
  const [health,setHealth]=useState<Health>({});
+ const [insights,setInsights]=useState<Partial<Record<Slot,SignalSnapshot>>>({});
  const [transport,setTransport]=useState("Connecting");
  const latest=useRef<StreamState>({});
  useEffect(()=>{
@@ -45,6 +48,8 @@ function useMarketStream(onPanel:(p:Panel)=>void,onSummary:(s:boolean,r:boolean)
   const fences:Partial<Record<Slot,SessionFence>>={};
   const requests:Partial<Record<Slot,AbortController>>={};
   let fallback:AbortController|undefined;
+  const switching=new Set<Slot>();
+  const switchTimers:Partial<Record<Slot,ReturnType<typeof setTimeout>>>={};
   const fence=(slot:Slot,epoch:number,stream:string|undefined,generation:number)=>{
    const old=fences[slot],next=advanceFence(old,epoch,stream,generation);
    if(!next)return false;
@@ -53,20 +58,22 @@ function useMarketStream(onPanel:(p:Panel)=>void,onSummary:(s:boolean,r:boolean)
    }
    return true;
   };
+  const clearInsight=(slot:Slot)=>setInsights(v=>{if(!v[slot])return v;const next={...v};delete next[slot];return next;});
   const clearSlot=(slot:Slot)=>{
+   clearInsight(slot);
    if(latest.current[slot]){const next={...latest.current};delete next[slot];latest.current=next;setCharts(next);}
    requests[slot]?.abort();delete requests[slot];
    setHealth(v=>{const next={...v};delete next[slot];return next;});
   };
   const commit=(d:ChartData)=>{
-   if(!fence(d.slot,d.stream_epoch,d.stream_id,d.generation))return;
+   if(switching.has(d.slot)||!fence(d.slot,d.stream_epoch,d.stream_id,d.generation))return;
    const old=latest.current[d.slot];
    if(old&&old.stream_epoch===d.stream_epoch&&old.stream_id===d.stream_id&&
       old.generation===d.generation&&old.sequence>d.sequence)return;
    latest.current={...latest.current,[d.slot]:d};setCharts(latest.current);
   };
   const recover=async(slot:Slot)=>{
-   if(requests[slot])return;
+   if(switching.has(slot)||requests[slot])return;
    const ctl=new AbortController();requests[slot]=ctl;
    const version=fences[slot]?.version||0;
    try{
@@ -82,16 +89,48 @@ function useMarketStream(onPanel:(p:Panel)=>void,onSummary:(s:boolean,r:boolean)
    try{
     const status=await api<Status>("/api/demo/status",undefined,ctl.signal);
     if(alive&&!open&&!ctl.signal.aborted){
-     for(const p of status.panels)if(isSlot(p.slot)&&versions[p.slot]===(fences[p.slot]?.version||0)){
-      if(p.state==="SWITCH_PENDING"){clearSlot(p.slot);onPanel(p);}
+     for(const p of status.panels)if(isSlot(p.slot)&&!switching.has(p.slot)&&versions[p.slot]===(fences[p.slot]?.version||0)){
+      if(p.state==="SWITCH_PENDING"||p.state==="PROFILE_MISMATCH"){clearSlot(p.slot);onPanel(p);}
       else if(fence(p.slot,p.stream_epoch||0,p.stream_id,p.generation||0))onPanel(p);
      }
      onSummary(status.synchronized,status.start_all_ready);
-     await Promise.all(SLOTS.map(recover));
+     await Promise.all(SLOTS.map(async slot=>{
+      if(switching.has(slot))return;
+      await recover(slot);
+      try{const v=await api<SignalSnapshot|null>("/api/demo/"+slot+"/signal",undefined,ctl.signal);
+       if(!ctl.signal.aborted&&!switching.has(slot)){if(v&&fence(slot,v.stream_epoch||0,v.stream_id,v.generation||0))
+        setInsights(old=>({...old,[slot]:v}));else if(!v)clearInsight(slot);}
+      }catch{}
+     }));
     }
    }catch{}
    if(alive&&!open){timer=setTimeout(poll,delay);delay=Math.min(15000,delay*2);}
   };
+  const switchRequested=(event:globalThis.Event)=>{
+   const slot=(event as CustomEvent<{slot:string}>).detail?.slot;
+   if(!slot||!isSlot(slot))return;
+   switching.add(slot);clearSlot(slot);
+   onPanel({slot,storage_match:true,connected:false,state:"SWITCH_PENDING",requested:false,start_ready:false,tick_fresh:false});
+   const check=async()=>{
+    try{
+     const result=await api<{switch:{phase:string}|null}>("/api/demo/"+slot+"/account-switch-status");
+     if(!alive)return;
+     if(result.switch&&["APPLIED","REJECTED","LOGIN_REQUIRED"].includes(result.switch.phase)){
+      const status=await api<Status>("/api/demo/status");
+      if(!alive)return;
+      const panel=status.panels.find(p=>p.slot===slot);
+      if(panel){
+       if(panel.stream_id)fence(slot,panel.stream_epoch||0,panel.stream_id,panel.generation||0);
+       onPanel(panel);switching.delete(slot);void recover(slot);return;
+      }
+     }
+    }catch{}
+    if(alive)switchTimers[slot]=setTimeout(check,1500);
+   };
+   if(switchTimers[slot])clearTimeout(switchTimers[slot]);
+   switchTimers[slot]=setTimeout(check,1000);
+  };
+  window.addEventListener("studio-account-switch",switchRequested);
   const source=new EventSource("/backend/api/demo/stream");
   source.onopen=()=>{if(!alive)return;open=true;delay=1000;setTransport("SSE");fallback?.abort();if(timer)clearTimeout(timer);};
   source.onerror=()=>{if(!alive)return;open=false;setHealth({});onSummary(false,false);setTransport("Polling fallback");if(!timer)timer=setTimeout(poll,delay);};
@@ -103,6 +142,12 @@ function useMarketStream(onPanel:(p:Panel)=>void,onSummary:(s:boolean,r:boolean)
     if(d.type==="summary"){onSummary(!!d.synchronized,!!d.start_all_ready);return;}
     if(!isSlot(d.slot))return;
     const slot=d.slot as Slot;
+    if(switching.has(slot))return;
+    if(d.type==="signal_update"){
+     if(!d.data){clearInsight(slot);return;}
+     if(!fence(slot,d.data.stream_epoch||0,d.data.stream_id,d.data.generation||0))return;
+     setInsights(v=>({...v,[slot]:d.data as SignalSnapshot}));return;
+    }
     if(d.type==="selection_ack"||d.type==="market_status"){
      if(!fence(slot,d.stream_epoch||0,d.stream_id,d.generation||0))return;
      if(d.type==="selection_ack")setHealth(v=>{
@@ -112,7 +157,7 @@ function useMarketStream(onPanel:(p:Panel)=>void,onSummary:(s:boolean,r:boolean)
      return;
     }
     if(d.type==="heartbeat"||d.type==="account"){
-     if(d.type==="account"&&d.data?.state==="SWITCH_PENDING"){clearSlot(slot);onPanel(d.data as Panel);return;}
+     if(d.type==="account"&&(d.data?.state==="SWITCH_PENDING"||d.data?.state==="PROFILE_MISMATCH")){clearSlot(slot);onPanel(d.data as Panel);return;}
      if(!fence(slot,d.stream_epoch||0,d.stream_id,d.generation||0))return;
      if(d.type==="account"){onPanel(d.data as Panel);return;}
      const h=d as Heartbeat & {stream_epoch:number;stream_id?:string;generation:number;api_published_at_ms:number};
@@ -144,9 +189,11 @@ function useMarketStream(onPanel:(p:Panel)=>void,onSummary:(s:boolean,r:boolean)
   }};
   window.addEventListener("focus",resync);document.addEventListener("visibilitychange",resync);
   return()=>{alive=false;source.close();fallback?.abort();if(timer)clearTimeout(timer);
+   window.removeEventListener("studio-account-switch",switchRequested);
+   SLOTS.forEach(s=>{if(switchTimers[s])clearTimeout(switchTimers[s]);});
    SLOTS.forEach(s=>requests[s]?.abort());window.removeEventListener("focus",resync);document.removeEventListener("visibilitychange",resync);};
  },[onPanel,onSummary]);
- return {charts,health,transport};
+ return {charts,health,insights,transport};
 }
 
 const timeFormats=new Map<string,Intl.DateTimeFormat>();
@@ -176,7 +223,7 @@ function CountdownText({data,svg=false,x=0,y=0}:{data?:ChartData;svg?:boolean;x?
   ?countdown(data.expected_bar_close_time_msc,data.api_published_at_ms,data.client_received_perf,now,data.timeframe):"—";
  return svg?<text x={x} y={y} fill="#a9f5dd" fontSize="10">{text==="Awaiting next bar"?"Awaiting":text}</text>:<b>{text}</b>;
 }
-const Chart=memo(function Chart({data,live,expanded,onExpand}:{data?:ChartData;live:boolean;expanded:boolean;onExpand:()=>void}){
+const Chart=memo(function Chart({data,live,expanded,onExpand,highlight}:{data?:ChartData;live:boolean;expanded:boolean;onExpand:()=>void;highlight?:Highlight}){
  const [count,setCount]=useState(70),[offset,setOffset]=useState(0),[hover,setHover]=useState<{x:number;y:number}|null>(null);
  const [kind,setKind]=useState("Candles"),[overlay,setOverlay]=useState(true),[quotes,setQuotes]=useState(false),[zone,setZone]=useState("UTC"),[auto,setAuto]=useState(true);
  const svg=useRef<SVGSVGElement>(null), drag=useRef<{x:number;offset:number}|null>(null);
@@ -198,6 +245,12 @@ const Chart=memo(function Chart({data,live,expanded,onExpand}:{data?:ChartData;l
   const a=[...(data.closed_bars||[])],b=data.forming_bar;
   if(b&&(!a.length||b.time>a[a.length-1].time))a.push(b);return a;
  },[data?.closed_bars,data?.forming_bar]);
+ useEffect(()=>{
+  if(!highlight)return;
+  const i=all.findIndex(b=>b.time===Date.parse(highlight.barTime));
+  if(i<0)return;
+  setOffset(Math.max(0,Math.min(all.length-count,all.length-1-i-Math.floor(count/2))));setAuto(false);
+ },[highlight,data?.stream_id,data?.generation]);
  const safeOffset=Math.min(Math.max(0,all.length-count),offset);
  const end=all.length-safeOffset,start=Math.max(0,end-count),bars=useMemo(()=>all.slice(start,end),[all,start,end]);
  const W=800,H=expanded?410:280,L=8,R=100,T=12,B=25,P=W-R,step=(P-L)/Math.max(bars.length,1);
@@ -242,6 +295,15 @@ const Chart=memo(function Chart({data,live,expanded,onExpand}:{data?:ChartData;l
    <defs><clipPath id={"plot-"+data?.slot}><rect x={L} y={T} width={P-L} height={H-T-B}/></clipPath></defs>
    {[0,1,2,3,4].map(i=>{const v=hi+pad-i*(hi-lo+2*pad)/4;return <g key={i}><line x1={L} x2={P} y1={y(v)} y2={y(v)} className="qt-gridline"/><text x={P+6} y={y(v)+4} className="qt-axis">{fmt(v,digits)}</text></g>;})}
    <g clipPath={"url(#plot-"+data?.slot+")"}>
+   {highlight&&bars.map((b,i)=>b.time===Date.parse(highlight.barTime)&&<rect key="highlight" x={x(i)-step/2} y={T}
+     width={step} height={H-T-B} fill="#f5c76c" opacity=".18"/>)}
+   {highlight&&highlight.levels.map((l,i)=>{
+     const j=bars.findIndex(b=>b.time===Date.parse(l.confirmed_bar_time||highlight.barTime));
+     if(j<0||l.low<lo-pad||l.low>hi+pad)return null;
+     return <g key={i}><line x1={x(j)} x2={P} y1={y(l.low)} y2={y(l.low)} stroke="#e9b85e" strokeDasharray="4 3"/>
+      {l.high!=null&&l.high>=l.low&&l.high<=hi+pad&&<rect x={x(j)} y={y(l.high)} width={P-x(j)}
+       height={Math.max(1,y(l.low)-y(l.high))} fill="#e9b85e" opacity=".12"/>}</g>;
+   })}
    {kind==="Line"?<polyline points={bars.map((b,i)=>x(i)+","+y(b.close)).join(" ")} fill="none" stroke="#26c6a0" strokeWidth="2"/>:
     <><CandleMarks bars={closedVisible} first={0} step={step} lo={lo} hi={hi} pad={pad} height={H}/>
      <CandleMarks bars={formingVisible} first={closedVisible.length} step={step} lo={lo} hi={hi} pad={pad} height={H}/></>}
@@ -416,7 +478,7 @@ function FeedMetrics({chart,health}:{chart?:ChartData;health?:Health[Slot]}){
   <span>Basis {chart?.price_basis||"—"} · Time {chart?.time_basis||"unverified"}</span></div>;
 }
 
-function Terminal({slot,panel,chart,health,pending,expanded,onExpand,onSelect,onControl,frames}:{frames:Frame[];slot:Slot;panel?:Panel;chart?:ChartData;
+function Terminal({slot,panel,chart,health,insight,pending,expanded,onExpand,onSelect,onControl,frames}:{frames:Frame[];slot:Slot;panel?:Panel;chart?:ChartData;insight?:SignalSnapshot;
  health?:Health[Slot];pending?:number;expanded:boolean;onExpand:(slot:Slot)=>void;onSelect:(slot:Slot,s:string,t:string)=>void;onControl:(slot:Slot,v:boolean)=>void}){
  const expand=useCallback(()=>onExpand(slot),[onExpand,slot]);
  const matching=!!chart&&!!health&&chart.stream_epoch===health.stream_epoch&&chart.stream_id===health.stream_id&&chart.generation===health.generation;
@@ -426,19 +488,25 @@ function Terminal({slot,panel,chart,health,pending,expanded,onExpand,onSelect,on
  const accountCurrent=!!panel?.connected&&panel.stream_epoch===health?.stream_epoch&&panel.stream_id===health?.stream_id;
  const a=accountCurrent?panel?.account_details:undefined;
  const visibleChart=matching&&panel?.connected?chart:undefined;
+ const visibleInsight=insight&&insight.stream_id===panel?.stream_id&&insight.stream_epoch===panel?.stream_epoch&&
+  insight.generation===panel?.generation?insight:undefined;
+ const [highlight,setHighlight]=useState<Highlight|undefined>();
+ useEffect(()=>{setHighlight(undefined);},[panel?.stream_id,panel?.generation]);
  const digits=visibleChart?.digits??2;
+ const real=panel?.account_mode==="REAL_READ_ONLY";
  const [retry,setRetry]=useState("");
  const reconnect=async()=>{try{await api("/api/demo/"+slot+"/reconnect",{});setRetry("Reconnect requested. Strategy remains paused.");}
   catch(e){setRetry((e as Error).message);}};
  return <section className={"qt-terminal "+(expanded?"qt-expanded":"")}>
   <header className="qt-head"><div><span className="qt-number">TERMINAL {String(SLOTS.indexOf(slot)+1).padStart(2,"0")}</span>
-   <h3>{NAMES[slot]}</h3><small>Demo {String(SLOTS.indexOf(slot)+1).padStart(2,"0")} · {panel?.strategy_state==="POSITION_OPEN"?"POSITION OPEN · NO NEW ENTRY":panel?.strategy_state||panel?.state||"OFFLINE"}</small></div>
+   <h3>{NAMES[slot]}</h3><small>{real?"Real feed":"Demo "+String(SLOTS.indexOf(slot)+1).padStart(2,"0")} · {panel?.strategy_state==="POSITION_OPEN"?"POSITION OPEN · NO NEW ENTRY":panel?.strategy_state||panel?.state||"OFFLINE"}</small></div>
    <div className="qt-actions"><AccountManager slot={slot}/><span className={"qt-state "+(live?"live":"")}>{loading?"Selecting":live?"MT5 LIVE":panel?.connected?"Connected · "+(panel.market_state||"Stale"):"Offline"}</span>
-    <button disabled={!panel?.start_ready||!health?.connected||!matching||loading} title={panel?.risk?.blocked_reason as string||"Start demo strategy"} onClick={()=>onControl(slot,true)}>Start Demo Strategy</button>
-    <button onClick={()=>onControl(slot,false)}>Pause</button><button onClick={expand}>{expanded?"Collapse terminal":"Maximize"}</button></div>
+    {!real&&<><button disabled={!panel?.start_ready||!health?.connected||!matching||loading} title={panel?.risk?.blocked_reason as string||"Start demo strategy"} onClick={()=>onControl(slot,true)}>Start Demo Strategy</button>
+    <button onClick={()=>onControl(slot,false)}>Pause</button></>}{real&&<span className="cc-badge">ANALYSIS ONLY</span>}<button onClick={expand}>{expanded?"Collapse terminal":"Maximize"}</button></div>
   </header>
   <div className="qt-feed"><span>MT5 {panel?.terminal_process||"Unknown"}</span>
-   <span>Account {panel?.demo_verified&&panel.connected?"Demo verified":panel?.connection_state||"Unverified"}</span>
+   <span>Account {real?(panel?.connected?"REAL FEED · READ ONLY":panel?.connection_state||"Unverified"):panel?.demo_verified&&panel.connected?"Demo verified":panel?.connection_state||"Unverified"}</span>
+   {real&&<span>{panel?.account_alias} · {panel?.masked_login} · {panel?.broker_server}</span>}
    <span>Feed {panel?.market_state||"Waiting"}</span><span>Strategy {panel?.strategy_state||"Read-only"}</span>
    {!panel?.connected&&<button onClick={()=>void reconnect()}>Retry connection</button>}</div>
   {(panel?.reason||retry)&&<p className="qt-muted" role="status">{retry||panel?.reason}</p>}
@@ -448,22 +516,24 @@ function Terminal({slot,panel,chart,health,pending,expanded,onExpand,onSelect,on
    <span>Bid <b>{fmt(visibleChart?.tick?.bid,digits)}</b></span><span>Ask <b>{fmt(visibleChart?.tick?.ask,digits)}</b></span>
    <span>Spread <b>{visibleChart?.point&&visibleChart.tick?.bid!=null&&visibleChart.tick.ask!=null?fmt((visibleChart.tick.ask-visibleChart.tick.bid)/visibleChart.point,1):"—"} pts</b></span>
   </div></div>
+  <SignalCard slot={slot} data={visibleInsight} onHighlight={setHighlight}/>
   {loading?<div className="qt-empty">Loading verified selection…</div>:
-   <>{visibleChart&&!matching&&<p className="qt-muted">Cached chart · {visibleChart.symbol} {visibleChart.timeframe}</p>}<Chart data={visibleChart} live={live} expanded={expanded} onExpand={expand}/></>}
+   <>{visibleChart&&!matching&&<p className="qt-muted">Cached chart · {visibleChart.symbol} {visibleChart.timeframe}</p>}<Chart data={visibleChart} live={live} expanded={expanded} onExpand={expand} highlight={highlight}/></>}
   <FeedMetrics chart={visibleChart} health={health}/>
-  <div className="qt-account">{[["Balance",a?.balance],["Equity",a?.equity],["Floating P&L",a?.profit],["Margin",a?.margin],
+  {!real&&<><div className="qt-account">{[["Balance",a?.balance],["Equity",a?.equity],["Floating P&L",a?.profit],["Margin",a?.margin],
    ["Free margin",a?.margin_free],["Margin level",a?.margin_level],["Drawdown",accountCurrent?panel?.drawdown_pct:undefined],["Leverage",a?.leverage]].map(([label,value])=>
     <div key={String(label)}><small>{String(label)}</small><b>{fmt(value,label==="Leverage"?0:2)}{label==="Drawdown"||label==="Margin level"?"%":""}</b></div>)}
    <div><small>Currency</small><b>{accountCurrent?panel?.currency:"—"}</b></div>
   </div>
-  <WorkspaceTabs slot={slot} panel={accountCurrent?panel:undefined} chart={visibleChart}/>
+  <WorkspaceTabs slot={slot} panel={accountCurrent?panel:undefined} chart={visibleChart}/></>}
+  {real&&<p className="qt-muted">Market data and strategy analysis only. Account, orders and execution are unavailable.</p>}
  </section>;
 }
 function performanceNow(){return typeof performance==="undefined"?0:performance.now();}
 
 export default function QuadTerminal({panels,synchronized,launcher,onControl,onPanel,onSummary}:{panels:Panel[];synchronized:boolean;
  launcher:string;onControl:(slot:string,v:boolean)=>void;onPanel:(p:Panel)=>void;onSummary:(s:boolean,r:boolean)=>void}){
- const {charts,health,transport}=useMarketStream(onPanel,onSummary);
+ const {charts,health,insights,transport}=useMarketStream(onPanel,onSummary);
  const [frames,setFrames]=useState<Frame[]>([]);
  useEffect(()=>{let alive=true;api<Frame[]>("/api/demo/timeframes").then(v=>{if(alive)setFrames(v);}).catch(()=>{});
   return()=>{alive=false;};},[]);
@@ -521,11 +591,12 @@ export default function QuadTerminal({panels,synchronized,launcher,onControl,onP
   if(sync){setSymbol(s);setTf(t);void apply(SLOTS,s,t);}else void apply([slot],s,t);
  },[sync,apply]);
  const count=panels.filter(p=>p.connected).length;
+ const realCount=panels.filter(p=>p.connected&&p.account_mode==="REAL_READ_ONLY").length;
  const aligned=synchronized&&SLOTS.every(s=>health[s]?.connected&&health[s]?.tick_fresh);
  const distinct=new Set(panels.filter(p=>p.connected).map(p=>p.symbol)).size>1;
  return <>
-  <div className="qt-global"><div><strong>Trading Studio</strong> <span className="cc-badge">DEMO ONLY</span></div>
-   <span>Launcher {launcher} · {count}/4 connected · {transport}</span>
+  <div className="qt-global"><div><strong>Trading Studio</strong> <span className="cc-badge">MARKET &amp; DEMO</span></div>
+   <span>Launcher {launcher} · {count-realCount} demo / {realCount} market data connected · {transport}</span>
    <div className="qt-actions"><button className={!sync?"active":""} onClick={()=>setSync(false)}>Independent</button>
     <button className={sync?"active":""} onClick={()=>{setSync(true);setSymbol(charts.wyckoff?.symbol||"");setTf(charts.wyckoff?.timeframe||"M15");}}>Sync mode</button>
     <span className={"qt-state "+(aligned?"live":"")}>{aligned?"Bars aligned":!sync&&distinct?"Independent instruments":"Bars not aligned"}</span></div>
@@ -535,6 +606,6 @@ export default function QuadTerminal({panels,synchronized,launcher,onControl,onP
   </div>
   {message&&<div className="alert" role="status">{message}</div>}
   <div className="qt-grid">{SLOTS.map(slot=><Terminal key={slot} slot={slot} frames={frames} panel={panels.find(p=>p.slot===slot)} chart={charts[slot]} health={health[slot]}
-   pending={pending[slot]} expanded={expanded===slot} onExpand={expand} onSelect={choose} onControl={onControl}/>)}</div>
+   insight={insights[slot]} pending={pending[slot]} expanded={expanded===slot} onExpand={expand} onSelect={choose} onControl={onControl}/>)}</div>
  </>;
 }

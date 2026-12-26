@@ -37,6 +37,10 @@ try{
   await click('Array.from(document.querySelectorAll("dialog button")).find(b=>b.textContent==="Add account").click()');
   const valid=await evalPage('!!document.querySelector("dialog input") && !document.querySelector("dialog input[type=password]")');
   if(!valid)throw Error("Invalid add account form");
+  const real=await evalPage('Array.from(document.querySelectorAll("dialog select")).some(s=>Array.from(s.options).some(o=>o.value==="REAL_READ_ONLY"))');
+  if(!real)throw Error("Missing real market-data profile type");
+  await evalPage('(()=>{const s=Array.from(document.querySelectorAll("dialog select")).find(s=>Array.from(s.options).some(o=>o.value==="REAL_READ_ONLY"));s.value="REAL_READ_ONLY";s.dispatchEvent(new Event("change",{bubbles:true}));})()');
+  await until(()=>evalPage('document.querySelector("dialog").textContent.includes("Investor Password")'),"investor guidance");
   await click('Array.from(document.querySelectorAll("dialog button")).find(b=>b.textContent==="Close").click()');
  }
  console.log("PASS: four account dialogs, saved profiles and password-free forms");

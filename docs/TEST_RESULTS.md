@@ -1,3 +1,38 @@
+# MT5 Real Market Data và Multi-Account Read-Only — Windows, 2026-12-26
+
+## Nguyên nhân và thay đổi
+
+Worker cũ chỉ chấp nhận DEMO và có thể gọi saved-demo login khi identity khác. Profile REAL nay dùng reader riêng, không có API giao dịch hoặc login. Demo vẫn giữ require_demo và từ chối tự đổi một phiên REAL. Profile cũ được mặc định DEMO, không tự chuyển loại.
+
+Các phần chính nằm ở backend/app/real_market_worker.py, worker_common.py, account_manager.py, account_routes.py, demo_state.py, main.py, signal_api.py, demo_worker.py và quad_worker.py. Launcher dispatch theo profile qua scripts/launcher_core.py và account_switch.py. Giao diện Account Manager và Quad Terminal phân biệt REAL READ_ONLY với DEMO.
+
+## Kết quả
+
+| Hạng mục | Kết quả |
+| --- | --- |
+| Backend | PASS 119/119 unittest, gồm migration, dispatch, switch/rollback, identity, permission, cache, API 403, signal và không có đường gọi giao dịch từ reader |
+| Frontend | PASS typecheck, production build, 5/5 test thời gian |
+| Chrome | PASS bốn hộp Account, lựa chọn REAL và hướng dẫn Investor Password; bốn Signal Insight |
+| Windows native | PASS launcher và bốn profile DEMO read-only, không armed hoặc requested. Feed STALE. Đã dừng supervisor sau nghiệm thu |
+| Docker Research | PASS build API/web, health RESEARCH_ONLY, web HTTP 200, Start HTTP 403. Giữ PostgreSQL volume và dừng API/web sau kiểm tra |
+| REAL broker | PENDING. Máy chỉ có profile DEMO trong store. Reader và chuyển profile được kiểm tra bằng MT5 giả lập. Chưa xác minh Investor session, BTCUSD, tick/nến LIVE hoặc reconnect với broker REAL |
+
+Không gửi hoặc kiểm tra lệnh broker trong nghiệm thu. Để nghiệm thu REAL, đăng nhập Investor Password trực tiếp trên một terminal portable riêng, tạo profile REAL trong Account Manager và chọn Verify & Connect. Đối chiếu catalog, nến, tick, chart và Insight. Kiểm tra reconnect và chuyển về demo qua quy trình Account Manager.
+
+# Strategy Signals & Explainable Insight — Windows, 2026-12-26
+
+| Hạng mục | Kết quả |
+| --- | --- |
+| Backend regression | PASS 104/104 unittest |
+| Parity engine 0.3.0 | PASS 12 bộ mẫu đối chiếu states/events với bản trước thay đổi; kiểm tra prefix và trace không đổi khi thêm nến |
+| Quy tắc | PASS Wyckoff Spring/UT, pending, expiry, invalidation; SMC hai hướng, thiếu FVG/displacement; Elliott impulse/ABC hai hướng và pivot delay; Hybrid consensus |
+| Lifecycle và API | PASS NEW/ACTIVE/EXPIRED, ID/dedup, lịch sử và phân trang, fencing, SSE, read-only và execution riêng bằng test tự động |
+| Frontend | PASS typecheck, production build và 5/5 test countdown/feed |
+| Windows read-only | Bốn worker kết nối demo, không armed, không requested, không vị thế; feed STALE. Đối chiếu 300 nến đóng mỗi slot với direction, nến xác nhận, conditions và evidence của engine đều khớp bằng scripts/acceptance-signal-data.py |
+| Browser | PASS Chrome headless bốn thẻ và hộp Insight. Kiểm tra lịch sử và phiếu Hybrid bằng scripts/acceptance-signals.mjs |
+
+Feed cũ chỉ cho phép đối chiếu dữ liệu đã đóng. Chưa nghiệm thu tín hiệu NEW trên nến mới hoặc độ trễ tick khi thị trường mở, cần kiểm tra lại khi feed LIVE. Không gửi lệnh broker trong quá trình kiểm thử. Không thay đổi risk guard hay intent ledger.
+
 # Multi-broker Account Manager — Windows verification
 
 - Backend unittest PASS 87/87, gồm migration, identity, giới hạn account xuyên slot, intent UNKNOWN, history, generation, switch và rollback bằng MT5 giả lập.

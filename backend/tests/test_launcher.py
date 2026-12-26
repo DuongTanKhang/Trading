@@ -87,7 +87,7 @@ class LauncherTests(unittest.TestCase):
             self.assertNotIn("hidden", str(result))
 
     def test_worker_legacy_lock_is_never_stolen(self):
-        from app import demo_state, demo_worker
+        from app import demo_state, demo_worker, worker_common
         from app.process_lock import process_identity
         demo_state_root = self.root / "demo"; demo_state_root.mkdir()
         lock = demo_state_root / "wyckoff.lock"
@@ -98,21 +98,21 @@ class LauncherTests(unittest.TestCase):
             self.assertTrue(lock.exists())
 
     def test_stale_worker_lock_recovered_under_guard(self):
-        from app import demo_state, demo_worker
+        from app import demo_state, demo_worker, worker_common
         from app.process_lock import process_identity
         folder = self.root / "demo"; folder.mkdir()
         lock = folder / "smc.lock"; lock.write_text("123456789", encoding="utf-8")
         own = process_identity(__import__("os").getpid())
-        with patch.object(demo_state, "ROOT", folder), patch.object(demo_worker, "process_identity", side_effect=lambda pid: own if pid == own["pid"] else None):
+        with patch.object(demo_state, "ROOT", folder), patch.object(worker_common, "process_identity", side_effect=lambda pid: own if pid == own["pid"] else None):
             with demo_worker.worker_lock("smc"):
                 self.assertTrue(lock.exists())
             self.assertFalse(lock.exists())
 
     def test_unknown_worker_lock_is_preserved(self):
-        from app import demo_state, demo_worker
+        from app import demo_state, demo_worker, worker_common
         folder = self.root / "demo"; folder.mkdir()
         lock = folder / "hybrid.lock"; lock.write_text("123", encoding="utf-8")
-        with patch.object(demo_state, "ROOT", folder), patch.object(demo_worker, "process_identity", side_effect=OSError()):
+        with patch.object(demo_state, "ROOT", folder), patch.object(worker_common, "process_identity", side_effect=OSError()):
             with self.assertRaises(RuntimeError):
                 with demo_worker.worker_lock("hybrid"):pass
         self.assertEqual(lock.read_text(encoding="utf-8"), "123")

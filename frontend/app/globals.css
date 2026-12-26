@@ -55,3 +55,14 @@ main{min-width:0;min-height:100vh;display:flex;flex-direction:column}.topbar{hei
 .qt-account-dialog button{background:#243449;color:#e5edf6;border:1px solid #40546d;border-radius:6px;padding:7px 10px;cursor:pointer}
 .qt-account-dialog button:disabled{opacity:.45;cursor:not-allowed}
 .qt-history{white-space:pre-wrap;overflow-wrap:anywhere;max-height:260px;overflow:auto}
+
+.si-card{display:flex;align-items:center;justify-content:space-between;gap:10px;border:1px solid #465365;border-radius:8px;padding:9px 12px;margin:8px 0;background:#242b35;color:#f2d18c}
+.si-card.buy{color:#6ee4ae;background:#17392d;border-color:#297c59}.si-card.sell{color:#ff9b9b;background:#3c252c;border-color:#9c4652}
+.si-card small,.si-condition small,.si-dialog small{display:block;color:#a9b7c7;font-size:11px;overflow-wrap:anywhere}
+.si-badge,.si-status{font-size:10px;border:1px solid currentColor;border-radius:5px;padding:2px 5px}
+.si-dialog{color:#e4edf7;background:#162131;border:1px solid #40516a;border-radius:12px;padding:20px;width:min(580px,92vw);max-height:85vh;overflow:auto}
+.si-dialog::backdrop{background:#000a}.si-dialog header{display:flex;justify-content:space-between;align-items:center}
+.si-dialog h4{margin:15px 0 6px}.si-condition{padding:7px 0;border-bottom:1px solid #34445b}
+.si-status.pass{color:#66dca6}.si-status.fail,.si-status.invalidated{color:#ff9b9b}.si-status.pending{color:#f2d18c}
+.si-dialog button,.si-card>button{border:1px solid #40516a;border-radius:6px;background:#243449;color:#e4edf7;padding:6px 9px;cursor:pointer}
+.si-history-row{display:block;width:100%;text-align:left;margin-top:4px}.si-dialog details{padding:5px 0}

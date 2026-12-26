@@ -1,7 +1,8 @@
 "use client";
 import {useCallback,useEffect,useRef,useState} from "react";
 
-type Profile={id:string;label:string;masked_login:string;server:string;terminal_id:string;terminal_label:string;
+type AccountMode="DEMO"|"REAL_READ_ONLY";
+type Profile={id:string;account_mode:AccountMode;label:string;masked_login:string;server:string;terminal_id:string;terminal_label:string;
  symbol:string;timeframe:string;assigned_slot:string|null;terminal_in_use_slot:string|null;connection_state:string;archived:boolean};
 type Accounts={profiles:Profile[];terminals:{id:string;label:string}[]};
 type Switch={request_id:string;profile_id:string;generation:number;phase:string;reason?:string};
@@ -22,7 +23,7 @@ export default function AccountManager({slot}:{slot:string}){
  const [data,setData]=useState<Accounts>({profiles:[],terminals:[]});
  const [current,setCurrent]=useState<SlotAccount|null>(null),[selected,setSelected]=useState("");
  const [message,setMessage]=useState(""),[busy,setBusy]=useState(false),[history,setHistory]=useState<History|null>(null);
- const [form,setForm]=useState({label:"",login:"",server:"",terminal_id:"",symbol:"",timeframe:"M15"});
+ const [form,setForm]=useState({label:"",login:"",server:"",terminal_id:"",symbol:"",timeframe:"M15",account_mode:"DEMO" as AccountMode});
  const dialog=useRef<HTMLDialogElement>(null);
  const refresh=useCallback(async()=>{
   const [a,s]=await Promise.all([request<Accounts>("accounts"),request<SlotAccount>(slot+"/account")]);
@@ -47,6 +48,7 @@ export default function AccountManager({slot}:{slot:string}){
  const switchTo=()=>action(async()=>{
   if(!current||!canUse)return;
   await request(slot+"/account-switch",{profile_id:selected,expected_generation:current.generation});
+  window.dispatchEvent(new CustomEvent("studio-account-switch",{detail:{slot}}));
   setMessage("Verification requested. The strategy will remain read-only.");
  });
  const openMt=()=>action(async()=>{
@@ -58,15 +60,22 @@ export default function AccountManager({slot}:{slot:string}){
    phase=(await request<{phase:string}>("accounts/open-requests/"+r.request_id)).phase;
   }
   setMessage(phase==="OPENED"||phase==="ALREADY_RUNNING"
-   ?"Open the registered MT5 window, log in directly and save the password there. Then verify in Studio."
+   ?(pick.account_mode==="REAL_READ_ONLY"?"Log in directly in MT5 using the Investor Password, then verify in Studio.":
+      "Open the registered MT5 window, log in directly and save the password there. Then verify in Studio.")
    :"MT5 could not be opened · "+phase);
  });
  const add=()=>action(async()=>{
   const login=Number(form.login);
   if(!/^\d+$/.test(form.login)||!Number.isSafeInteger(login)||login<=0)throw Error("Enter a valid numeric login ID.");
   const p=await request<Profile>("accounts",{...form,login});
-  setSelected(p.id);setTab("accounts");setForm({label:"",login:"",server:"",terminal_id:"",symbol:"",timeframe:"M15"});
+  setSelected(p.id);setTab("accounts");setForm({label:"",login:"",server:"",terminal_id:"",symbol:"",timeframe:"M15",account_mode:"DEMO" as AccountMode});
   setMessage("Profile saved. Open MT5 for the first login, then Verify & Connect.");
+ });
+ const markReal=()=>action(async()=>{
+  if(!pick||pick.assigned_slot||pick.archived)return;
+  if(!window.confirm("Set this unassigned profile to REAL market data, read-only?"))return;
+  await request("accounts/"+pick.id+"/mark-real-read-only",{});
+  setMessage("Profile set to REAL market data. Log in using the Investor Password in MT5.");
  });
  const archive=()=>action(async()=>{
   if(!pick)return;
@@ -81,7 +90,7 @@ export default function AccountManager({slot}:{slot:string}){
   {open&&<dialog ref={dialog} className="qt-account-dialog" onCancel={()=>setOpen(false)}>
    <div className="qt-dialog-head"><h3>Account Manager · {slot}</h3><button onClick={()=>setOpen(false)}>Close</button></div>
    <p>Current account · {current?.current.label||"Loading"} {current?.current.masked_login} · {current?.current.server}</p>
-   <p className="qt-muted">DEMO only · {current?.current.connection_state.replaceAll("_"," ")||"Checking"}</p>
+   <p className="qt-muted">{current?.current.account_mode==="REAL_READ_ONLY"?"REAL MARKET DATA · READ ONLY":"DEMO"} · {current?.current.connection_state.replaceAll("_"," ")||"Checking"}</p>
    <div className="qt-actions">
     <button onClick={()=>setTab("accounts")}>Saved accounts</button>
     <button onClick={()=>setTab("add")}>Add account</button>
@@ -92,7 +101,7 @@ export default function AccountManager({slot}:{slot:string}){
      <select value={selected} onChange={e=>{setSelected(e.target.value);setHistory(null);}}>
       <option value="">Select profile</option>
       {data.profiles.filter(p=>tab==="manage"||tab==="history"||!p.archived).map(p=><option key={p.id} value={p.id}>
-       {p.label} · {p.masked_login} · {p.server}{p.archived?" · Archived":p.terminal_in_use_slot&&p.terminal_in_use_slot!==slot?" · In use: "+p.terminal_in_use_slot:""}
+       {p.label} · {p.masked_login} · {p.server} · {p.account_mode==="REAL_READ_ONLY"?"REAL READ ONLY":"DEMO"}{p.archived?" · Archived":p.terminal_in_use_slot&&p.terminal_in_use_slot!==slot?" · In use: "+p.terminal_in_use_slot:""}
       </option>)}
      </select>
     </label>
@@ -103,6 +112,7 @@ export default function AccountManager({slot}:{slot:string}){
     <button disabled={busy||pending||!pick||pick.archived} onClick={()=>void openMt()}>Open MT5</button>
    </div>}
    {tab==="manage"&&<div className="qt-actions">
+    {pick?.account_mode==="DEMO"&&<button disabled={busy||!!pick.assigned_slot||pick.archived} onClick={()=>void markReal()}>Set REAL read-only</button>}
     <button disabled={busy||!pick||!!pick.assigned_slot||pick.archived} onClick={()=>void archive()}>Archive profile</button>
     <button disabled={busy||!pick} onClick={()=>void showHistory()}>View historical data</button>
    </div>}
@@ -110,7 +120,15 @@ export default function AccountManager({slot}:{slot:string}){
     <pre className="qt-history">{history?.snapshot?.rows.length?JSON.stringify(history.snapshot.rows.slice(-50).reverse(),null,2):"No broker records"}</pre>
     {!!history?.strategy_events.length&&<><p>Historical strategy events</p><pre className="qt-history">{JSON.stringify(history.strategy_events,null,2)}</pre></>}
    </div>}
+   {pick?.account_mode==="REAL_READ_ONLY"&&tab==="accounts"&&<p className="qt-muted">Log in to the registered MT5 terminal using the Investor Password. Studio only reads market data. No password is entered here.</p>}
+   {current?.switch?.phase==="CONNECTING_NEW_PROFILE"&&pick?.account_mode==="REAL_READ_ONLY"&&pick.terminal_in_use_slot===slot&&
+    <p role="status">The old worker has stopped. Log in to the target REAL account in this MT5 using its Investor Password now. Studio will verify automatically.</p>}
    {tab==="add"&&<form onSubmit={e=>{e.preventDefault();void add();}} className="qt-account-form">
+    <label>Profile type<select value={form.account_mode} onChange={e=>setForm(v=>({...v,account_mode:e.target.value as AccountMode}))}>
+     <option value="DEMO">DEMO — Demo trading &amp; research</option>
+     <option value="REAL_READ_ONLY">REAL MARKET DATA — Read-only charts &amp; analysis</option>
+    </select></label>
+    {form.account_mode==="REAL_READ_ONLY"&&<p className="qt-muted">Use the Investor Password in MT5 directly before Verify &amp; Connect.</p>}
     {(["label","login","server","symbol"] as const).map(k=><label key={k}>{({label:"Account label",login:"Numeric login ID",server:"Exact server name",symbol:"Default broker symbol"})[k]}
      <input required maxLength={k==="login"?15:128} inputMode={k==="login"?"numeric":undefined} value={form[k]}
       onChange={e=>setForm(v=>({...v,[k]:e.target.value}))}/></label>)}

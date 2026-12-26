@@ -8,14 +8,30 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from enum import Enum
 from . import demo_state as state
 from .advanced import IDS
 from .process_lock import FileLock
 from .quad_market import TIMEFRAMES
 
+class AccountMode(str, Enum):
+    DEMO = "DEMO"
+    REAL_READ_ONLY = "REAL_READ_ONLY"
+
+def account_mode(profile):
+    return AccountMode(profile.get("account_mode", "DEMO"))
+
+def profile_key(profile):
+    key = identity(profile["server"], profile["login"])
+    if account_mode(profile) == AccountMode.DEMO:return key
+    return hashlib.sha256(f"REAL_READ_ONLY:{profile['id']}:{key}".encode()).hexdigest()
+
 FINAL = {"APPLIED", "REJECTED", "LOGIN_REQUIRED"}
 PHASES = ("REQUESTED", "VALIDATING_OLD_ACCOUNT", "PAUSING", "STOPPING_WORKER",
           "CONNECTING_NEW_DEMO", "VERIFYING", "RELOADING_MARKET", "APPLIED")
+def phase_index(phase):
+    return PHASES.index("CONNECTING_NEW_DEMO" if phase=="CONNECTING_NEW_PROFILE" else phase)
+
 REASONS = {"LOGIN_REQUIRED": "MT5 login required or server unavailable",
            "REJECTED": "Switch rejected; inspect account, positions and reconciliation"}
 
@@ -113,6 +129,9 @@ class AccountStore:
         except (OSError, ValueError): raise RuntimeError("Account store unreadable") from None
         if d.get("version") != 1 or set(d.get("assignments", {})) != set(IDS):
             raise RuntimeError("Invalid account store")
+        for p in d.get("profiles", {}).values():
+            try:p["account_mode"] = account_mode(p).value
+            except (ValueError,TypeError):raise RuntimeError("Unsupported account mode") from None
         return d
 
     def update(self, fn):
@@ -126,7 +145,12 @@ class AccountStore:
         from .demo_ledger import IntentLedger
         config = Path(config)
         with self.locked():
-            if self.path.exists(): return self.read()
+            if self.path.exists():
+                d=self.read()
+                # Persist the default without changing assignments or account data.
+                raw=json.loads(self.path.read_text(encoding="utf-8"))
+                if any("account_mode" not in p for p in raw["profiles"].values()):atomic(self.path,d)
+                return d
             raw = config.read_bytes()
             cfg = json.loads(raw.decode("utf-8-sig"))
             backup = self.root / "account-backups" / ("demo.config." + hashlib.sha256(raw).hexdigest() + ".json")
@@ -150,7 +174,7 @@ class AccountStore:
                 tid, pid = "terminal-" + uuid.uuid4().hex, "profile-" + uuid.uuid4().hex
                 d["terminals"][tid] = {"id": tid, "label": slot.title() + " terminal", "path": p}
                 d["profiles"][pid] = {"id": pid, "label": slot.title() + " Demo", "login": int(c["login"]),
-                    "server": c["server"], "terminal_id": tid, "symbol": c["symbol"], "timeframe": c["timeframe"]}
+                    "server": c["server"], "terminal_id": tid, "symbol": c["symbol"], "timeframe": c["timeframe"], "account_mode":"DEMO"}
                 d["assignments"][slot] = pid
                 legacy = self.root / (slot + ".ledger.json")
                 old = json.loads(legacy.read_text(encoding="utf-8")) if legacy.exists() else {}
@@ -191,7 +215,8 @@ class AccountStore:
             return tid
         return self.update(change)
 
-    def add(self, label, login, server, terminal_id, symbol, timeframe):
+    def add(self, label, login, server, terminal_id, symbol, timeframe, account_mode="DEMO"):
+        mode=AccountMode(account_mode).value
         validate_profile(label, login, server, symbol, timeframe)
         def change(d):
             if terminal_id not in d["terminals"]: raise ValueError("Register terminal in Windows Launcher first")
@@ -200,8 +225,21 @@ class AccountStore:
                 raise ValueError("Account already saved")
             pid = "profile-" + uuid.uuid4().hex
             d["profiles"][pid] = {"id": pid, "label": label.strip(), "login": login, "server": server.strip(),
-                "terminal_id": terminal_id, "symbol": symbol.strip(), "timeframe": timeframe}
+                "terminal_id": terminal_id, "symbol": symbol.strip(), "timeframe": timeframe, "account_mode":mode}
             return pid
+        return self.update(change)
+
+    def mark_real_read_only(self, pid):
+        """Explicitly correct an unassigned profile without changing its identity or ledger."""
+        def change(d):
+            if pid not in d["profiles"] or d["profiles"][pid].get("archived"):
+                raise ValueError("Unknown or archived account")
+            if pid in d["assignments"].values() or any(
+                r["profile_id"]==pid and r["phase"] not in FINAL for r in d["switches"].values()
+            ):
+                raise RuntimeError("Account is in use")
+            d["profiles"][pid]["account_mode"]=AccountMode.REAL_READ_ONLY.value
+            return self.public(d,pid)
         return self.update(change)
 
     @staticmethod
@@ -210,21 +248,32 @@ class AccountStore:
         assigned = next((s for s, v in d["assignments"].items() if v == pid), None)
         terminal_slot = next((s for s,v in d["assignments"].items()
                               if d["profiles"][v]["terminal_id"]==p["terminal_id"]),None)
-        return {k: p[k] for k in ("id", "label", "server", "terminal_id", "symbol", "timeframe")} | {
+        return {k: p[k] for k in ("id", "label", "server", "terminal_id", "symbol", "timeframe", "account_mode")} | {
             "masked_login": masked(p["login"]), "assigned_slot": assigned,
             "terminal_label": d["terminals"][p["terminal_id"]]["label"], "terminal_in_use_slot":terminal_slot, "archived": bool(p.get("archived"))}
+
+    def profile_for(self, slot, request_id=None):
+        d=self.read()
+        pid=d["assignments"][slot]
+        if request_id:
+            r=d["switches"].get(slot,{})
+            if r.get("request_id")!=request_id or r.get("phase") not in PHASES[4:7]+("CONNECTING_NEW_PROFILE",):
+                raise RuntimeError("Switch request expired")
+            pid=r["profile_id"]
+        return d["profiles"][pid],d
 
     def config(self, slot, base, request_id=None):
         d = self.read()
         pid = d["assignments"][slot]
         if request_id:
             r = d["switches"].get(slot, {})
-            if r.get("request_id") != request_id or r.get("phase") not in PHASES[4:7]:
+            if r.get("request_id") != request_id or r.get("phase") not in PHASES[4:7]+("CONNECTING_NEW_PROFILE",):
                 raise RuntimeError("Switch request expired")
             pid = r["profile_id"]
         p = d["profiles"][pid]
         cfg = dict(base)
-        cfg.update(login=p["login"], server=p["server"], terminal_path=d["terminals"][p["terminal_id"]]["path"],
+        cfg.update(_account_mode=account_mode(p).value, _profile_id=pid,
+                   login=p["login"], server=p["server"], terminal_path=d["terminals"][p["terminal_id"]]["path"],
                    symbol=p["symbol"], timeframe=p["timeframe"])
         # Risk profiles for a previous broker must never authorize a new broker's instruments.
         if pid != d["assignments"].get(slot) or identity(base["server"],base["login"]) != identity(p["server"],p["login"]):
@@ -256,12 +305,12 @@ class AccountStore:
         return self.update(change)
 
     def phase(self, slot, rid, phase, reason=None):
-        if phase not in set(PHASES) | FINAL | {"RECOVERY_REQUIRED"}: raise ValueError("Invalid phase")
+        if phase not in set(PHASES) | FINAL | {"RECOVERY_REQUIRED","CONNECTING_NEW_PROFILE"}: raise ValueError("Invalid phase")
         def change(d):
             r = d["switches"].get(slot, {})
             if r.get("request_id") != rid or r.get("phase") in FINAL: raise RuntimeError("Switch superseded")
             old = r["phase"]
-            if phase not in ("REJECTED", "LOGIN_REQUIRED", "RECOVERY_REQUIRED") and PHASES.index(phase) != PHASES.index(old)+1:
+            if phase not in ("REJECTED", "LOGIN_REQUIRED", "RECOVERY_REQUIRED") and phase_index(phase) != phase_index(old)+1:
                 raise RuntimeError("Invalid switch transition")
             if phase == "APPLIED":
                 if d["generation"][slot] != r["generation"] or d["assignments"][slot] != r["old_profile_id"]:
@@ -312,12 +361,24 @@ def managed_status(slot, include_private=False):
             d=store.read()
             p=d["profiles"][d["assignments"][slot]]
             pending=d["switches"].get(slot)
-            key=identity(p["server"],p["login"])
-            if (pending and pending["phase"] not in FINAL) or (v.get("connected") and v.get("_account_key")!=key):
-                v={"slot":slot,"connected":False,"demo_verified":False,"storage_match":True,"state":"SWITCH_PENDING",
-                   "connection_state":"SWITCH_PENDING","market_state":"WAITING_FOR_TICK","strategy_state":"READ_ONLY",
+            key=profile_key(p)
+            switching=bool(pending and pending["phase"] not in FINAL)
+            mismatch=(v.get("_configured_key") not in (None,key) or v.get("_account_key") not in (None,key)
+                      or (v.get("connected") and v.get("_account_key")!=key))
+            if switching or mismatch:
+                state_name="SWITCH_PENDING" if switching else "PROFILE_MISMATCH"
+                v={"slot":slot,"connected":False,"demo_verified":False,"storage_match":True,"state":state_name,
+                   "connection_state":state_name,"market_state":"WAITING_FOR_TICK","strategy_state":"READ_ONLY",
                    "tick_fresh":False,"requested":False,"armed":False,"trade_ready":False,
-                   "reason":"Account switch in progress","generation":0}
+                   "reason":"Account switch in progress" if switching else "Waiting for the assigned profile","generation":0}
+            mode=account_mode(p).value
+            v["account_mode"]=mode
+            if mode=="REAL_READ_ONLY":
+                for k in ("equity","balance","currency","drawdown_pct","floating_pnl","positions","account_details",
+                          "positions_data","orders_data","history","history_data","strategy_history_data","risk","instrument"):
+                    v.pop(k,None)
+                v.update(armed=False,requested=False,trade_ready=False,entry_allowed=False,demo_verified=False,
+                         execution_mode="READ_ONLY")
         except (RuntimeError,KeyError,ValueError):
             v={"slot":slot,"connected":False,"state":"BLOCKED","tick_fresh":False,"requested":False,
                "reason":"Account store unavailable","trade_ready":False}
