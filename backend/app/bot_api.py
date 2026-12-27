@@ -41,6 +41,7 @@ class ConfigBody(BaseModel):
     model_config=ConfigDict(extra="forbid")
     expected_revision:int=Field(ge=0)
     config:dict
+    confirmation:str=""
 
 class ControlBody(BaseModel):
     model_config=ConfigDict(extra="forbid")
@@ -49,10 +50,75 @@ class ControlBody(BaseModel):
     revision:int=Field(ge=0)
     confirmation:str=""
 
+class ProfileApproval(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    fingerprint:str=Field(min_length=24,max_length=24)
+    confirmation:str=""
+
+class DemoCostApproval(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    fingerprint:str=Field(min_length=24,max_length=24)
+    enabled:bool
+    confirmation:str
+
+def research_profile(slot,key,view):
+    p=market.read(slot,"research-profile",{}) or {}
+    if (p.get("account_key")!=key[0] or p.get("symbol")!=key[2] or
+        p.get("stream_id")!=view.get("stream_id") or p.get("stream_epoch")!=view.get("stream_epoch") or
+        not 0<=int(time.time()*1000)-p.get("updated_at_msc",0)<75000):return None
+    return p
+
+@router.get("/api/demo/{slot}/research-profile")
+def get_research_profile(slot:str):
+    key,view,real,_=scope(slot)
+    p=research_profile(slot,key,view)
+    return {"profile":{k:v for k,v in p.items() if k!="account_key"} if p else None,
+            "time_verification":view.get("bot_time_verification") or
+                (market.read(slot,"market",{}) or {}).get("time_verification"),"real_read_only":real}
+
+@router.post("/api/demo/{slot}/research-check")
+def research_check(slot:str,request:Request):
+    local(request);key,view,_,_=scope(slot)
+    nonce=uuid.uuid4().hex
+    market.write(slot,"research-check",{"id":nonce,"account_key":key[0],"symbol":key[2]})
+    return {"request_id":nonce,"state":"REQUESTED"}
+
+@router.post("/api/demo/{slot}/demo-cost-assumption")
+def demo_cost_assumption(slot:str,body:DemoCostApproval,request:Request):
+    local(request);key,view,real,_=scope(slot)
+    if real or not view.get("demo_verified") or view.get("account_mode")!="DEMO":
+        raise HTTPException(403,"VERIFIED_DEMO_REQUIRED")
+    from .demo_cost_assumption import CONFIRMATION,set_enabled
+    if body.confirmation!=CONFIRMATION:raise HTTPException(422,"EXPLICIT_DEMO_ASSUMPTION_REQUIRED")
+    p=research_profile(slot,key,view)
+    if not p or p.get("fingerprint")!=body.fingerprint or not p.get("cost_scope"):
+        raise HTTPException(409,"CURRENT_INSTRUMENT_REQUIRED")
+    state.command(slot,False)
+    set_enabled(p["cost_scope"],p["fingerprint"],body.enabled)
+    market.write(slot,"research-check",{"id":uuid.uuid4().hex,"account_key":key[0],"symbol":key[2]})
+    return {"state":"DEMO_ASSUMPTION_RECORDED" if body.enabled else "DEMO_ASSUMPTION_DISABLED"}
+
+@router.post("/api/demo/{slot}/research-policy/approve")
+def approve_research_policy(slot:str,body:ProfileApproval,request:Request):
+    local(request);key,view,real,_=scope(slot)
+    if real:raise HTTPException(403,"REAL_READ_ONLY")
+    if body.confirmation!="APPROVE HARD LIMITS":raise HTTPException(422,"Explicit hard limit approval required")
+    p=research_profile(slot,key,view)
+    from .instrument_profile import approve_policy
+    try:approve_policy(p,body.fingerprint)
+    except ValueError as exc:bad(exc)
+    state.command(slot,False)
+    market.write(slot,"research-check",{"id":uuid.uuid4().hex,"account_key":key[0],"symbol":key[2]})
+    return {"state":"APPROVAL_RECORDED"}
+
 @router.get("/api/demo/{slot}/bot")
 def bot(slot:str):
     key,view,real,store=scope(slot)
-    return {"snapshot":snapshot(slot,key,view),"config":store.config(*key),"currency":view.get("currency"),
+    cfg=store.config(*key)
+    return {"snapshot":snapshot(slot,key,view),"config":cfg,
+            "demo_validation":"DIRECT_DEMO_ENABLED" if cfg.get("demo_direct") else
+                "APPROVED_FOR_DEMO" if strategy_versions.approved(store,*key,cfg["version"]) else "DEMO_VALIDATION_PENDING",
+            "currency":view.get("currency"),
             "equity":view.get("equity"),"balance":view.get("balance"),"real_read_only":real}
 
 @router.get("/api/demo/{slot}/bot/config")
@@ -65,14 +131,24 @@ def save_config(slot:str,body:ConfigBody,request:Request):
     local(request)
     key,view,real,store=scope(slot)
     try:
-        cfg=validate_config(body.config,real=real)
+        values=dict(body.config)
+        p=research_profile(slot,key,view)
+        if p and p.get("binding"):
+            values.update(profile_binding=p["binding"],cost_model=p["cost"]["model"])
+        cfg=validate_config(values,real=real)
+        if cfg.get("demo_direct"):
+            if real or not view.get("demo_verified") or view.get("account_mode")!="DEMO":
+                raise ValueError("VERIFIED_DEMO_REQUIRED")
+            if body.confirmation!="DIRECT DEMO":raise ValueError("EXPLICIT_DIRECT_DEMO_CONFIRMATION_REQUIRED")
         strategy_versions.params_for(store,*key,cfg["version"])
         if cfg["policy"]=="DYNAMIC_RISK_V1" and cfg["mode"] in ("SHADOW","DEMO_AUTO"):
             snap=snapshot(slot,key,view)
             if not snap or not snap.get("instrument_binding") or cfg.get("profile_binding")!=snap["instrument_binding"]:
                 raise ValueError("VERIFIED_PROFILE_BINDING_REQUIRED")
-        if cfg["mode"]=="DEMO_AUTO" and not strategy_versions.approved(store,*key,cfg["version"]):
+        if cfg["mode"]=="DEMO_AUTO" and not strategy_versions.demo_eligible(store,*key,cfg):
             raise ValueError("APPROVED_VERSION_REQUIRED")
+        if cfg["mode"]=="DEMO_AUTO" and not strategy_versions.is_v2(store,*key,cfg["version"]):
+            raise ValueError("V2_DEMO_VALIDATION_REQUIRED")
         # Stop the existing control before changing any risk or mode setting.
         if not real:state.command(slot,False)
         revision=store.save_config(*key,body.expected_revision,cfg)
@@ -92,17 +168,23 @@ def control(slot:str,body:ControlBody,request:Request):
     if body.action not in ("ARM","START","PAUSE","KILL"):raise HTTPException(422,"INVALID_ACTION")
     if body.action in ("ARM","START"):
         from .main import demo_control_enabled
-        if not (demo_control_enabled() and view.get("demo_verified") and view.get("tick_fresh") and
-                view.get("market_state")=="LIVE" and cfg["mode"]=="DEMO_AUTO" and
+        if (cfg.get("cost_model") or {}).get("demo_assumption"):
+            from .demo_cost_assumption import current,MODEL
+            p=research_profile(slot,key,view)
+            cost=current(p.get("cost_scope"),p.get("fingerprint"),view.get("currency")) if p else None
+            if (not cost or cfg["cost_model"]!=MODEL or not p.get("binding") or
+                p["binding"]!=cfg.get("profile_binding")):
+                raise HTTPException(409,"DEMO_COST_ASSUMPTION_CHANGED")
+        if not (demo_control_enabled() and view.get("demo_verified") and view.get("bot_market_state")=="LIVE" and
+                cfg["mode"]=="DEMO_AUTO" and
                 cfg["policy"]=="DYNAMIC_RISK_V1" and cfg["risk_value"] is not None and cfg["cost_model"] and
                 cfg.get("profile_binding") and cfg["profile_binding"]==snap.get("instrument_binding") and
-                strategy_versions.approved(store,*key,cfg["version"])):
+                strategy_versions.is_v2(store,*key,cfg["version"]) and
+                strategy_versions.demo_eligible(store,*key,cfg)):
             raise HTTPException(409,"DEMO_GUARDS_NOT_READY")
         if body.action=="ARM" and body.confirmation!="ARM DEMO":
             raise HTTPException(422,"Explicit ARM DEMO confirmation required")
         if body.action=="START" and not snap.get("armed"):raise HTTPException(409,"ARM_REQUIRED")
-        if body.action=="START" and (snap.get("risk") or {}).get("reason")!="READY":
-            raise HTTPException(409,"RISK_PREVIEW_NOT_READY")
         if (view.get("positions_data") is None or view.get("orders_data") is None or
                 view.get("positions_data") or view.get("orders_data") or view.get("reconciliation_required")):
             raise HTTPException(409,"ACCOUNT_NOT_FLAT_OR_RECONCILED")
@@ -185,6 +267,7 @@ def evaluate(slot:str,body:LearnBody,request:Request):
 @router.post("/api/demo/{slot}/learning/approve-demo")
 def approve(slot:str,body:LearnBody,request:Request):
     local(request)
+    if body.action!="APPROVE":raise HTTPException(422,"EXPLICIT_APPROVAL_REQUIRED")
     key,view,real,store=scope(slot)
     if real:raise HTTPException(403,"REAL_READ_ONLY")
     if (view.get("positions_data") is None or view.get("orders_data") is None or
@@ -212,7 +295,7 @@ def rollback(slot:str,body:LearnBody,request:Request):
     if not proposal:raise HTTPException(404,"Proposal not found")
     cfg=store.config(*key);rev=cfg.pop("revision")
     state.command(slot,False)
-    cfg.update(version=proposal["baseline"],mode="SHADOW",policy="DYNAMIC_RISK_V1")
+    cfg.update(version=proposal["baseline"],mode="SHADOW",policy="DYNAMIC_RISK_V1",demo_direct=False)
     try:
         validate_config(cfg)
         revision=store.save_config(*key,rev,cfg)

@@ -75,8 +75,14 @@ def scan(*, slot, symbol, zone, reaction, frames, config, now, bid, ask):
                            "observed":last.closed_at_msc,"threshold":reaction_at},
                           {"id":"lower_structure_break","passed":structural,"observed":c.close,"threshold":edge}]
                 if slot == "wyckoff":
-                    checks.append({"id":"range_recovery","passed":bool(zone.context.get("range_low") or
-                                   zone.context.get("pending")),"observed":zone.kind})
+                    phase="SOS / Phase D" if d==1 else "SOW / Phase D"
+                    confirmed=any(e.get("kind")==phase and e.get("confirmed_at","")>=zone.known_bar_time
+                                  for e in zone.context.get("structure",[]))
+                    if config.get("_auto_v2"):
+                        checks.append({"id":"confirmed_phase","passed":confirmed,"observed":phase})
+                    else:
+                        checks.append({"id":"range_recovery","passed":bool(zone.context.get("range_low") or
+                                       zone.context.get("pending")),"observed":zone.kind})
                     checks.append({"id":"tick_activity","passed":c.volume >= .7*median(b.volume for b in prior),
                                    "observed":c.volume,"threshold":.7*median(b.volume for b in prior)})
                 elif slot == "smc":
@@ -96,6 +102,22 @@ def scan(*, slot, symbol, zone, reaction, frames, config, now, bid, ask):
                                    "observed":zone.context.get("methods",[])})
                 entry = ask if d==1 else bid
                 sl = zone.invalidation_level
+                if config.get("_auto_v2"):
+                    # A confirmed pivot after the zone reaction and before the break
+                    # invalidates this lower-timeframe hypothesis if breached.
+                    from .advanced import confirmed_pivot
+                    candles=[b.candle for b in bars]
+                    pivots=[p for i in range(4,len(bars)-1) if (p:=confirmed_pivot(candles,i,2))
+                            and p.kind==-d and bars[p.index].opened_at_msc>=reaction_at]
+                    if pivots:
+                        anchor=pivots[-1]
+                        buffer=max(float(config.get("_tick_size") or 0),ask-bid)
+                        anchored=anchor.price-d*buffer
+                        if sl is not None and entry and (anchored-sl)*d>0 and (entry-anchored)*d>0:
+                            sl=anchored
+                            checks.append({"id":"confirmed_entry_invalidation","passed":True,"observed":sl,
+                                           "threshold":anchor.price,"buffer":buffer,
+                                           "evidence_id":stable_id("entry-pivot",tf,bars[anchor.index].opened_at_msc)})
                 valid_stop = sl is not None and (entry-sl)*d > 0
                 checks.append({"id":"structural_stop","passed":valid_stop,"observed":sl})
                 reason = "CONDITIONS_PENDING"
@@ -104,7 +126,7 @@ def scan(*, slot, symbol, zone, reaction, frames, config, now, bid, ask):
                     rid = reaction.get("reaction_id") or reaction.get("id")
                     cid = stable_id("entry",slot,zone.setup_id,zone.id,tf,last.opened_at_msc,config["version"])
                     candidate = EntryCandidate(cid,zone.setup_id,zone.id,slot,config["version"],
-                        ENTRY_VERSION,symbol,zone.direction,config["context_timeframes"][0],
+                        "mtf-entry-2.0" if config.get("_auto_v2") else ENTRY_VERSION,symbol,zone.direction,config["context_timeframes"][0],
                         config["setup_timeframe"],tf,now,last.opened_at_msc,
                         last.closed_at_msc + __import__(__package__+".quad_market",fromlist=["TIMEFRAMES"]).TIMEFRAMES[tf]*1000,
                         entry,sl,sl,None,evidence,tuple(checks),rid,reaction.get("closed_signal_id"),"CANDIDATE")

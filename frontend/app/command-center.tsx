@@ -34,7 +34,7 @@ function Chart({bars,events}:{bars:Candle[];events:Event[]}){
 export default function CommandCenter({datasets,selected,setSelected,bars}:{datasets:{id:string;name:string;source:string}[];selected:string;setSelected:(s:string)=>void;bars:Candle[]}){
  const [panels,setPanels]=useState<Panel[]>([]),[sync,setSync]=useState(false),[apiOnline,setApiOnline]=useState(false),[mode,setMode]=useState<"research"|"demo">("demo"),[annotations,setAnnotations]=useState<{strategy:string;events:Event[]}[]>([]),[results,setResults]=useState<Result[]>([]),[expanded,setExpanded]=useState<string|null>(null),[journal,setJournal]=useState<Record<string,unknown>[]>([]),[busy,setBusy]=useState(false),[error,setError]=useState(""),[balance,setBalance]=useState(10000),[units,setUnits]=useState(1000),[basis,setBasis]=useState<"mid"|"bid">("mid"),[point,setPoint]=useState(.00001),[stop,setStop]=useState(200),[take,setTake]=useState(400);
  const [launcher,setLauncher]=useState<LauncherHealth|null>(null),[dbHealth,setDbHealth]=useState(false);
- const [runtime,setRuntime]=useState<Runtime|null>(null),[allReady,setAllReady]=useState(false);
+ const [runtime,setRuntime]=useState<Runtime|null>(null);
  const onPanel=useCallback((p:QuadPanel)=>setPanels(old=>{
   const previous=old.find(x=>x.slot===p.slot);
   if(p.state==="SWITCH_PENDING"||p.state==="PROFILE_MISMATCH")return [...old.filter(x=>x.slot!==p.slot),p];
@@ -42,7 +42,7 @@ export default function CommandCenter({datasets,selected,setSelected,bars}:{data
    ((previous.stream_epoch||0)===(p.stream_epoch||0)&&(previous.generation||0)>(p.generation||0))))return old;
   return [...old.filter(x=>x.slot!==p.slot),p];
  }),[]);
- const onSummary=useCallback((aligned:boolean,ready:boolean)=>{setSync(aligned);setAllReady(ready);},[]);
+ const onSummary=useCallback((aligned:boolean,_ready:boolean)=>{setSync(aligned);},[]);
  useEffect(()=>{
   let alive=true,timer:ReturnType<typeof setTimeout>,lastSuccess=0;
   const poll=async()=>{
@@ -52,7 +52,7 @@ export default function CommandCenter({datasets,selected,setSelected,bars}:{data
    if(!alive)return;
    if(h.status==="fulfilled"&&h.value.status==="ok"){
     lastSuccess=Date.now();setApiOnline(true);setDbHealth(h.value.database==="postgresql");
-   }else if(Date.now()-lastSuccess>15000){setApiOnline(false);setDbHealth(false);setAllReady(false);}
+   }else if(Date.now()-lastSuccess>15000){setApiOnline(false);setDbHealth(false);}
    if(r.status==="fulfilled")setRuntime(r.value);
    if(l.status==="fulfilled")setLauncher(l.value);
    timer=setTimeout(poll,5000);
@@ -65,7 +65,7 @@ export default function CommandCenter({datasets,selected,setSelected,bars}:{data
  const control=async(slot:string,enabled:boolean)=>{setError("");try{await fetchApi(`/api/demo/${slot}/control`,{method:"POST",headers:{"X-Studio-Control":"local-demo"},body:JSON.stringify({enabled})})}catch(e){setError((e as Error).message)}};
  const connected=panels.filter(p=>p.connected).length;
  return <div className="cc">
- <div className="cc-toolbar"><div className="inline"><button className={mode==="research"?"primary":"ghost"} onClick={()=>setMode("research")}>Historical research</button><button className={mode==="demo"?"primary":"ghost"} onClick={()=>setMode("demo")}>MT5 Terminals</button></div><span className="cc-badge">{mode==="research"?"HISTORICAL · NOT LIVE":"DEMO / MARKET DATA"}</span><span>{apiOnline?`${connected}/4 connected`:"Backend offline"} · {sync?"Bar timestamps aligned":"Not synchronized"}</span>{mode==="demo"&&<button className="primary" disabled={!apiOnline||!allReady} onClick={()=>void control("all",true)}>Start all demo</button>}<button className="cc-stop" onClick={()=>void control("all",false)} disabled={!apiOnline}>Ⅱ Pause all</button></div>
+ <div className="cc-toolbar"><div className="inline"><button className={mode==="research"?"primary":"ghost"} onClick={()=>setMode("research")}>Historical research</button><button className={mode==="demo"?"primary":"ghost"} onClick={()=>setMode("demo")}>MT5 Terminals</button></div><span className="cc-badge">{mode==="research"?"HISTORICAL · NOT LIVE":"DEMO / MARKET DATA"}</span><span>{apiOnline?`${connected}/4 connected`:"Backend offline"} · {sync?"Bar timestamps aligned":"Not synchronized"}</span>{mode==="demo"&&<span>Arm / Start in Bot Control</span>}<button className="cc-stop" onClick={()=>void control("all",false)} disabled={!apiOnline}>Ⅱ Pause all</button></div>
  {mode==="demo"&&<div className="hint">Runtime Health · Launcher {launcher?.mode||"Manual"} / {launcher?.state||"Offline"} · PostgreSQL {dbHealth?"Ready":"Unavailable"} · API {apiOnline?"Ready":"Offline"} · Web Ready · MT5 {connected}/4 · Fresh {panels.filter(p=>p.tick_fresh&&p.connected).length}/4 · {runtime?.runtime_mode||"Unavailable"} · Demo control {runtime?.demo_control_enabled?"enabled":"disabled"} · Storage {runtime?.storage_id||"—"}</div>}
  {error&&<div className="alert" role="alert">{error}</div>}
  {mode==="research"?<div className="cc-config"><label>Dataset<select value={selected} onChange={e=>setSelected(e.target.value)}>{datasets.map(d=><option key={d.id} value={d.id}>{d.name}</option>)}</select></label><label>Initial balance<input type="number" min={100} value={balance} onChange={e=>setBalance(+e.target.value)}/></label><label>Units<input type="number" min={1} value={units} onChange={e=>setUnits(+e.target.value)}/></label><label>Price basis<select value={basis} onChange={e=>setBasis(e.target.value as "mid"|"bid")}><option value="mid">Mid</option><option value="bid">Bid (MT5)</option></select></label><label>Point<input type="number" step="any" min="0.00000001" value={point} onChange={e=>setPoint(+e.target.value)}/></label><label>Stop points<input type="number" min={1} value={stop} onChange={e=>setStop(+e.target.value)}/></label><label>Take points<input type="number" min={1} value={take} onChange={e=>setTake(+e.target.value)}/></label><button className="primary" disabled={busy||!selected} onClick={()=>void compare()}>{busy?"Running…":"Run all 4 • holdout"}</button></div>:<div className="hint">Mỗi slot dùng một MT5 portable riêng. Profile REAL chỉ đọc dữ liệu và phân tích. Pause chặn lệnh demo mới, không đóng vị thế.</div>}

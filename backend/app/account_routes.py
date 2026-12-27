@@ -24,6 +24,13 @@ class Profile(StrictBody):
 class Switch(StrictBody):
     profile_id:str=Field(min_length=1,max_length=80)
     expected_generation:int=Field(ge=0)
+class ProfileEdit(StrictBody):
+    label:str=Field(min_length=1,max_length=80)
+    login:int|None=Field(default=None,gt=0,lt=2**63)
+    server:str=Field(min_length=1,max_length=128)
+    terminal_id:str=Field(min_length=1,max_length=80)
+    symbol:str=Field(min_length=1,max_length=128)
+    timeframe:str=Field(min_length=1,max_length=8)
 class Empty(StrictBody): pass
 
 def store(): return AccountStore()
@@ -80,6 +87,16 @@ def add_account(body:Profile,request:Request):
         return safe_profile(store().read(),pid)
     except ValueError as e:raise HTTPException(400,str(e)) from None
     except (RuntimeError,OSError):raise HTTPException(409,"Account manager unavailable or busy") from None
+
+@router.post("/api/demo/accounts/{pid}/edit")
+def edit_account(pid:str,body:ProfileEdit,request:Request):
+    native(request)
+    try:
+        edited=store().edit(pid,**body.model_dump())
+        return safe_profile(store().read(),edited)
+    except ValueError as e:raise HTTPException(400,str(e)) from None
+    except RuntimeError as e:raise HTTPException(409,str(e)) from None
+    except OSError:raise HTTPException(409,"Account manager unavailable or busy") from None
 
 @router.post("/api/demo/accounts/{pid}/mark-real-read-only")
 def mark_real_read_only(pid:str,body:Empty,request:Request):

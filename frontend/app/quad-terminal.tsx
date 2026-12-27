@@ -644,8 +644,7 @@ function Terminal({slot,panel,chart,health,insight,reaction,bot,pending,expanded
   <header className="qt-head"><div><span className="qt-number">TERMINAL {String(SLOTS.indexOf(slot)+1).padStart(2,"0")}</span>
    <h3>{NAMES[slot]}</h3><small>{real?"Real feed":"Demo "+String(SLOTS.indexOf(slot)+1).padStart(2,"0")} · {panel?.strategy_state==="POSITION_OPEN"?"POSITION OPEN · NO NEW ENTRY":panel?.strategy_state||panel?.state||"OFFLINE"}</small></div>
    <div className="qt-actions"><AccountManager slot={slot}/><span className={"qt-state "+(live?"live":"")}>{loading?"Selecting":live?"MT5 LIVE":panel?.connected?"Connected · "+(panel.market_state||"Stale"):"Offline"}</span>
-    {!real&&<><button disabled={visibleBot?.policy==="DYNAMIC_RISK_V1"||!panel?.start_ready||!health?.connected||!matching||loading} title={panel?.risk?.blocked_reason as string||"Start demo strategy"} onClick={()=>onControl(slot,true)}>Start Demo Strategy</button>
-    <button onClick={()=>onControl(slot,false)}>Pause</button></>}{real&&<span className="cc-badge">ANALYSIS ONLY</span>}<button onClick={expand}>{expanded?"Collapse terminal":"Maximize"}</button></div>
+    {!real&&<button onClick={()=>onControl(slot,false)}>Pause</button>}{real&&<span className="cc-badge">ANALYSIS ONLY</span>}<button onClick={expand}>{expanded?"Collapse terminal":"Maximize"}</button></div>
   </header>
   <div className="qt-feed"><span>MT5 {panel?.terminal_process||"Unknown"}</span>
    <span>Account {real?(panel?.connected?"REAL FEED · READ ONLY":panel?.connection_state||"Unverified"):panel?.demo_verified&&panel.connected?"Demo verified":panel?.connection_state||"Unverified"}</span>

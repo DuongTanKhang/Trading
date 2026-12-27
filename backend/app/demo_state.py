@@ -104,7 +104,7 @@ def status(slot, *, include_private=False):
         if state in ("PAUSED", "RUNNING", "READ_ONLY") and not connected:
             state = "OFFLINE"
     if "market_state" in v:
-        tick_fresh = bool(tick_fresh and connected and v.get("market_state") == "LIVE")
+        tick_fresh = bool(tick_fresh and connected)
     if connected and not tick_fresh:
         state = "STALE_FEED"
     # Only publish known telemetry. Never pass through paths or account credentials.
@@ -114,7 +114,8 @@ def status(slot, *, include_private=False):
               "history", "risk", "reason", "instrument", "trade_ready", "reconciliation_required",
               "account_details", "positions_data", "orders_data", "history_data", "strategy_history_data", "generation", "stream_id", "bar_open_time_msc", "stream_epoch", "connection_state",
               "market_state", "strategy_state", "catalog_state", "diagnostic", "entry_allowed", "bar_open_time_msc", "terminal_process",
-              "broker_server", "masked_login", "portfolio_state", "portfolio_updated_at")
+              "broker_server", "masked_login", "portfolio_state", "portfolio_updated_at", "bot_market_state", "bot_time_verification",
+              "time_verification", "terminal_verified", "quote_available")
     result = {k: v[k] for k in fields if k in v}
     control = read(slot, "control", {})
     result.update(account_mode=mode,account_verified=bool(connected and (v.get("account_verified") or v.get("demo_verified"))),

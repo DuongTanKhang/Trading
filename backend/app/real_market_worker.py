@@ -13,6 +13,7 @@ from . import market_portfolio as portfolio
 from .signal_insights import SignalStore, build, unavailable
 from .strategies import validate_params
 from .worker_common import bars_from_rates, stop_requested, utc, worker_lock
+from .time_basis_verification import TimeMappedTick, mapped_rates, resolve_entry_time
 
 
 class ReadOnlySessionError(RuntimeError):
@@ -106,6 +107,15 @@ class RealMarketReader:
         self.verify_session()
         return sdk(self._mt,"RESEARCH_MARGIN_CALC",self._mt.order_calc_margin,*args)
 
+    def read_deals(self):
+        from datetime import datetime, timedelta, timezone
+        self.verify_session()
+        end=datetime.now(timezone.utc)
+        rows=sdk(self._mt,"RESEARCH_HISTORY_READ",self._mt.history_deals_get,end-timedelta(days=30),end)
+        self.verify_session()
+        names="ticket time_msc type entry position_id volume commission swap fee symbol".split()
+        return [{name:getattr(r,name,None) for name in names} for r in rows]
+
     def close(self):
         self._mt.shutdown()
 
@@ -117,6 +127,13 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
         import MetaTrader5 as mt
     path=terminal_path(store.read()["terminals"][profile["terminal_id"]]["path"])
     reader=RealMarketReader(mt,profile,path)
+    from .time_basis_verification import TimeVerifier, entry_time_check
+    time_verifier=TimeVerifier()
+    from .instrument_profile import ProfileMonitor, resolved_risk
+    profile_monitor=ProfileMonitor()
+    research_profile=None
+    research_at=0
+    research_request=None
     key=profile_key(profile)
     diag=Diagnostics(slot)
     from .reaction_adapter import AsyncReactionAdapter
@@ -129,6 +146,7 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
     connected=False
     research_day=research_equity=research_peak=None
     selected=chart=forming_time=last_tick=None
+    chart_offset=0
     catalog_at=status_at=history_retry=0
     symbols={}
     refresh_seen=None
@@ -245,16 +263,29 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
                     wait(1)
                     continue
                 info=reader.select_symbol(symbol)
-                try:tick=reader.read_tick(symbol)
-                except StageError:tick=None
-                try:forming_rows,bad=market.available_rates(reader.read_bars(symbol,getattr(mt,"TIMEFRAME_"+tf),0,1))
+                try:raw_tick=reader.read_tick(symbol)
+                except StageError:raw_tick=None
+                terminal=mt.terminal_info()
+                source_raw=int(getattr(raw_tick,"time_msc",0)) or None
+                bot_time=resolve_entry_time(time_verifier,
+                    lambda:reader.read_bars(symbol,mt.TIMEFRAME_M1,0,2),
+                    account_key=key,login=profile["login"],server=profile["server"],terminal_path=path,
+                    data_path=getattr(terminal,"data_path",""),build=getattr(terminal,"build",None),
+                    symbol=symbol,tick_ms=source_raw,max_age_ms=10000)
+                offset=bot_time.get("time_offset_ms") or 0
+                if chart is not None and chart_offset!=offset:
+                    chart=forming_time=None
+                    history_retry=0
+                chart_offset=offset
+                tick=TimeMappedTick(raw_tick,offset) if raw_tick else None
+                try:forming_rows,bad=market.available_rates(mapped_rates(reader.read_bars(symbol,getattr(mt,"TIMEFRAME_"+tf),0,1),offset))
                 except StageError:forming_rows,bad=[],1
                 forming=forming_rows[0] if forming_rows and not bad else None
                 opening=forming["time"] if forming else None
                 if chart is None or opening!=forming_time or history_retry and now>=history_retry:
                     closed=[];events=[]
                     try:
-                        raw=reader.read_bars(symbol,getattr(mt,"TIMEFRAME_"+tf),1,300)
+                        raw=mapped_rates(reader.read_bars(symbol,getattr(mt,"TIMEFRAME_"+tf),1,300),offset)
                         closed,rejected=market.available_rates(raw)
                         if forming and closed and closed[-1]["time"]>=forming["time"]:
                             closed=[];rejected+=1
@@ -291,12 +322,21 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
                     market.write(slot,"chart",chart)
                 source=int(getattr(tick,"time_msc",0)) or None
                 bid=market.finite(getattr(tick,"bid",None));ask=market.finite(getattr(tick,"ask",None))
-                age=now-source/1000 if source else None
+                observed_now=time.time()
+                age=observed_now-source/1000 if source else None
                 sane=bool(age is not None and age>=0 and forming and forming["time"]<=source and bid and ask and 0<bid<=ask)
                 fresh=bool(sane and age<=10)
-                market_state="LIVE" if fresh else "STALE" if sane else "WAITING_FOR_TICK"
+                time_check=time_verifier.check(account_key=key,login=profile["login"],server=profile["server"],
+                    terminal_path=path,data_path=getattr(terminal,"data_path",""),build=getattr(terminal,"build",None),
+                    symbol=symbol,timeframe=tf,now_ms=int(observed_now*1000),tick_ms=source_raw,
+                    forming_ms=opening+offset if opening is not None else None,
+                    previous_ms=chart["closed_bars"][-1]["time"]+offset if chart["closed_bars"] else None,
+                    interval=market.TIMEFRAMES.get(tf),max_age_ms=10000)
+                verified=time_check["status"]=="VERIFIED"
+                bot_live=bool(bot_time["status"]=="VERIFIED" and bid and ask and 0<bid<=ask)
+                market_state="LIVE" if fresh and verified else "TIME_BASIS_UNVERIFIED" if fresh else "STALE" if sane else "WAITING_FOR_TICK"
                 tick_data={"bid":bid,"ask":ask,"last":market.finite(getattr(tick,"last",None)),
-                           "source_time_msc":source,"received_at_msc":int(now*1000)}
+                           "source_time_msc":source,"raw_source_time_msc":source_raw,"received_at_msc":int(now*1000)}
                 fingerprint=(source,bid,ask,tick_data["last"])
                 new_tick=last_tick is not None and fingerprint!=last_tick
                 last_tick=fingerprint
@@ -304,17 +344,35 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
                 reader.verify_session()
                 try:
                     account=reader._verified_account
+                    check=(market.read(slot,"research-check",{}) or {}).get("id")
+                    if (not research_profile or research_profile.get("symbol")!=symbol or
+                        now-research_at>=30 or check!=research_request):
+                        if check!=research_request:profile_monitor.cache.clear()
+                        try:deals=reader.read_deals()
+                        except StageError:deals=[]
+                        research_profile=profile_monitor.update(account_key=key,slot=slot,symbol=symbol,
+                            server=profile["server"],info=info,currency=getattr(account,"currency",None),
+                            base=research_limits(symbol),deals=deals,fills=[],now_msc=int(now*1000),research_only=True)
+                        research_profile={**research_profile,"spread_observations":profile_monitor.observe_spread(
+                            (key,slot,symbol),tick,getattr(info,"point",None),int(now*1000))}
+                        reader.verify_session()
+                        market.write(slot,"research-profile",{**research_profile,"account_key":key,"symbol":symbol,
+                            "stream_id":stream,"stream_epoch":epoch,"updated_at_msc":int(now*1000),"request_id":check})
+                        research_at=now;research_request=check
+                    if tick:profile_monitor.observe_spread((key,slot,symbol),tick,getattr(info,"point",None),int(now*1000),False)
+                    research_risk=resolved_risk(research_limits(symbol),research_profile)
                     day=int(now//86400)
                     if day!=research_day:
                         research_day,research_equity=day,float(getattr(account,"equity",0) or 0)
                     equity=float(getattr(account,"equity",0) or 0)
                     research_peak=max(research_peak or equity,equity)
                     bot.step(slot=slot,account_key=key,symbol=symbol,stream=stream,epoch=epoch,
-                        display_generation=generation,read=lambda frame,start,count:
-                            reader.read_bars(symbol,getattr(mt,"TIMEFRAME_"+frame),start,count),
+                        display_generation=generation,read=lambda frame,start,count: mapped_rates(
+                            reader.read_bars(symbol,getattr(mt,"TIMEFRAME_"+frame),start,count),offset),
                         info=info,tick=tick,account=research_account(account),
                         ledger={"day_start_equity":research_equity,"peak":research_peak},
-                        base={**research_limits(symbol),"params":params},live=fresh,
+                        base={**research_limits(symbol),"params":params,"research_profile":research_profile,
+                              "research_risk":research_risk},live=bot_live,
                         mt=ReadOnlyEstimator(reader))
                 except Exception as exc:
                     bot.interrupt(slot)
@@ -323,19 +381,22 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
                     "stream_id":stream,"stream_epoch":epoch,"chart_revision":chart["chart_revision"],
                     "sequence":sequence,"price_basis":{0:"bid",1:"last"}.get(getattr(info,"chart_mode",None),"unknown"),
                     "forming_bar":forming,"tick":tick_data,"market_state":market_state,"max_tick_age_sec":10,
-                    "basis_verified":bool(sane and opening and market.TIMEFRAMES.get(tf) and
-                        opening <= source < opening+market.TIMEFRAMES[tf]*1000),
+                    "basis_verified":verified,
                     "bar_open_time_msc":opening,"worker_published_at_ms":int(now*1000)})
                 market.write(slot,"market",{"slot":slot,"symbol":symbol,"timeframe":tf,"generation":generation,
                     "stream_id":stream,"stream_epoch":epoch,"chart_revision":chart["chart_revision"],
                     "sequence":sequence,"new_tick":new_tick,"digits":int(info.digits),"point":market.finite(info.point),
                     "price_basis":{0:"bid",1:"last"}.get(getattr(info,"chart_mode",None),"unknown"),
                     "max_tick_age_sec":10,"forming_bar":forming,"tick":tick_data,"market_state":market_state,
-                    "bar_open_time_msc":opening,"time_basis":"observed" if sane else None,
+                    "bar_open_time_msc":opening,"time_basis":"verified" if verified else "observed" if sane else None,
+                    "time_verification":time_check,"bot_time_verification":bot_time,"account_verified":True,"terminal_verified":True,
+                    "quote_available":bool(bid and ask),"tick_fresh":fresh,
                     "expected_bar_close_time_msc":market.close_time(tf,forming,chart["closed_bars"]) if fresh else None,
                     "worker_published_at_ms":int(now*1000)})
                 if now-status_at>=2:
                     publish("CONNECTED_MARKET_DATA",extra={"symbol":symbol,"timeframe":tf,"generation":generation,
+                        "time_verification":time_check,"terminal_verified":True,"quote_available":bool(bid and ask),
+                        "bot_time_verification":bot_time,"bot_market_state":"LIVE" if bot_live else "TIME_BASIS_UNVERIFIED",
                         "market_state":market_state,"tick_epoch":source/1000 if source else None,"tick_max_age_sec":10,
                         "tick_time":utc(source/1000) if source else None,"bid":bid,"ask":ask,
                         "spread_points":(ask-bid)/info.point if bid and ask and info.point else None,

@@ -123,6 +123,25 @@ class SwitchController:
             self.store.phase(slot, r["request_id"], result, reason)
             self.jobs.pop(slot, None)
 
+    def can_release_read_only_session(self, slot, r):
+        """Allow leaving a mismatched read-only session without logging back into Real."""
+        d = self.store.read()
+        old = d["profiles"][r["old_profile_id"]]
+        target = d["profiles"][r["profile_id"]]
+        if (account_mode(old) != AccountMode.REAL_READ_ONLY or account_mode(target) != AccountMode.DEMO
+            or old["terminal_id"] != target["terminal_id"]): return False
+        proc = self.sup.processes.get(slot)
+        if not proc or proc.poll() is not None or not same_process(self.sup.records.get(slot, {})): return False
+        v = state.read(slot,"status",{}) or {}
+        if not (v.get("storage_id") == state.storage_id() and 0 <= time.time()-v.get("heartbeat",0) < 60
+                and v.get("account_mode") == "REAL_READ_ONLY" and v.get("armed") is False
+                and v.get("connected") is False and v.get("state") == "BLOCKED"
+                and v.get("configured_key") == profile_key(old)
+                and v.get("connection_state") == "ACCOUNT_MISMATCH"): return False
+        # A read-only worker cannot submit trades. Never release a slot with unresolved intents.
+        ledger = IntentLedger(self.sup.state/"intents.sqlite")
+        return not ledger.outstanding(slot, identity(old["server"],old["login"]))
+
     def advance(self, slot, r, job):
         rid = r["request_id"]
         age = time.monotonic()-job["since"]
@@ -147,6 +166,8 @@ class SwitchController:
             state.command(slot, False)
             self.phase(slot,r,"VALIDATING_OLD_ACCOUNT",job)
         elif phase == "VALIDATING_OLD_ACCOUNT":
+            if self.can_release_read_only_session(slot,r):
+                self.phase(slot,r,"PAUSING",job); return
             ack = self.sup.state/(slot+".switch-validation.json")
             try: a=json.loads(ack.read_text(encoding="utf-8"))
             except (OSError,ValueError): a={}

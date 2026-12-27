@@ -10,7 +10,6 @@ import type {Row} from "./learning-types";
 
 export const BOT_TABS=["Entry Scanner","Bot Control","Risk","Bot Journal","Learning"] as const;
 export type BotTab=typeof BOT_TABS[number];
-const frames=["M1","M3","M5","M15","M30","H1","H4"];
 
 export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;tab:BotTab;bot?:BotSnapshot;
  real:boolean;focus:(tf:string,time:number)=>void;session:string}){
@@ -52,9 +51,14 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
  }
  function save(){
   if(!config)return;
+  let confirmation="";
+  if(config.demo_direct){
+   confirmation=window.prompt("DEMO trực tiếp bỏ kiểm tra Learning và có thể đặt lệnh sau Arm/Start. Nhập DIRECT DEMO để xác nhận.")||"";
+   if(confirmation!=="DIRECT DEMO")return;
+  }
   const {revision,...values}=config;
   if(!window.confirm("Lưu cấu hình và tạm dừng quyền mở lệnh mới?"))return;
-  void run("/bot/config",{expected_revision:revision,config:values});
+  void run("/bot/config",{expected_revision:revision,config:values,confirmation});
  }
  function control(action:"ARM"|"START"|"PAUSE"|"KILL"){
   if(!bot?.session_nonce)return;
@@ -72,29 +76,38 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
   {tab==="Bot Control"&&<div className="qt-bot-section">
    <strong>{real?"REAL_READ_ONLY":bot?.mode||"OBSERVE"} · {bot?.state||"WAIT"}</strong>
    <span>{bot?.reason||"Đang chờ worker"} · {bot?.version||"—"}</span>
-   {config&&<><label>Policy <select value={config.policy} onChange={e=>edit({...config,policy:e.target.value as BotConfig["policy"]})}>
-    <option>LEGACY_FIXED</option><option>DYNAMIC_RISK_V1</option></select></label>
-    <label>Mode <select value={config.mode} onChange={e=>edit({...config,mode:e.target.value as BotConfig["mode"]})}>
+   {config?.cost_model?.demo_assumption&&<small>DEMO · chi phí giả định theo spread, chưa xác minh phí thực.</small>}
+   {!real&&<small>{config?.demo_direct?"DEMO trực tiếp · bỏ yêu cầu duyệt Learning.":
+     (envelope?.demo_validation||"DEMO_VALIDATION_PENDING")+" · Duyệt phiên bản trong Learning hoặc chọn DEMO trực tiếp."}</small>}
+   {config&&<><p>{config.version==="mtf-entry-1.0"||config.policy==="LEGACY_FIXED"?
+     "Cấu hình cũ đang được giữ nguyên":"Khung tự động · H4/H1 bối cảnh · H1/M30/M15 setup · M1/M3/M5 entry"}</p>
+    {(config.version==="mtf-entry-1.0"||config.policy==="LEGACY_FIXED")&&<button onClick={()=>{
+     if(window.confirm("Chuẩn bị cấu hình V2 ở chế độ Observe? Bạn cần lưu để áp dụng."))
+      edit({...config,version:"mtf-entry-2.0",policy:"DYNAMIC_RISK_V1",mode:"OBSERVE",
+       context_timeframes:["H4","H1"],setup_timeframe:"H1",profile_binding:null,cost_model:null});
+    }}>Chuẩn bị V2 · Observe</button>}
+    <label>Mode <select value={config.mode} onChange={e=>edit({...config,mode:e.target.value as BotConfig["mode"],
+      demo_direct:e.target.value==="DEMO_AUTO"&&!!config.demo_direct})}>
      {["OBSERVE","SHADOW","PAUSED",...(!real?["DEMO_AUTO"]:[])].map(m=><option key={m}>{m}</option>)}</select></label>
-    <label>Context TF <select value={config.context_timeframes[0]} onChange={e=>edit({...config,context_timeframes:[e.target.value]})}>
-     {frames.map(f=><option key={f}>{f}</option>)}</select></label>
-    <label>Setup TF <select value={config.setup_timeframe} onChange={e=>edit({...config,setup_timeframe:e.target.value})}>
-     {frames.map(f=><option key={f}>{f}</option>)}</select></label>
-    <span>Entry TF M1 / M3 / M5</span>
-    <label>Version <input value={config.version} onChange={e=>edit({...config,version:e.target.value})}/></label>
+    {!real&&config.mode==="DEMO_AUTO"&&config.policy==="DYNAMIC_RISK_V1"&&config.version==="mtf-entry-2.0"&&
+     <label><input type="checkbox" checked={!!config.demo_direct} onChange={e=>edit({...config,demo_direct:e.target.checked})}/>
+      DEMO trực tiếp · bỏ yêu cầu Shadow/Learning</label>}
+    <small>Phiên bản · {config.version}</small>
     {approved.length>0&&<small>Đã duyệt {approved.map(a=>String(a.version)).join(", ")}</small>}
-    <label>Exit policy · R <input type="number" min="0.1" max="10" step="0.1" value={config.target_r}
-     onChange={e=>edit({...config,target_r:Number(e.target.value)})}/></label>
+    <details><summary>Cài đặt nâng cao</summary><label>Phiên bản nghiên cứu
+     <input value={config.version} onChange={e=>edit({...config,version:e.target.value})}/></label>
+     <small>Thay đổi cần lưu và nghiệm thu lại. Chính sách V2 dùng các khung tự động.</small></details>
     {saveButton}</>}
    {!real&&<div className="qt-actions">
     <button disabled={busy||!bot?.session_nonce||bot.mode!=="DEMO_AUTO"||bot.armed} onClick={()=>control("ARM")}>Arm Demo</button>
-    <button disabled={busy||!bot?.armed||bot.running||bot.risk?.reason!=="READY"} onClick={()=>control("START")}>Start</button>
+    <button disabled={busy||!bot?.armed||bot.running} onClick={()=>control("START")}>Start</button>
     <button disabled={busy||!bot?.session_nonce} onClick={()=>control("PAUSE")}>Pause</button>
     <button disabled={busy||!bot?.session_nonce} onClick={()=>control("KILL")}>Kill switch</button>
    </div>}
    <p className="qt-muted">Pause và Kill chỉ dừng lệnh mới. SL/TP đã có trên broker được giữ nguyên.</p>
   </div>}
-  {tab==="Risk"&&config&&<><RiskCalculator config={config} setConfig={edit} envelope={envelope||undefined} bot={bot}/>{saveButton}</>}
+  {tab==="Risk"&&config&&<><RiskCalculator config={config} setConfig={edit} envelope={envelope||undefined} bot={bot}
+   slot={slot} session={session} act={run}/>{saveButton}</>}
   {tab==="Bot Journal"&&<><div className="qt-actions"><button onClick={()=>setJournalKind("reviews")}>Reviews</button>
    <button onClick={()=>setJournalKind("trades")}>Trade journal</button>
    <button onClick={()=>setJournalKind("decisions")}>Decisions</button></div>

@@ -339,6 +339,7 @@ class BotTests(unittest.TestCase):
 
     def test_runtime_shadow_candidate_pipeline(self):
         from app import autonomous_bot as runtime
+        from app import auto_mtf
         from dataclasses import replace
         _,zone,reaction,frames,_,_=self.candidate()
         now=int(time.time()*1000)
@@ -361,13 +362,14 @@ class BotTests(unittest.TestCase):
         binding=profile_binding(base,self.key[2],self.key[0],info)
         base["risk_profiles"]={self.key[2]:cfg["risk_profiles"]["X"]}
         binding=profile_binding(base,self.key[2],self.key[0],info)
-        config=validate_config({**DEFAULT,"mode":"SHADOW","policy":"DYNAMIC_RISK_V1",
+        config=validate_config({**DEFAULT,"mode":"SHADOW","policy":"DYNAMIC_RISK_V1","version":"mtf-entry-1.0",
+            "context_timeframes":["H1"],
             "risk_value":20,"cost_model":cfg["cost_model"],"profile_binding":binding})
         self.store.save_config(*self.key,0,config)
         bot=runtime.BotRuntime(store=self.store)
         try:
-            with patch.object(runtime,"ReactionEngine",return_value=engine), \
-                 patch.object(runtime,"analyze_with_insight",return_value=NS(states=[1])), \
+            with patch.object(auto_mtf,"ReactionEngine",return_value=engine), \
+                 patch.object(auto_mtf,"analyze_with_insight",return_value=NS(states=[1],events=[])), \
                  patch.object(runtime.MarketCache,"refresh",return_value=frames):
                 bot.step(slot=self.key[1],account_key=self.key[0],symbol=self.key[2],stream="s",epoch=1,
                     display_generation=0,read=Mock(),info=info,
@@ -382,7 +384,7 @@ class BotTests(unittest.TestCase):
             from app.real_research import ReadOnlyEstimator, research_limits, research_account
             account.currency="USD"
             real_store=BotStore(self.root/"real.sqlite")
-            limits=research_limits(self.key[2])
+            limits={**research_limits(self.key[2]),"risk_profiles":{self.key[2]:cfg["risk_profiles"]["X"]}}
             real_binding=profile_binding(limits,self.key[2],self.key[0],info)
             real_store.save_config(*self.key,0,{**config,"profile_binding":real_binding})
             estimator=ReadOnlyEstimator(NS(_mt=mt,calculate_profit=mt.order_calc_profit,
@@ -391,8 +393,8 @@ class BotTests(unittest.TestCase):
             self.assertFalse(hasattr(estimator,"order_check"))
             real_bot=runtime.BotRuntime(real=True,store=real_store)
             try:
-                with patch.object(runtime,"ReactionEngine",return_value=engine), \
-                     patch.object(runtime,"analyze_with_insight",return_value=NS(states=[1])), \
+                with patch.object(auto_mtf,"ReactionEngine",return_value=engine), \
+                     patch.object(auto_mtf,"analyze_with_insight",return_value=NS(states=[1],events=[])), \
                      patch.object(runtime.MarketCache,"refresh",return_value=frames):
                     real_bot.step(slot=self.key[1],account_key=self.key[0],symbol=self.key[2],stream="real-s",
                         epoch=1,display_generation=0,read=Mock(),info=info,
@@ -403,6 +405,48 @@ class BotTests(unittest.TestCase):
                 self.assertEqual(len(real_store.page(*self.key,"journey")["rows"]),1)
                 mt.order_check.assert_not_called();mt.order_send.assert_not_called()
             finally:real_bot.close("smc")
+        finally:bot.close("smc")
+
+    def test_v2_shadow_structural_plan_without_execution(self):
+        from app.autonomous_bot import BotRuntime
+        from dataclasses import replace
+        _,zone,reaction,frames,_,_=self.candidate()
+        now=int(time.time()*1000)
+        delta=now//60000*60000-1800000
+        frames={tf:{**f,"opening":now//3600000*3600000,
+                    "bars":tuple(replace(b,opened_at_msc=b.opened_at_msc+delta,
+                        closed_at_msc=b.closed_at_msc+delta,available_at_msc=now-1) for b in f["bars"])}
+                for tf,f in frames.items()}
+        for tf in ("H4","H1","M30","M15"):frames[tf]={**frames["M1"]}
+        zone=replace(zone,context={**zone.context,"structure":[{"kind":"EQH","price":110}]})
+        rt=NS(zone=zone,status="CONFIRMED",triggered_at_msc=reaction["triggered_at_msc"]+delta,
+              closed_signal_id="sig")
+        engine=NS(planner=NS(params={}),suspend=Mock(),
+                  events=[{"zone_id":zone.id,"phase":"TRIGGERED","id":"reaction"}])
+        mt,cfg,_,_,account,_,info,ledger=self.execution_fixture()
+        info.chart_mode=0
+        mt.order_calc_profit=lambda typ,s,v,e,x:(x-e)*v*10
+        base={**cfg,"risk_profiles":{self.key[2]:cfg["risk_profiles"]["X"]}}
+        binding=profile_binding(base,self.key[2],self.key[0],info)
+        self.store.save_config(*self.key,0,validate_config({**DEFAULT,"mode":"SHADOW","risk_value":20,
+            "profile_binding":binding,"cost_model":cfg["cost_model"]}))
+        bot=BotRuntime(store=self.store)
+        def update(**kwargs):
+            bot.registry.engines={"H1":engine}
+            return ({"H4":{"state":"READY","direction":1}},[1],{"H1":{"state":"WATCHING"}},[("H1",engine,rt)])
+        try:
+            with patch.object(bot.registry,"update",side_effect=update), \
+                 patch("app.autonomous_bot.MarketCache.refresh",return_value=frames), \
+                 patch("app.learning_scheduler.schedule"):
+                bot.step(slot=self.key[1],account_key=self.key[0],symbol=self.key[2],stream="s",epoch=1,
+                    display_generation=0,read=Mock(),info=info,
+                    tick=NS(bid=104,ask=104.01,last=104,time_msc=now),account=account,ledger=ledger,
+                    base=base,live=True,mt=mt,execute=Mock(side_effect=AssertionError("No execution")))
+            snap=market.read("smc","bot")
+            self.assertEqual(snap["plan"]["exit_source"],"LIQUIDITY_LEVEL",snap)
+            self.assertEqual(snap["risk"]["reason"],"READY")
+            self.assertEqual(snap["selection_policy"],"causal-method-policy-2.0")
+            mt.order_check.assert_not_called();mt.order_send.assert_not_called()
         finally:bot.close("smc")
 
     def execution_fixture(self):

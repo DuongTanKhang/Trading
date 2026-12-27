@@ -6,9 +6,10 @@ from . import demo_state as state
 
 SCHEMA = 1
 MODES = ("OBSERVE","SHADOW","DEMO_AUTO","PAUSED")
-DEFAULT = {"mode":"OBSERVE","policy":"LEGACY_FIXED","context_timeframes":["H1"],
+DEFAULT = {"mode":"OBSERVE","policy":"DYNAMIC_RISK_V1","context_timeframes":["H4","H1"],
            "setup_timeframe":"H1","entry_timeframes":["M1","M3","M5"],"risk_mode":"MONEY",
-           "risk_value":None,"cost_model":None,"profile_binding":None,"target_r":2.0,"version":"mtf-entry-1.0"}
+           "risk_value":None,"cost_model":None,"profile_binding":None,"target_r":2.0,"version":"mtf-entry-2.0",
+           "virtual_equity":None,"demo_direct":False}
 
 def encode(x):
     return json.dumps(x, allow_nan=False, sort_keys=True, separators=(",",":"))
@@ -121,6 +122,10 @@ def validate_config(body, *, real=False):
     if c["mode"] not in MODES or c["policy"] not in ("LEGACY_FIXED","DYNAMIC_RISK_V1"):
         raise ValueError("INVALID_MODE")
     if real and c["mode"]=="DEMO_AUTO":raise ValueError("REAL_READ_ONLY")
+    if type(c["demo_direct"]) is not bool:raise ValueError("INVALID_DEMO_DIRECT")
+    if c["demo_direct"] and (real or c["mode"]!="DEMO_AUTO" or c["policy"]!="DYNAMIC_RISK_V1" or
+                             c["version"]!="mtf-entry-2.0"):
+        raise ValueError("DIRECT_DEMO_REQUIRES_V2_DEMO_AUTO")
     if c["policy"]=="LEGACY_FIXED" and c["mode"] in ("SHADOW","DEMO_AUTO"):raise ValueError("DYNAMIC_POLICY_REQUIRED")
     frames=c["context_timeframes"]
     if not isinstance(frames,list) or not 1<=len(frames)<=3 or any(not isinstance(t,str) or not TIMEFRAMES.get(t) for t in frames):
@@ -133,17 +138,21 @@ def validate_config(body, *, real=False):
             re.fullmatch(r"[a-f0-9]{24}",c["profile_binding"])):
         raise ValueError("INVALID_PROFILE_BINDING")
     if c["risk_mode"] not in ("MONEY","EQUITY_PERCENT") or not (
-            c["version"]=="mtf-entry-1.0" or isinstance(c["version"],str) and
+            c["version"] in ("mtf-entry-1.0","mtf-entry-2.0") or isinstance(c["version"],str) and
             re.fullmatch(r"bot-[a-f0-9]{16}",c["version"])):
         raise ValueError("INVALID_RISK_OR_VERSION")
     if c["risk_value"] is not None and D(c["risk_value"])<=0:raise ValueError("INVALID_RISK_INPUT")
+    if c["virtual_equity"] is not None and (not real or D(c["virtual_equity"])<=0):
+        raise ValueError("INVALID_VIRTUAL_EQUITY")
     if c["policy"]=="DYNAMIC_RISK_V1" and c["mode"] in ("SHADOW","DEMO_AUTO") and c["risk_value"] is None:
         raise ValueError("RISK_BUDGET_REQUIRED")
     if not 0<D(c["target_r"])<=10:raise ValueError("INVALID_EXIT_POLICY")
     costs=c["cost_model"]
     if costs is not None:
         keys=("commission_per_lot","fee_per_lot","swap_reserve_per_lot","slippage_ticks")
-        if not isinstance(costs,dict) or set(costs)!=set(keys)|{"verified"} or costs["verified"] is not True:
+        from .demo_cost_assumption import MODEL
+        assumed=not real and costs==MODEL
+        if not assumed and (not isinstance(costs,dict) or set(costs)!=set(keys)|{"verified"} or costs["verified"] is not True):
             raise ValueError("COST_MODEL_UNVERIFIED")
         if any(D(costs[k])<0 for k in keys):raise ValueError("INVALID_COST_MODEL")
     return c

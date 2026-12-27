@@ -242,6 +242,32 @@ class AccountStore:
             return self.public(d,pid)
         return self.update(change)
 
+    def edit(self, pid, label, login, server, terminal_id, symbol, timeframe):
+        """Preserve account identities and their history when correcting login or server."""
+        def change(d):
+            p=d["profiles"].get(pid)
+            if not p or p.get("archived"): raise ValueError("Unknown or archived account")
+            if any(r["phase"] not in FINAL and pid in (r["profile_id"],r["old_profile_id"])
+                   for r in d["switches"].values()): raise RuntimeError("Account switch pending")
+            new_login=p["login"] if login is None else login
+            validate_profile(label,new_login,server,symbol,timeframe)
+            if terminal_id not in d["terminals"]: raise ValueError("Unknown terminal")
+            key=identity(server,new_login)
+            if key != identity(p["server"],p["login"]):
+                if any(identity(q["server"],q["login"])==key for q in d["profiles"].values()):
+                    raise ValueError("Account already saved")
+                new_id="profile-"+uuid.uuid4().hex
+                d["profiles"][new_id]={"id":new_id,"label":label.strip(),"login":new_login,
+                    "server":server.strip(),"terminal_id":terminal_id,"symbol":symbol.strip(),
+                    "timeframe":timeframe,"account_mode":account_mode(p).value}
+                return new_id
+            if terminal_id!=p["terminal_id"] and pid in d["assignments"].values():
+                raise RuntimeError("Cannot change the terminal of an assigned account")
+            p.update(label=label.strip(),server=server.strip(),terminal_id=terminal_id,
+                     symbol=symbol.strip(),timeframe=timeframe)
+            return pid
+        return self.update(change)
+
     @staticmethod
     def public(d, pid):
         p = d["profiles"][pid]

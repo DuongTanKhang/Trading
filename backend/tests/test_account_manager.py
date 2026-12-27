@@ -92,6 +92,36 @@ class AccountTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.store.request(IDS[0],pid,0)
         with self.assertRaises(ValueError):self.store.add("Duplicate",100," broker-0 ",
             d["profiles"][d["assignments"][IDS[0]]]["terminal_id"],"EURUSD","M15")
+
+    def test_edit_preserves_identity_history_and_assignments(self):
+        d=self.migrate();slot=IDS[0];pid=d["assignments"][slot];p=d["profiles"][pid]
+        args={k:p[k] for k in ("label","server","terminal_id","symbol","timeframe")}
+        self.assertEqual(self.store.edit(pid,**{**args,"label":"Renamed"},login=None),pid)
+        replacement=self.store.edit(pid,**{**args,"server":"Corrected-Broker"},login=None)
+        saved=self.store.read()
+        self.assertNotEqual(replacement,pid)
+        self.assertEqual(saved["assignments"][slot],pid)
+        self.assertEqual(saved["profiles"][pid]["server"],p["server"])
+        self.assertEqual(saved["profiles"][replacement]["login"],p["login"])
+        with self.assertRaises(ValueError):self.store.edit(pid,**{**args,"server":"Corrected-Broker"},login=None)
+        self.store.request(slot,replacement,0)
+        with self.assertRaises(RuntimeError):self.store.edit(pid,**args,login=None)
+        with self.assertRaises(RuntimeError):self.store.edit(replacement,**{**args,"server":"Corrected-Broker"},login=None)
+
+    def test_edit_account_endpoint_returns_only_public_profile(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from app import account_routes
+        d=self.migrate();pid=d["assignments"][IDS[0]];p=d["profiles"][pid]
+        app=FastAPI();app.include_router(account_routes.router)
+        body={k:p[k] for k in ("label","server","terminal_id","symbol","timeframe")}
+        with patch.object(account_routes,"native"):
+            response=TestClient(app).post(f"/api/demo/accounts/{pid}/edit",json={**body,"server":"Corrected-Broker"})
+        self.assertEqual(response.status_code,200)
+        public=response.json()
+        self.assertNotEqual(public["id"],pid)
+        self.assertNotIn("login",public)
+        self.assertEqual(self.store.read()["assignments"][IDS[0]],pid)
     def test_risk_and_intents_follow_account_between_slots(self):
         self.migrate();l=IntentLedger();key=identity(" broker-0 ",100)
         risk=l.risk(IDS[1],key,{"max_drawdown_pct":9,"max_daily_entries":9})

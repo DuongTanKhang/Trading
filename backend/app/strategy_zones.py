@@ -192,7 +192,7 @@ class ZonePlanner:
                     result.append(self._zone(strategy, "Pending Spring / UT confirmation",
                         "BUY" if d == 1 else "SELL", (level-width, level+width), pending.time, at,
                         (stable_id("wyckoff-sweep", pending.time, d, extreme),),
-                        {**ctx, "confirmation": level, "sweep_extreme": extreme, "pending": True,
+                        {**ctx, "range_low":lo,"range_high":hi,"confirmation": level, "sweep_extreme": extreme, "pending": True,
                          "sweep_time": pending.time}))
             return result
         if strategy == "smc":

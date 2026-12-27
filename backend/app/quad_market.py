@@ -11,7 +11,7 @@ from .process_lock import FileLock
 
 TIMEFRAMES = {"M1": 60, "M3": 180, "M5": 300, "M15": 900, "M30": 1800,
               "H1": 3600, "H4": 14400, "D1": None}
-KINDS = ("real-verification", "market", "chart", "catalog", "selection", "selection-ack", "catalog-refresh", "active", "history", "session", "reconnect", "insight", "reactions", "bot")
+KINDS = ("real-verification", "market", "chart", "catalog", "selection", "selection-ack", "catalog-refresh", "active", "history", "session", "reconnect", "insight", "reactions", "bot", "research-profile", "research-check")
 FIAT = set("USD EUR GBP JPY CHF CAD AUD NZD NOK SEK DKK SGD HKD CNY CNH MXN ZAR TRY PLN HUF CZK".split())
 
 

@@ -140,7 +140,8 @@ def compare(cfg:BacktestConfig):
 def demo_status():
     views=[managed_status(s,include_private=True) for s in IDS]
     synced=aligned(views)
-    ready=[demo_control_enabled() and can_start(v) for v in views]
+    # Legacy start endpoints are disabled. Bot Control owns V2 Arm/Start.
+    ready=[False for _ in views]
     panels=[{**{k:x for k,x in v.items() if k not in ("_account_key","_login_key","_configured_key")},"start_ready":r} for v,r in zip(views,ready)]
     return {"mode":"DEMO_AND_MARKET_DATA","server_time":time.time(),"panels":panels,"synchronized":synced,
             "start_all_ready":all(ready) and synced and independent(views)}
@@ -218,45 +219,17 @@ def control(slot:str,body:Control,request:Request):
     local_mutation(request)
     if slot not in (*IDS,"all"):raise HTTPException(404,"Unknown slot")
     slots=IDS if slot=="all" else (slot,)
-    locks=[]
-    try:
-        if body.enabled:
-            from .account_manager import AccountStore
-            store=AccountStore()
-            if store.path.exists():
-                guard=__import__("app.process_lock",fromlist=["FileLock"]).FileLock(store.root/"accounts.guard")
-                if not guard.acquire():raise HTTPException(409,"Account manager busy")
-                locks.append(guard)
-                from .account_manager import account_mode, AccountMode
-                d=store.read()
-                if any(account_mode(d["profiles"][d["assignments"][s]])!=AccountMode.DEMO for s in slots):
-                    raise HTTPException(403,"Market-data profiles are read-only")
-                if any(store.pending(s) for s in slots):raise HTTPException(409,"Account switch pending")
-            if not demo_control_enabled():raise HTTPException(403,"MT5 demo requires native Windows runtime")
-            from .process_lock import FileLock
-            for s in slots:
-                lock=FileLock(demo_state.ROOT/f"{s}.selection.guard")
-                if not lock.acquire():raise HTTPException(409,"Selection busy")
-                locks.append(lock)
-            views=[managed_status(s,include_private=True) for s in slots]
-            from .bot_store import BotStore
-            for s,v in zip(slots,views):
-                if v.get("_account_key") and v.get("symbol") and BotStore().config(v["_account_key"],s,v["symbol"])["policy"]!="LEGACY_FIXED":
-                    raise HTTPException(409,"Use the autonomous bot controls for dynamic policy")
-            if not all(can_start(v) for v in views):
-                raise HTTPException(409,"Workers must be connected, matched, armed, fresh, paused and reconciled")
-            if slot=="all":
-                if not independent(views):raise HTTPException(409,"Four independent demo accounts required")
-                if not aligned(views):raise HTTPException(409,"All workers must have aligned bars")
-        try:return [demo_state.command(s,body.enabled) for s in slots]
-        except (RuntimeError,OSError):
-            if body.enabled:
-                for s in slots:
-                    try:demo_state.command(s,False)
-                    except OSError:pass
-            raise HTTPException(409,"Local control state could not be updated") from None
-    finally:
-        for lock in reversed(locks):lock.release()
+    if body.enabled:
+        from .account_manager import AccountStore, account_mode, AccountMode
+        store=AccountStore()
+        if store.path.exists():
+            d=store.read()
+            if any(account_mode(d["profiles"][d["assignments"][s]])!=AccountMode.DEMO for s in slots):
+                raise HTTPException(403,"Market-data profiles are read-only")
+        if not demo_control_enabled():raise HTTPException(403,"MT5 demo requires native Windows runtime")
+        raise HTTPException(409,"Use autonomous bot controls with an approved demo version")
+    try:return [demo_state.command(s,False) for s in slots]
+    except (RuntimeError,OSError):raise HTTPException(409,"Local control state could not be updated") from None
 
 @app.get("/api/demo/{slot}/journal")
 def demo_journal(slot:str):
@@ -503,8 +476,8 @@ def public_snapshot(slot, message, view):
     limit=message.get("max_tick_age_sec",10)
     fresh=isinstance(source,(int,float)) and 0<=time.time()-source/1000<=limit
     message["worker_connected"]=True
-    message["tick_fresh"]=bool(fresh and message.get("market_state")=="LIVE")
-    if not message["tick_fresh"]:message["expected_bar_close_time_msc"]=None
+    message["tick_fresh"]=bool(fresh)
+    if not fresh or message.get("market_state")!="LIVE":message["expected_bar_close_time_msc"]=None
     message["api_published_at_ms"]=int(time.time()*1000)
     return message
 
@@ -539,9 +512,8 @@ async def demo_stream(request:Request):
                 from .signal_api import scope as reaction_scope
                 reaction_keys={s:reaction_scope(s)[0] for s in IDS}
                 next_heartbeat=now+2
-                ready=[demo_control_enabled() and can_start(views[s]) for s in IDS]
                 yield encode({"type":"summary","synchronized":aligned(list(views.values())),
-                              "start_all_ready":all(ready) and aligned(list(views.values())) and independent(list(views.values()))})
+                              "start_all_ready":False})
             for slot in IDS:
                 from .bot_api import snapshot as bot_snapshot
                 view=views.get(slot,{})
@@ -611,7 +583,7 @@ async def demo_stream(request:Request):
                     if telemetry.get(marker,False)!=signal:
                         telemetry[marker]=signal
                         yield encode({**context,"type":"signal_update","data":signal})
-                    panel["start_ready"]=demo_control_enabled() and can_start(view)
+                    panel["start_ready"]=False
                     if telemetry.get(slot)!=panel:
                         telemetry[slot]=panel
                         yield encode({**context,"type":"account","data":panel})

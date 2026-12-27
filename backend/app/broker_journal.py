@@ -41,7 +41,7 @@ def reconcile(store, intents, *, scope, slot, symbol, magic, deals, positions, m
         common={"intent_id":link["intent_id"],"plan_id":plan["id"],"position_id":pid,
                 "setup_id":plan["setup_id"],"candidate_id":plan["candidate_id"],
                 "strategy":slot,"version":plan["strategy_version"],"entry_timeframe":plan["entry_timeframe"],
-                "mode":"DEMO","bot_owned":True}
+                "mode":"DEMO","bot_owned":True,"cost_basis":plan.get("cost_basis")}
         store.append(scope,slot,symbol,"journey",tid,{**common,"state":"POSITION_OBSERVED"})
         summary=reconcile_deals(deals,position_id=pid,symbol=symbol,magic=magic,
             entry_in=getattr(mt,"DEAL_ENTRY_IN",0),

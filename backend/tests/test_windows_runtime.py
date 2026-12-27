@@ -97,7 +97,8 @@ class WindowsRuntimeTests(unittest.TestCase):
         with patch.object(main, "demo_control_enabled", return_value=True), TestClient(main.app) as api:
             status = api.get("/api/demo/status").json()
             self.assertLess(abs(time.time()-status["server_time"]), 5)
-            self.assertTrue(status["start_all_ready"])
+            self.assertFalse(status["start_all_ready"])
+            self.assertTrue(all(main.can_start(main.managed_status(s,include_private=True)) for s in IDS))
             self.assertNotIn("_account_key", status["panels"][0])
             for change in ({"account_key": f"{1:064x}"}, {"symbol": "OTHER"},
                            {"last_bar": "different"}, {"timeframe": "INVALID"},
@@ -106,11 +107,19 @@ class WindowsRuntimeTests(unittest.TestCase):
                            {"storage_id": "other"}, {"demo_verified": False},
                            {"tick_epoch": time.time()-20}, {"heartbeat": time.time()-20}):
                 state.write(IDS[3], "status", self.snapshot(3, **change))
+                views=[main.managed_status(s,include_private=True) for s in IDS]
+                self.assertFalse(all(main.can_start(v) for v in views) and main.aligned(views) and main.independent(views), change)
                 self.assertFalse(api.get("/api/demo/status").json()["start_all_ready"], change)
                 self.assertEqual(api.post("/api/demo/all/control", json={"enabled": True}, headers=headers).status_code, 409, change)
             state.write(IDS[3], "status", self.snapshot(3))
-            self.assertEqual(api.post("/api/demo/all/control", json={"enabled": True}, headers=headers).status_code, 200)
-            self.assertTrue(all(state.read(slot, "control")["enabled"] for slot in IDS))
+            # The legacy bulk endpoint cannot start the default dynamic bot.
+            self.assertEqual(api.post("/api/demo/all/control", json={"enabled": True}, headers=headers).status_code, 409)
+            from app.bot_store import BotStore, DEFAULT
+            for i,slot in enumerate(IDS):
+                BotStore().save_config(f"{i+1:064x}",slot,"EURUSD.a",0,
+                                       {**DEFAULT,"policy":"LEGACY_FIXED","version":"mtf-entry-1.0"})
+            self.assertEqual(api.post("/api/demo/all/control", json={"enabled": True}, headers=headers).status_code, 409)
+            self.assertTrue(all(not (state.read(slot, "control", {}) or {}).get("enabled") for slot in IDS))
             self.assertEqual(api.post("/api/demo/all/control", json={"enabled": False}, headers=headers).status_code, 200)
             self.assertTrue(all(not state.read(slot, "control")["enabled"] for slot in IDS))
 

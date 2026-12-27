@@ -59,7 +59,7 @@ def review(trade, *, exit_reason="UNKNOWN"):
     return {"id":uid,"trade_id":trade["id"],"strategy":trade.get("strategy"),"version":trade.get("version"),
             "entry_timeframe":trade.get("entry_timeframe"),"mode":trade.get("mode"),"exit_reason":exit_reason,
             "net_pnl":trade.get("net_pnl"),"realized_r":r,"r_denominator":"initial estimated risk",
-            "data_quality":trade.get("data_quality","UNKNOWN"),"findings":findings,
+            "data_quality":trade.get("data_quality","UNKNOWN"),"cost_basis":trade.get("cost_basis"),"findings":findings,
             "lessons":["Kiểm tra giả thuyết trên nhiều mẫu cùng nhóm trước khi thay đổi quy tắc."],
             "learning_eligible":bool(trade.get("data_quality")=="COMPLETE" and not trade.get("gap")
                                      and trade.get("bot_owned") and trade.get("net_pnl") is not None)}

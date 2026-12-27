@@ -1,11 +1,36 @@
-import type {BotConfig,BotEnvelope,BotSnapshot} from "./bot-types";
+import {useEffect,useRef,useState} from "react";
+import type {BotConfig,BotEnvelope,BotSnapshot,ResearchEnvelope} from "./bot-types";
 import {numberText} from "./bot-client";
-export function RiskCalculator({config,setConfig,envelope,bot}:{config:BotConfig;setConfig:(c:BotConfig)=>void;
- envelope?:BotEnvelope;bot?:BotSnapshot}){
- const costs=config.cost_model;
- const costKeys=["commission_per_lot","fee_per_lot","swap_reserve_per_lot","slippage_ticks"] as const;
- const costLabels={commission_per_lot:"Commission / lot",fee_per_lot:"Phí / lot",
-  swap_reserve_per_lot:"Dự phòng swap / lot",slippage_ticks:"Trượt giá mỗi chiều (tick)"};
+export function RiskCalculator({config,setConfig,envelope,bot,slot,session,act}:{config:BotConfig;setConfig:(c:BotConfig)=>void;
+ envelope?:BotEnvelope;bot?:BotSnapshot;slot:string;session:string;act:(p:string,b:unknown)=>Promise<void>}){
+ const [research,setResearch]=useState<ResearchEnvelope|null>(null);
+ const [error,setError]=useState("");
+ const controller=useRef<AbortController|null>(null);
+ const load=()=>{
+  controller.current?.abort();const current=new AbortController();controller.current=current;
+  return fetch("/backend/api/demo/"+slot+"/research-profile",{cache:"no-store",signal:current.signal})
+  .then(async r=>{if(!r.ok)throw Error("Chưa có phiên tài khoản được xác minh");return r.json() as Promise<ResearchEnvelope>;})
+  .then(v=>{if(!current.signal.aborted){setResearch(v);setError("");}})
+  .catch(e=>{if(!current.signal.aborted){setResearch(null);setError(e.message);}});
+ };
+ useEffect(()=>{setResearch(null);void load();const timer=setInterval(()=>void load(),5000);
+  return()=>{clearInterval(timer);controller.current?.abort();};},[slot,session]);
+ const p=research?.profile, t=research?.time_verification;
+ async function check(){await act("/research-check",{});setTimeout(()=>void load(),1000);}
+ async function approve(){
+  if(!p?.fingerprint||!p.limits)return;
+  if(window.prompt("Xác nhận giới hạn rủi ro hiện tại:\n"+Object.entries(p.limits).map(([k,v])=>k+" = "+v).join("\n")+"\nNhập APPROVE HARD LIMITS")!=="APPROVE HARD LIMITS")return;
+  await act("/research-policy/approve",{fingerprint:p.fingerprint,confirmation:"APPROVE HARD LIMITS"});
+  setTimeout(()=>void load(),1000);
+ }
+ async function demoCosts(){
+  if(!p?.fingerprint)return;
+  const enabled=!p.demo_assumption_enabled;
+  if(enabled&&window.prompt("Chỉ DEMO: dùng spread thực tế, giả định commission, fee, swap và slippage bằng 0. Kết quả có thể lạc quan. Nhập DEMO SPREAD ONLY để xác nhận.")!=="DEMO SPREAD ONLY")return;
+  if(!enabled&&!window.confirm("Tắt giả định chi phí DEMO và tạm dừng bot?"))return;
+  await act("/demo-cost-assumption",{fingerprint:p.fingerprint,enabled,confirmation:"DEMO SPREAD ONLY"});
+  setTimeout(()=>void load(),1500);
+ }
  const riskLabels:Record<string,string>={volume:"Lot",estimated_loss:"Lỗ dự kiến",estimated_margin:"Margin dự kiến",
   effective_budget:"Ngân sách hiệu dụng"};
  return <div className="qt-bot-section">
@@ -15,18 +40,32 @@ export function RiskCalculator({config,setConfig,envelope,bot}:{config:BotConfig
   <label>Ngân sách mỗi giao dịch <input inputMode="decimal" value={config.risk_value??""} placeholder="Nhập ngân sách"
    onChange={e=>setConfig({...config,risk_value:e.target.value||null})}/></label>
   <p className="qt-muted">Giới hạn tài khoản vẫn áp dụng. Lỗ dự kiến tại SL có thể thay đổi vì trượt giá hoặc gap.</p>
-  {bot?.real_read_only&&<p className="qt-muted">Mô phỏng REAL chỉ dùng trần nghiên cứu 0,5% equity và 1 lot.</p>}
-  <button disabled={!bot?.instrument_binding} onClick={()=>{if(bot?.instrument_binding&&window.confirm("Xác nhận đã kiểm tra profile và thông số broker cho tài khoản, mã hiện tại?"))
-   setConfig({...config,profile_binding:bot.instrument_binding});}}>Xác minh profile cho mã hiện tại</button>
-  <small>Profile {config.profile_binding&&config.profile_binding===bot?.instrument_binding?"Đã gắn với broker":"Chưa xác minh hoặc đã thay đổi"}</small>
-  <details><summary>Mô hình chi phí theo đơn vị tài khoản</summary>
-   <small>Commission, phí và swap tính theo đơn vị tài khoản cho một vòng giao dịch mỗi lot.</small>
-   {costKeys.map(k=><label key={k}>{costLabels[k]} <input inputMode="decimal" value={costs?.[k]??""}
-    onChange={e=>setConfig({...config,cost_model:{commission_per_lot:"",fee_per_lot:"",
-     swap_reserve_per_lot:"",slippage_ticks:"",...costs,[k]:e.target.value,verified:false}})}/></label>)}
-   <label><input type="checkbox" checked={!!costs?.verified} onChange={e=>setConfig({...config,
-    cost_model:{commission_per_lot:"",fee_per_lot:"",swap_reserve_per_lot:"",slippage_ticks:"",...costs,verified:e.target.checked}})}/>
-    Tôi đã xác minh các chi phí bảo thủ với broker</label>
+  {envelope?.real_read_only&&<p className="qt-muted">REAL chỉ mô phỏng với trần nghiên cứu 0,5% equity và 0,1 lot.</p>}
+  {envelope?.real_read_only&&<label>Vốn ảo ban đầu (tùy chọn) · {envelope.currency||""}
+   <input inputMode="decimal" value={config.virtual_equity??""} placeholder="Dùng equity tài khoản"
+    onChange={e=>setConfig({...config,virtual_equity:e.target.value||null})}/></label>}
+  {envelope?.real_read_only&&<small>Lưu cấu hình mới sẽ bắt đầu sổ vốn ảo riêng cho phiên bản đó.</small>}
+  <div className="qt-bot-box"><strong>Hồ sơ broker · {p?.status||"Đang chờ dữ liệu"}</strong>
+   <span>Thời gian · {t?.status||"UNAVAILABLE"} · {t?.reason||"Chưa có bằng chứng độc lập"}</span>
+   <span>Chi phí · {p?.cost?.status||"UNKNOWN"} · {p?.cost?.reason||"Chưa có bằng chứng"}</span>
+   {!envelope?.real_read_only&&!p?.research_only&&p?.fingerprint&&<>
+    <button onClick={()=>void demoCosts()}>{p.demo_assumption_enabled?"Tắt giả định chi phí DEMO":"Dùng chi phí giả định · chỉ DEMO"}</button>
+    <small>Chế độ giả định dùng spread Bid/Ask, đặt commission, fee, swap và slippage bằng 0. Kết quả mô phỏng chưa tính các khoản này.</small>
+   </>}
+   {p?.spread_observations&&<small>Spread quan sát · p50 {numberText(p.spread_observations.p50_points)} /
+    p95 {numberText(p.spread_observations.p95_points)} điểm · {p.spread_observations.count} tick</small>}
+   {p?.metadata?.missing?.length?<span>Thiếu · {p.metadata.missing.join(", ")}</span>:null}
+   <button onClick={()=>void check()}>Kiểm tra nguồn dữ liệu / instrument</button>
+   {!bot?.real_read_only&&!envelope?.real_read_only&&<button disabled={!p?.fingerprint||!p?.limits||p?.policy_approved}
+    onClick={()=>void approve()}>Xác nhận giới hạn rủi ro</button>}
+   <small>{p?.policy_approved?"Giới hạn đã được xác nhận":"Chờ giới hạn được xác nhận"}</small>
+   {error&&<small role="status">{error}</small>}
+  </div>
+  <details><summary>Chi tiết nguồn và giới hạn</summary>
+   <pre style={{whiteSpace:"pre-wrap"}}>{JSON.stringify({limits:p?.limits,specifications:p?.metadata?.specifications,
+    fingerprint:p?.fingerprint,currency:p?.metadata?.account_currency,
+    cost_source:p?.cost?.model_source,cost_model:p?.cost?.model,cost_scope:p?.cost_scope,
+    cost_observed_at:p?.cost?.observed_at_msc,clock:t?.clock_status},null,2)}</pre>
   </details>
   <div className="qt-bot-box"><strong>Ước tính từ worker · {bot?.risk?.reason||"Chưa có kế hoạch"}</strong>
    {bot?.plan&&<span>Entry {numberText(bot.plan.expected_entry)} · SL {numberText(bot.plan.stop_loss)} · TP {numberText(bot.plan.take_profit)}</span>}

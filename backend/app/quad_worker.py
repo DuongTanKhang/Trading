@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 from . import demo_state as state, quad_market as market
 from .quad_diagnostics import Diagnostics, REASONS, StageError, sdk
+from .time_basis_verification import TimeMappedTick, mapped_rates, resolve_entry_time
 from .process_lock import terminal_process_running
 
 class SavedLoginRequired(RuntimeError):
@@ -116,6 +117,15 @@ def run(slot, base, armed):
     from .autonomous_bot import BotRuntime
     reactions = AsyncReactionAdapter()
     bot = BotRuntime()
+    from .time_basis_verification import TimeVerifier, entry_time_check
+    time_verifier = TimeVerifier()
+    time_check = {}
+    from .instrument_profile import ProfileMonitor, resolved_risk
+    profile_monitor=ProfileMonitor()
+    research_profile=None
+    research_at=0
+    research_request=None
+    last_deals=[]
     def write_market(kind, data):
         try:market.write(slot, kind, data)
         except OSError as exc:raise StageError("STATE_WRITE", kind=type(exc).__name__) from None
@@ -127,6 +137,7 @@ def run(slot, base, armed):
     initialized = False
     epoch, stream = market.new_session(slot)
     selected = chart = forming_time = last_market = None
+    chart_offset = 0
     bars, signals, events = [], [], []
     catalog_at = account_at = history_at = status_at = history_retry = history_next = 0
     refresh_id = None
@@ -291,30 +302,47 @@ def run(slot, base, armed):
                     market.acknowledge(slot, req, "rejected", reason, account_key)
 
             symbol, tf, generation = selected
-            info = tick = td = forming = None
+            info = tick = raw_tick = td = forming = None
+            offset = 0
+            bot_time={"status":"UNAVAILABLE","reason":"M1_TIME_EVIDENCE_UNAVAILABLE"}
             market_error = None
             strategy_error = strategy_issue
             market_state = "WAITING_FOR_TICK"
+            time_check={"status":"UNAVAILABLE","reason":"DISPLAY_TIME_EVIDENCE_UNAVAILABLE"}
             new_closed = False
             try:
                 if symbol not in symbols:raise StageError("SYMBOL_INFO")
                 sdk(mt, "SYMBOL_SELECT", mt.symbol_select, symbol, True)
                 info = sdk(mt, "SYMBOL_INFO", mt.symbol_info, symbol)
                 try:
-                    tick = sdk(mt, "TICK_LOAD", mt.symbol_info_tick, symbol)
-                    td = tick_data(tick, time.time())
+                    raw_tick = sdk(mt, "TICK_LOAD", mt.symbol_info_tick, symbol)
                 except StageError as exc:market_error = diag.record(exc)
+                terminal=mt.terminal_info()
+                bot_time=resolve_entry_time(time_verifier,
+                    lambda:mt.copy_rates_from_pos(symbol,mt.TIMEFRAME_M1,0,2),
+                    account_key=account_key,login=base["login"],server=base["server"],
+                    terminal_path=base["terminal_path"],data_path=getattr(terminal,"data_path",""),
+                    build=getattr(terminal,"build",None),symbol=symbol,
+                    tick_ms=int(getattr(raw_tick,"time_msc",0)) or None,max_age_ms=base["max_tick_age_sec"]*1000)
+                offset=bot_time.get("time_offset_ms") or 0
+                if chart is not None and chart_offset!=offset:
+                    chart=forming_time=pending_signal=None
+                    history_next=history_retry=0
+                chart_offset=offset
+                tick=TimeMappedTick(raw_tick,offset) if raw_tick else None
+                td=tick_data(tick,time.time())
+                if td:td["raw_source_time_msc"]=int(getattr(raw_tick,"time_msc",0)) or None
                 tf_id = getattr(mt, "TIMEFRAME_"+tf)
                 try:
                     raw_forming = sdk(mt, "FORMING_BAR_LOAD", mt.copy_rates_from_pos, symbol, tf_id, 0, 1)
-                    forming_rows, bad_forming = market.available_rates(raw_forming)
+                    forming_rows, bad_forming = market.available_rates(mapped_rates(raw_forming,offset))
                     forming = forming_rows[0] if forming_rows and not bad_forming else None
                     if not forming:raise StageError("FORMING_BAR_LOAD")
                 except StageError as exc:market_error = diag.record(exc)
                 current_open = forming["time"] if forming else None
                 needs_history = chart is None or current_open != forming_time or now >= history_retry > 0
                 if needs_history and now >= history_next:
-                    raw = sdk(mt, "CLOSED_BAR_LOAD", mt.copy_rates_from_pos, symbol, tf_id, 1, 300)
+                    raw = mapped_rates(sdk(mt, "CLOSED_BAR_LOAD", mt.copy_rates_from_pos, symbol, tf_id, 1, 300),offset)
                     closed, rejected = market.available_rates(raw)
                     if forming and closed and closed[-1]["time"] >= forming["time"]:
                         closed, rejected = [], rejected+1
@@ -366,9 +394,19 @@ def run(slot, base, armed):
                     history_next = now+2
                     if new_closed and not strategy_error and len(signals)>1 and signals[-1]!=signals[-2] and signals[-1]:
                         pending_signal = (forming_time, bars, signals[-1])
-                age = now-td["source_time_msc"]/1000 if td and td["source_time_msc"] else None
+                observed_now=time.time()
+                age = observed_now-td["source_time_msc"]/1000 if td and td["source_time_msc"] else None
                 sane = bool(age is not None and age>=0 and forming and forming["time"]<=td["source_time_msc"])
-                basis_verified = base.get("time_basis_verified") is True and sane
+                terminal = mt.terminal_info()
+                previous = (chart["closed_bars"][-1]["time"] if chart and chart["closed_bars"] else None)
+                time_check = time_verifier.check(account_key=account_key,login=base["login"],server=base["server"],
+                    terminal_path=base["terminal_path"],data_path=getattr(terminal,"data_path",""),
+                    build=getattr(terminal,"build",None),symbol=symbol,timeframe=tf,now_ms=int(observed_now*1000),
+                    tick_ms=int(getattr(raw_tick,"time_msc",0)) or None,
+                    forming_ms=forming["time"]+offset if forming else None,
+                    previous_ms=previous+offset if previous is not None else None,
+                    interval=market.TIMEFRAMES.get(tf),max_age_ms=base["max_tick_age_sec"]*1000)
+                basis_verified = time_check["status"]=="VERIFIED" and sane
                 fresh = bool(sane and age<=base["max_tick_age_sec"] and td["bid"] and td["ask"] and 0<td["bid"]<=td["ask"])
                 market_state = ("WAITING_FOR_TICK" if not td or td["source_time_msc"] is None
                     else "HISTORY_UNAVAILABLE" if not forming else "TIME_BASIS_UNVERIFIED" if not sane else "STALE" if not fresh
@@ -380,7 +418,9 @@ def run(slot, base, armed):
                     "price_basis":{0:"bid",1:"last"}.get(getattr(info,"chart_mode",None),"unknown"),
                     "max_tick_age_sec":base["max_tick_age_sec"], "forming_bar":forming, "tick":td,
                     "market_state":market_state, "bar_open_time_msc":forming["time"] if forming else None,
-                    "expected_bar_close_time_msc":close, "time_basis":"verified" if basis_verified else None}
+                    "expected_bar_close_time_msc":close, "time_basis":"verified" if basis_verified else None,
+                    "time_verification":time_check,"account_verified":True,"terminal_verified":True,
+                    "quote_available":bool(td and td.get("bid") and td.get("ask")),"tick_fresh":fresh}
                 comparable = {**payload, "tick":{k:v for k,v in td.items() if k!="received_at_msc"} if td else None}
                 reactions.safe_update({**payload, "basis_verified":basis_verified, "sequence":sequence+1,
                     "worker_published_at_ms":int(time.time()*1000)})
@@ -397,7 +437,7 @@ def run(slot, base, armed):
                 if isinstance(exc, StageError) and exc.stage=="CLOSED_BAR_LOAD":history_next=now+10
                 market_state = "HISTORY_UNAVAILABLE" if exc and isinstance(exc, StageError) and exc.stage in ("FORMING_BAR_LOAD","CLOSED_BAR_LOAD") else "WAITING_FOR_TICK"
                 pending_signal = None
-                state.command(slot, False)
+            bot_live=bool(bot_time["status"]=="VERIFIED" and td and td["bid"] and td["ask"] and 0<td["bid"]<=td["ask"])
             if last_market is None:last_market_at = 0
 
             if now-account_at>=2 or pending_signal:
@@ -417,7 +457,7 @@ def run(slot, base, armed):
                     if changed:
                         if base.get("_allow_saved_login"):intents.save_risk(slot,account_key,ledger)
                         else:write_state("ledger", ledger)
-                    if market_state=="LIVE" and td and td.get("bid") and td.get("ask"):
+                    if (market_state=="LIVE" or bot_live) and td and td.get("bid") and td.get("ask"):
                         try:
                             from .broker_journal import observe
                             from .bot_store import BotStore
@@ -435,6 +475,7 @@ def run(slot, base, armed):
             if now-history_at>=30:
                 try:
                     rows = history(mt)
+                    last_deals=rows
                     if base.get("_allow_saved_login"):intents.snapshot(account_key,rows)
                     try:
                             from .broker_journal import reconcile
@@ -453,15 +494,40 @@ def run(slot, base, armed):
                         "stream_epoch":epoch, "strategy_magic":base["magic"], "rows":None})
                     history_at = now-25
 
+            # Discovery never requires an existing binding or submits an order.
+            check=(market.read(slot,"research-check",{}) or {}).get("id")
+            if info and (now-research_at>=30 or check!=research_request or not research_profile or
+                         research_profile.get("symbol")!=symbol):
+                try:
+                    if check!=research_request:profile_monitor.cache.clear()
+                    fills=[]
+                    for item in intents.rows(slot,1000,account_key):
+                        result=item.get("result") or {}
+                        if item.get("symbol")==symbol and result.get("event")=="DEMO_FILLED":
+                            fills.append({**result,"time_msc":int(item["created"]*1000)})
+                    research_profile=profile_monitor.update(account_key=account_key,slot=slot,symbol=symbol,
+                        server=base["server"],info=info,currency=getattr(account,"currency",None),base=base,
+                        deals=last_deals,fills=fills,now_msc=int(now*1000),allow_demo_assumption=True)
+                    research_profile["spread_observations"]=profile_monitor.observe_spread(
+                        (account_key,slot,symbol),tick,getattr(info,"point",None),int(now*1000))
+                    market.write(slot,"research-profile",{**research_profile,"account_key":account_key,"symbol":symbol,
+                        "stream_id":stream,"stream_epoch":epoch,"updated_at_msc":int(now*1000),"request_id":check})
+                    research_at=now;research_request=check
+                except Exception as exc:
+                    research_profile=None;diag.record(exc)
+            if info and tick:
+                profile_monitor.observe_spread((account_key,slot,symbol),tick,getattr(info,"point",None),int(now*1000),False)
             cfg = market.risk_config(base, symbol)
-            if cfg:
-                try:w.verify_config({**cfg, "timeframe":tf})
-                except ValueError:cfg = None
             from .bot_store import BotStore
             try:dynamic=BotStore().config(account_key,slot,symbol)["policy"]=="DYNAMIC_RISK_V1"
             except Exception:
                 dynamic=True
                 cfg=None  # A failed policy read must never fall back to legacy execution.
+            dynamic_cfg=resolved_risk(base,research_profile)
+            if dynamic:cfg=dynamic_cfg
+            if cfg and not dynamic:
+                try:w.verify_config({**cfg, "timeframe":tf})
+                except ValueError:cfg = None
             outstanding = bool(intents.outstanding(slot, account_key)) or bool(ledger.get("blocked"))
             ctl = state.read_strict(slot, "control", {}) or {}
             requested = bool(ctl.get("enabled"))
@@ -469,14 +535,15 @@ def run(slot, base, armed):
             has_position = bool(account_data.get("positions_data") or account_data.get("orders_data"))
             if outstanding:risk_reason = "Reconciliation required"
             elif not cfg:risk_reason = "No verified risk profile for this symbol"
-            elif market_state!="LIVE":risk_reason = "Market feed or broker time basis unverified"
+            elif (not bot_live if dynamic else market_state!="LIVE"):risk_reason = "Market feed or broker time basis unverified"
             elif not dynamic and (not bars or strategy_error or market_error):risk_reason = "Closed-bar strategy input unavailable"
             elif not info or not tick or not account_data:risk_reason = "Account or quote unavailable"
             elif has_position:risk_reason = "Position or order open — no new entry"
             elif not dynamic and market.close_time(tf, forming, chart["closed_bars"] if chart else []) is None:risk_reason = "Bar interval or session close unverified"
             else:
                 try:
-                    instrument = w.instrument_settings(mt, cfg, info)
+                    instrument = ({"fill_supported":bool(cfg.get("fill_mode"))} if dynamic
+                                  else w.instrument_settings(mt, cfg, info))
                     w.guard(mt, cfg, tick, info, account, ledger, time.time())
                     required=("fill_supported",) if dynamic else ("fill_supported","volume_valid","stops_valid")
                     if not all(instrument[k] for k in required):
@@ -486,14 +553,9 @@ def run(slot, base, armed):
             if requested and not ready and not (has_position and risk_reason in ("Position or order open — no new entry", "Market feed or broker time basis unverified")):
                 state.command(slot, False); requested = False
             if pending_signal:
-                boundary, signal_bars, target = pending_signal
                 pending_signal = None
-                try:
-                    legacy = not dynamic
-                except Exception:legacy=False
-                if legacy and armed and requested and ready and cfg and tf!="D1" and 0<=time.time()-boundary/1000<=30 and float(ctl.get("changed_at",0))<=boundary/1000:
-                    try:w.attempt_open(mt, slot, {**cfg,"timeframe":tf}, signal_bars, target, account, tick, info, ledger)
-                    except RuntimeError:state.command(slot, False); requested = False
+                # Legacy signals remain visible for research. New orders must pass
+                # the versioned autonomous bot's approval, Arm and Start gates.
             try:
                 def execute_plan(plan,size,riskcfg,valid):
                     verify_session(mt,base,w)
@@ -502,12 +564,16 @@ def run(slot, base, armed):
                         return "POSITION_OPEN"
                     return w.attempt_open(mt,slot,{**riskcfg,"timeframe":tf},bars,
                         1 if plan.direction=="BUY" else -1,account,tick,info,ledger,
-                        plan=plan,size=size,valid=valid)
+                        plan=plan,size=size,valid=valid,normalize_tick=lambda q:time_verifier.live_tick(q,bot_time,
+                            login=base["login"],server=base["server"],data_path=getattr(terminal,"data_path",""),
+                            build=getattr(terminal,"build",None),symbol=symbol,max_age_ms=base["max_tick_age_sec"]*1000,
+                            now_ms=int(time.time()*1000)))
                 bot.step(slot=slot,account_key=account_key,symbol=symbol,stream=stream,epoch=epoch,
-                    display_generation=generation,read=lambda frame,start,count:
-                        mt.copy_rates_from_pos(symbol,getattr(mt,"TIMEFRAME_"+frame),start,count),
-                    info=info,tick=tick,account=account,ledger=ledger,base=base,
-                    live=market_state=="LIVE" and basis_verified,mt=mt,execute=execute_plan if cfg else None)
+                    display_generation=generation,read=lambda frame,start,count: mapped_rates(
+                        mt.copy_rates_from_pos(symbol,getattr(mt,"TIMEFRAME_"+frame),start,count),offset),
+                    info=info,tick=tick,account=account,ledger=ledger,
+                    base={**base,"research_profile":research_profile,"research_risk":dynamic_cfg},
+                    live=bot_live if dynamic else market_state=="LIVE" and basis_verified,mt=mt,execute=execute_plan if cfg else None)
             except Exception as exc:
                 bot.interrupt(slot)
                 diag.record(exc)  # Research failure must never authorize an order.
@@ -526,12 +592,15 @@ def run(slot, base, armed):
                     "bid":bid, "ask":ask, "spread_points":round((ask-bid)/info.point,2) if info and info.point and bid and ask else None,
                     "tick_epoch":source/1000 if source else None, "tick_time":w.utc(source/1000) if source else None,
                     "tick_max_age_sec":base["max_tick_age_sec"], "bar_open_time_msc":forming["time"] if forming else None, "trade_ready":ready, "entry_allowed":ready,
+                    "time_verification":time_check,"bot_time_verification":bot_time,
+                    "bot_market_state":"LIVE" if bot_live else "TIME_BASIS_UNVERIFIED",
+                    "terminal_verified":True,"quote_available":bool(td and td.get("bid") and td.get("ask")),
                     "user_requested":requested, "instrument":instrument, "candles": [asdict(b) for b in bars[-100:]],
                     "events":chart["events"] if chart else [], "target":signals[-1] if signals else None,
                     "positions":len(account_data["positions_data"]) if account_data.get("positions_data") is not None else None,
                     "last_bar":w.utc(chart["closed_bars"][-1]["time"]/1000) if chart and chart["closed_bars"] else None, "reconciliation_required":outstanding,
                     "risk":{"profile_verified":bool(cfg), "blocked_reason":risk_reason,
-                        **({k:cfg[k] for k in ("volume","max_spread_points","max_tick_age_sec","stop_points","take_points","fill_mode")} if cfg else {}),
+                        **({k:cfg[k] for k in ("volume","max_spread_points","max_tick_age_sec","stop_points","take_points","fill_mode") if k in cfg} if cfg else {}),
                         "bar_interval_observed":market.close_time(tf,forming,chart["closed_bars"] if chart else []) is not None,
                         "max_drawdown_pct":base["max_drawdown_pct"], "max_loss_pct":cfg["max_loss_pct"] if cfg else None,
                         "max_daily_loss_pct":base.get("max_daily_loss_pct",2), "max_daily_entries":base.get("max_daily_entries",5),

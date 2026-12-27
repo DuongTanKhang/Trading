@@ -3,10 +3,9 @@ from types import SimpleNamespace
 
 
 def research_limits(symbol):
-    # Virtual research caps only. These values never authorize execution.
-    profile={"verified":True,"volume":1.0,"max_loss_pct":0.5}
-    return {"risk_profiles":{symbol:profile},"max_drawdown_pct":5,
-            "max_daily_loss_pct":2,"max_daily_entries":5,"min_free_margin":0}
+    # Versioned virtual research caps only. These values never authorize execution.
+    return {"volume":0.1,"max_loss_pct":0.5,"max_spread_points":20,"max_tick_age_sec":10,
+            "max_drawdown_pct":5,"max_daily_loss_pct":2,"max_daily_entries":5,"min_free_margin":0}
 
 
 class ReadOnlyEstimator:
@@ -31,3 +30,47 @@ def research_account(account):
     # Explicitly copy only sizing fields. Never persist login or server.
     return SimpleNamespace(equity=getattr(account,"equity",None),margin_free=getattr(account,"margin_free",None),
                            currency=getattr(account,"currency",None))
+
+
+def virtual_account(store,key,starting,account,book,bid,ask,profit,now):
+    """A separate quote-marked ledger. Only complete simulated closes contribute."""
+    from .position_sizing import D
+    from .learning_engine import all_rows
+    from .analysis_trace import stable_id
+    initial=D(starting)
+    if initial<=0:raise ValueError("INVALID_VIRTUAL_EQUITY")
+    latest=store.page(*key,"closed",1)["rows"]
+    revision=latest[0]["id"] if latest else None
+    cache=getattr(book,"virtual_cache",{})
+    if cache.get("revision")!=revision or not cache:
+        rows=[r for r in all_rows(store,*key,"closed") if r.get("virtual_ledger")==book.virtual_ledger]
+        if any(r.get("data_quality")!="COMPLETE" or r.get("net_pnl") is None for r in rows):
+            raise ValueError("VIRTUAL_LEDGER_INCOMPLETE")
+        rows.sort(key=lambda r:r["closed_at"])
+        cache["rows"]=rows;cache["revision"]=revision
+        book.virtual_cache=cache
+    rows=cache["rows"]
+    day=now//86400000
+    balance=peak=start=initial
+    for r in rows:
+        balance+=D(r["net_pnl"]);peak=max(peak,balance)
+        if r["closed_at"]//86400000<day:start=balance
+    marked=balance
+    for trade in book.open.values():
+        price=bid if trade["direction"]=="BUY" else ask
+        value=profit(trade,price)
+        if value is None:raise ValueError("VIRTUAL_MARK_UNAVAILABLE")
+        marked+=D(value)
+    old=cache.get("peak")
+    if old is None:
+        saved=[r for r in all_rows(store,*key,"virtual-peak") if r.get("virtual_ledger")==book.virtual_ledger]
+        old=max((D(r["peak"]) for r in saved),default=initial)
+    peak=max(peak,marked,old)
+    if peak>old:
+        # Append immutable checkpoints; the latest high is recovered after restart.
+        uid="virtual-peak:"+book.virtual_ledger+":"+stable_id(str(peak))
+        store.append(*key,"virtual-peak",uid,{"virtual_ledger":book.virtual_ledger,"peak":str(peak)})
+    cache["peak"]=peak
+    if marked<=0:marked=D(0)
+    return (SimpleNamespace(equity=float(marked),margin_free=float(marked),currency=account.currency),
+            {"day_start_equity":float(start),"peak":float(peak),"virtual":True})

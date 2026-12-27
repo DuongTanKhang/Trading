@@ -89,22 +89,26 @@ def append_log(slot,event,key=None,symbol=None):
     current=state.read(slot,"journal",[]) or []
     state.write(slot,"journal",(current+[event])[-500:])
 
-def attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,*,plan=None,size=None,valid=None):
+def attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,*,plan=None,size=None,valid=None,normalize_tick=None):
     from .account_manager import AccountStore
     store=AccountStore()
     if store.path.exists():
         with store.locked():
             if store.pending(slot):return
-            return _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,plan=plan,size=size,valid=valid)
-    return _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,plan=plan,size=size,valid=valid)
+            return _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,plan=plan,size=size,valid=valid,normalize_tick=normalize_tick)
+    return _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,plan=plan,size=size,valid=valid,normalize_tick=normalize_tick)
 
-def _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,*,plan=None,size=None,valid=None):
+def _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,*,plan=None,size=None,valid=None,normalize_tick=None):
     # A single account is dedicated to its strategy. Never alter another position/order.
     if not target or stop_requested():return
     account=require_demo(mt,cfg)
     if plan:
+        from .demo_cost_assumption import valid_execution
+        if not valid_execution(cfg):raise RuntimeError("Demo cost assumption changed")
+    if plan:
         from .position_sizing import profile_binding
         info=mt.symbol_info(cfg["symbol"]);tick=mt.symbol_info_tick(cfg["symbol"])
+        if tick and normalize_tick:tick=normalize_tick(tick)
         if (not info or not tick or not cfg.get("profile_binding") or
             profile_binding(cfg,cfg["symbol"],plan.account_scope,info)!=cfg["profile_binding"]):
             raise RuntimeError("Broker risk profile changed")
@@ -155,7 +159,8 @@ def _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,*,plan=None,s
     link=None
     if plan:
         from dataclasses import asdict
-        link={**asdict(plan),"size":{k:str(v) for k,v in asdict(size).items()},
+        link={**asdict(plan),"cost_basis":"DEMO_SPREAD_ONLY" if (cfg.get("cost_model") or {}).get("demo_assumption") else "VERIFIED_COSTS",
+              "size":{k:str(v) for k,v in asdict(size).items()},
               "tick_size":float(info.trade_tick_size),"entry_spread":float(tick.ask-tick.bid)}
     uid=intents.reserve(slot,key,intent_bar,cfg["symbol"],target,req,link=link)
     if not uid:return "SKIPPED_DUPLICATE"
@@ -168,6 +173,7 @@ def _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,*,plan=None,s
             # Revalidate immediately before the broker check as well as before sending.
             a=require_demo(mt,cfg)
             q=mt.symbol_info_tick(cfg["symbol"])
+            if q and normalize_tick:q=normalize_tick(q)
             spec=mt.symbol_info(cfg["symbol"])
             if (not q or not spec or not valid() or stop_requested() or
                 not (state.read_strict(slot,"control",{}) or {}).get("enabled") or
@@ -189,6 +195,7 @@ def _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,*,plan=None,s
             return "CHECK_REJECTED"
         a=require_demo(mt,cfg);latest=mt.symbol_info_tick(cfg["symbol"])
         if not latest:raise RuntimeError("No tick")
+        if normalize_tick:latest=normalize_tick(latest)
         guard(mt,cfg,latest,info,a,ledger,time.time())
         if stop_requested() or not (state.read_strict(slot,"control",{}) or {}).get("enabled"):raise RuntimeError("Paused before send")
         positions=mt.positions_get();orders=mt.orders_get()
@@ -207,6 +214,7 @@ def _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,*,plan=None,s
         elif abs(live_price-price)/info.point>10:raise RuntimeError("Quote moved since order_check")
         # Reread account immediately before request, then make only one demo send.
         require_demo(mt,cfg)
+        if plan and not valid_execution(cfg):raise RuntimeError("Demo cost assumption changed")
     except Exception:
         intents.transition(uid,"RESERVED","CANCELLED")
         raise
@@ -265,6 +273,7 @@ def main():
         raise SystemExit("MT5 workers require native Windows demo runtime; use scripts/run-windows.ps1")
     ap=argparse.ArgumentParser();ap.add_argument("--slot",required=True,choices=IDS);ap.add_argument("--config",required=True);ap.add_argument("--arm-demo",action="store_true");ap.add_argument("--profile-store");ap.add_argument("--candidate-request")
     args=ap.parse_args();all_cfg=json.loads(Path(args.config).read_text(encoding="utf-8"))
+    if args.arm_demo:raise SystemExit("Use Bot Control to Arm and Start an approved demo version")
     entries=[verify_config(all_cfg[k]) for k in IDS]
     if not args.profile_store and (state.ROOT/"accounts.json").exists():
         args.profile_store=str(state.ROOT)

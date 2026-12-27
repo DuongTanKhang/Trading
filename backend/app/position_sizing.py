@@ -25,6 +25,14 @@ class SizeResult:
 def profile_binding(base,symbol,scope,info):
     """Bind explicit user approval to this account, symbol, limits and broker specification."""
     from .analysis_trace import stable_id
+    if base.get("research_binding"):
+        from .instrument_profile import instrument_metadata, metadata_fingerprint, policy_limits
+        b=base["research_binding"]
+        meta=instrument_metadata(info,b.get("currency"),b.get("server"),symbol)
+        if meta.get("status")!="METADATA_READY":return None
+        fp=metadata_fingerprint(scope,meta)
+        if fp!=b.get("fingerprint") or not policy_limits(base):return None
+        return stable_id("research-binding-v2",fp,policy_limits(base),b.get("cost_id"))
     profile=(base.get("risk_profiles") or {}).get(symbol)
     if not isinstance(profile,dict) or profile.get("verified") is not True:return None
     fields=("point","trade_tick_size","volume_min","volume_max","volume_step","volume_limit",
@@ -52,8 +60,8 @@ def risk_gate(cfg,tick,info,account,ledger,now,*,real=False):
         if not real:
             if not getattr(account,"trade_allowed",False) or not getattr(account,"trade_expert",False):
                 return "TRADING_DISABLED"
-            if not 0<=D(now)-stamp/1000<=D(cfg["max_tick_age_sec"]):return "STALE_TICK"
-            if (ask-bid)/point>D(cfg["max_spread_points"]):return "SPREAD_LIMIT"
+        if not 0<=D(now)-stamp/1000<=D(cfg["max_tick_age_sec"]):return "STALE_TICK"
+        if (ask-bid)/point>D(cfg["max_spread_points"]):return "SPREAD_LIMIT"
         if 100*(max(peak,eq)-eq)/max(peak,eq)>=D(cfg["max_drawdown_pct"]):return "DRAWDOWN_LIMIT"
         if 100*(start-eq)/start>=D(cfg.get("max_daily_loss_pct",2)):return "DAILY_LOSS_LIMIT"
         if free<D(cfg["min_free_margin"]):return "FREE_MARGIN_LIMIT"
@@ -114,7 +122,8 @@ def broker_size(mt, plan, cfg, info, account, ledger):
     """Run on the session owner or read-only research estimator. Costs must be explicit."""
     try:
         costs = cfg["cost_model"]
-        if costs.get("verified") is not True:
+        from .demo_cost_assumption import MODEL
+        if costs.get("verified") is not True and not (cfg.get("demo_assumption_allowed") is True and costs==MODEL):
             raise ValueError()
         commission, fee, swap, slip = map(D, (costs["commission_per_lot"], costs["fee_per_lot"],
                                              costs["swap_reserve_per_lot"], costs["slippage_ticks"]))

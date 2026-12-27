@@ -238,6 +238,38 @@ class RealMarketTests(unittest.TestCase):
         self.assertEqual(evidence["reason_code"],"INVESTOR_READ_ONLY_REQUIRED")
         self.assertFalse(evidence["checks"]["trade_allowed_false"])
 
+    def test_switch_away_from_mismatched_read_only_session(self):
+        import account_switch
+        from app.account_manager import profile_key
+        slot=IDS[0]
+        def setup(d):
+            d["assignments"][slot]="real"
+            d["profiles"]["p0"]["terminal_id"]="tr"
+        self.store.update(setup)
+        class Proc:
+            def poll(self):return None
+        class Sup:
+            state=self.root
+            processes={slot:Proc()}
+            records={slot:{}}
+        ctrl=account_switch.SwitchController(Sup())
+        req=self.store.request(slot,"p0",0)
+        snap={"heartbeat":time.time(),"storage_id":state.storage_id(),"armed":False,
+              "connected":False,"state":"BLOCKED",
+              "account_mode":"REAL_READ_ONLY","configured_key":profile_key(self.real),
+              "connection_state":"ACCOUNT_MISMATCH"}
+        with patch.object(account_switch,"same_process",return_value=True):
+            state.write(slot,"status",snap)
+            self.assertTrue(ctrl.can_release_read_only_session(slot,req))
+            for change in ({"armed":True},{"heartbeat":0},{"configured_key":"wrong"},
+                           {"account_mode":"DEMO"},{"connection_state":"PORTABLE_MISMATCH"}):
+                state.write(slot,"status",{**snap,**change})
+                self.assertFalse(ctrl.can_release_read_only_session(slot,req))
+            state.write(slot,"status",snap)
+            ctrl.tick();ctrl.tick()
+        self.assertEqual(self.store.pending(slot)["phase"],"PAUSING")
+        self.assertEqual(self.store.read()["assignments"][slot],"real")
+
     def test_switch_real_then_demo_uses_verified_profile_and_preserves_assignment(self):
         import account_switch
         slot=IDS[0]

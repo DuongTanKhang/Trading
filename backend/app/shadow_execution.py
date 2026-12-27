@@ -23,7 +23,7 @@ class ShadowBook:
                 trade.pop("created",None)
                 self._finish(trade["plan_id"],{**trade,"gap":True},"INTERRUPTED",None,None)
 
-    def start(self,plan,size,now,cohort=None,slip_price=0,max_daily_entries=None):
+    def start(self,plan,size,now,cohort=None,slip_price=0,max_daily_entries=None,cost_basis=None):
         if plan.id in self.open:return
         tid=stable_id("shadow",self.scope,self.slot,self.symbol,plan.setup_id,plan.strategy_version)
         if self.store.get(self.scope,self.slot,self.symbol,"journey",tid):return
@@ -51,11 +51,12 @@ class ShadowBook:
         trade={"id":tid,"plan_id":plan.id,"candidate_id":plan.candidate_id,"setup_id":plan.setup_id,
                "strategy":self.slot,"version":plan.strategy_version,"entry_timeframe":plan.entry_timeframe,
                "cohort":cohort,"zone_id":plan.zone_id,"reaction_id":plan.reaction_id,
-               "mode":"SHADOW","direction":plan.direction,"planned_entry":plan.expected_entry,
+               "mode":"SHADOW","cost_basis":cost_basis,"direction":plan.direction,"planned_entry":plan.expected_entry,
                "entry":plan.expected_entry+(1 if plan.direction=="BUY" else -1)*slip_price,"slip_price":slip_price,
                "sl":plan.stop_loss,"tp":plan.take_profit,"volume":str(size.volume),
                "initial_risk":str(size.estimated_loss),"opened":now,"bot_owned":True,"gap":False,
-               "mae_observed":None,"mfe_observed":None,"path_quality":"OBSERVED_ONLY"}
+               "mae_observed":None,"mfe_observed":None,"path_quality":"OBSERVED_ONLY",
+               "virtual_ledger":getattr(self,"virtual_ledger",None)}
         self.open[plan.id]=trade
         self.store.append(self.scope,self.slot,self.symbol,"journey",trade["id"],trade)
 

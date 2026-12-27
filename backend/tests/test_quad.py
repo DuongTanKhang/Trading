@@ -283,6 +283,9 @@ class QuadTests(unittest.TestCase):
         cfg={"terminal_path":str(self.root/"terminal64.exe"),"login":1,"server":"demo","symbol":"EURUSD.a",
              "timeframe":"H1","magic":123,"max_tick_age_sec":30,"max_drawdown_pct":5,
              "min_free_margin":100,"time_basis_verified":True,"risk_profiles":{"EURUSD.a":profile}}
+        from app.bot_store import BotStore, DEFAULT
+        from app.demo_ledger import account_key
+        BotStore().save_config(account_key("demo",1),self.slot,"EURUSD.a",0,{**DEFAULT,"policy":"LEGACY_FIXED","version":"mtf-entry-1.0"})
         original_write=state.write
         def capture(slot,kind,value):
             if kind=="status":snapshots.append(dict(value))
@@ -296,7 +299,9 @@ class QuadTests(unittest.TestCase):
             if step[0]==5:raise KeyboardInterrupt
         def guard(*args):
             if blocked[0]:raise RuntimeError("Drawdown limit")
-        with patch.dict("sys.modules",{"MetaTrader5":mt}),patch.object(worker.time,"time",side_effect=lambda:clock[0]), \
+        with patch("app.time_basis_verification.TimeVerifier.check",return_value={"status":"VERIFIED"}), \
+             patch("app.autonomous_bot.BotRuntime.step"), \
+             patch.dict("sys.modules",{"MetaTrader5":mt}),patch.object(worker.time,"time",side_effect=lambda:clock[0]), \
              patch.object(worker.time,"sleep",side_effect=sleep),patch.object(state,"write",side_effect=capture), \
              patch.object(w,"analyze_with_insight",wraps=w.analyze_with_insight),patch.object(w,"guard",side_effect=guard), \
              patch.object(w,"instrument_settings",return_value={"fill_supported":True,"volume_valid":True,"stops_valid":True}), \
