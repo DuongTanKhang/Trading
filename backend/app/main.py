@@ -36,6 +36,7 @@ class Upload(BaseModel):
     point:float|None=Field(default=None,gt=0,le=1e6)
     price_basis:str=Field(default="unknown",pattern=r"^(mid|bid|unknown)$")
     volume_kind:str=Field(default="unknown",pattern=r"^(tick|real|unknown)$")
+    timeframe:str|None=Field(default=None,pattern=r"^(M1|M3|M5|M15|M30|H1|H4|D1|W1)$")
 
 @app.get("/health")
 def health():
@@ -55,7 +56,7 @@ def dataset_detail(dataset_id:str,limit:int=200):
 def upload(body:Upload):
     try:candles=parse_csv(body.csv_text,body.offset_minutes,body.point)
     except ValueError as e:raise HTTPException(422,str(e)) from None
-    return db.save_dataset(body.name.strip(),body.symbol.upper(),body.quote_currency.upper(),candles,{"price_basis":body.price_basis,"volume_kind":body.volume_kind,"point":body.point,"offset_minutes":body.offset_minutes})
+    return db.save_dataset(body.name.strip(),body.symbol.upper(),body.quote_currency.upper(),candles,{"price_basis":body.price_basis,"volume_kind":body.volume_kind,"point":body.point,"offset_minutes":body.offset_minutes,"timeframe":body.timeframe})
 @app.get("/api/strategies")
 def strategies():return STRATEGIES
 @app.post("/api/backtests",status_code=201)
@@ -529,13 +530,20 @@ async def demo_stream(request:Request):
                         if bot_parts.get((slot,kind),False)!=value:
                             bot_parts[(slot,kind)]=value
                             yield encode({"type":kind,"slot":slot,**context,"data":value})
+                    for kind,part in (("style_state","trading_style"),("position_management","position_management"),
+                                      ("style_comparison_update","style_comparison")):
+                        value=bot.get(part) if bot else None
+                        if bot_parts.get((slot,kind),False)!=value:
+                            bot_parts[(slot,kind)]=value
+                            yield encode({"type":kind,"slot":slot,**context,"data":value})
                 if heartbeat and key and view.get("connected") and view.get("symbol"):
                     from .bot_store import BotStore
                     from .demo_state import ROOT
                     path=ROOT/("bots-real.sqlite" if view.get("account_mode")=="REAL_READ_ONLY" else "bots.sqlite")
                     if path.exists():
                         store=BotStore(path)
-                        for kind,record in (("trade_update","review"),("learning_update","evaluation")):
+                        for kind,record in (("trade_update","review"),("learning_update","evaluation"),
+                                            ("trade_journey_update","closed"),("style_evaluation_update","style-evaluation")):
                             try:rows=store.page(key,slot,view["symbol"],record,1)["rows"]
                             except (OSError,RuntimeError,ValueError,sqlite3.Error):
                                 continue  # A research journal failure must not interrupt market SSE.

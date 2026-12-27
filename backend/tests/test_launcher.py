@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -58,6 +59,18 @@ class LauncherTests(unittest.TestCase):
         (p / "routes-manifest.json").write_text(json.dumps({"destination": "http://api:8000/:path*"}))
         self.assertFalse(lc.production_ready(self.root))
         (p / "routes-manifest.json").write_text(json.dumps({"destination": "http://127.0.0.1:8000/:path*"}))
+        self.assertTrue(lc.production_ready(self.root))
+
+    def test_production_rejects_stale_frontend_sources(self):
+        frontend = self.root / "frontend"
+        build = frontend / ".next"; build.mkdir(parents=True)
+        source = frontend / "app" / "page.tsx"; source.parent.mkdir()
+        source.write_text("new source", encoding="utf-8")
+        marker = build / "BUILD_ID"; marker.write_text("build", encoding="utf-8")
+        (build / "routes-manifest.json").write_text(json.dumps({"destination": "http://127.0.0.1:8000/:path*"}))
+        os.utime(marker, (1000, 1000)); os.utime(source, (1001, 1001))
+        self.assertFalse(lc.production_ready(self.root))
+        os.utime(marker, (1002, 1002)); os.utime(source.parent, (1000, 1000))
         self.assertTrue(lc.production_ready(self.root))
 
     def test_worker_argv_never_armed(self):

@@ -52,12 +52,16 @@ def review(trade, *, exit_reason="UNKNOWN"):
         finding("SPREAD_EXPANSION_OBSERVED","Spread tăng được quan sát. Chưa xác định quan hệ nhân quả.",
                 trade.get("spread_evidence") or [trade["id"]])
     if not findings:
-        finding("VALID_SETUP_LOSS" if trade.get("net_pnl") is not None and D(trade["net_pnl"])<0 else "OBSERVED_OUTCOME",
-                "Kết quả đã ghi nhận. Chưa có bằng chứng về lỗi chiến lược.",[trade["id"]])
+        finding("UNKNOWN","Chưa đủ bằng chứng để xác định nguyên nhân thị trường.",[trade["id"]])
     risk=trade.get("initial_risk")
     r=str(D(trade["net_pnl"])/D(risk)) if risk and D(risk)>0 and trade.get("net_pnl") is not None else None
     return {"id":uid,"trade_id":trade["id"],"strategy":trade.get("strategy"),"version":trade.get("version"),
             "entry_timeframe":trade.get("entry_timeframe"),"mode":trade.get("mode"),"exit_reason":exit_reason,
+            "trading_style":trade.get("trading_style"),"style_version":trade.get("style_version"),
+            "management_policy_version":trade.get("management_policy_version"),
+            "holding_seconds":((trade["closed_at"]-trade["opened"])/1000
+                                if trade.get("closed_at") and trade.get("opened") else None),
+            "mae_observed":trade.get("mae_observed"),"mfe_observed":trade.get("mfe_observed"),
             "net_pnl":trade.get("net_pnl"),"realized_r":r,"r_denominator":"initial estimated risk",
             "data_quality":trade.get("data_quality","UNKNOWN"),"cost_basis":trade.get("cost_basis"),"findings":findings,
             "lessons":["Kiểm tra giả thuyết trên nhiều mẫu cùng nhóm trước khi thay đổi quy tắc."],

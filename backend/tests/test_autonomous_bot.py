@@ -67,6 +67,8 @@ class BotTests(unittest.TestCase):
         ledger=IntentLedger(self.root/"intents.sqlite")
         scope,slot,symbol=self.key
         plan={"id":"plan","setup_id":"setup","candidate_id":"candidate","direction":"BUY",
+              "trading_style":"SCALPING","style_version":"scalp-lab-1.0",
+              "management_policy_version":"position-management-1.0",
               "strategy_version":"mtf-entry-1.0","entry_timeframe":"M1","expected_entry":100,
               "invalidation_level":99,"tick_size":.01,"entry_spread":.1,"size":{"estimated_loss":"10"}}
         uid=ledger.reserve(slot,scope,"bar",symbol,1,{"volume":.1},link=plan)
@@ -85,6 +87,7 @@ class BotTests(unittest.TestCase):
         reconcile(self.store,ledger,**args)
         rows=self.store.page(*self.key,"review")["rows"]
         self.assertEqual(len(rows),1)
+        self.assertEqual(len(self.store.page(*self.key,"demo-lesson")["rows"]),1)
         self.assertEqual(rows[0]["exit_reason"],"STOP_LOSS")
         self.assertTrue({"ENTRY_PRICE_DRIFT","STRUCTURE_INVALIDATED","SPREAD_EXPANSION_OBSERVED",
                          "MISSING_TICK_PATH"}<={f["code"] for f in rows[0]["findings"]})

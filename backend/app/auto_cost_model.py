@@ -59,9 +59,19 @@ def estimate_cost(*, scope, fingerprint, currency, spec, deals, fills, since_msc
                    "swap_reserve_per_lot":str(swap),"slippage_ticks":str(max(valid_fills)*2+1)}
             source="OBSERVED_ROUND_TRIPS_WITH_RESERVE_V2";evidence=[x[0] for x in samples]
         if any(D(v)<0 for v in costs.values()):raise ValueError()
-        uid=stable_id(VERSION,fingerprint,currency,costs,source)
+        overnight=None
+        if official:
+            try:
+                item=schedule["overnight_evidence"]
+                if (item.get("source_ref") and int(item["horizon_days"])>=14
+                    and item.get("triple_swap_day") in (0,1,2,3,4,5,6,"DISABLED")
+                    and D(item["gap_reserve_per_lot"])>=0):
+                    overnight={**item,"valid_until_msc":int(schedule["valid_until_msc"])}
+            except (KeyError,TypeError,ValueError,ArithmeticError):pass
+        uid=stable_id(VERSION,fingerprint,currency,costs,source,*([overnight] if overnight else []))
         return result("VERIFIED","COST_EVIDENCE_AVAILABLE",id=uid,sample_count=len(samples),
-                      evidence_ids=evidence,model={**costs,"verified":True},model_source=source)
+                      evidence_ids=evidence,model={**costs,"verified":True},model_source=source,
+                      **({"overnight_evidence":overnight} if overnight else {}))
     except (KeyError,ValueError,TypeError,ArithmeticError):return result("UNKNOWN","INVALID_COST_EVIDENCE")
 
 

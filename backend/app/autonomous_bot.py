@@ -19,10 +19,21 @@ from .auto_mtf import SetupRegistry, CONTEXT, SETUP, ENTRY, POLICY_ID
 from .analysis_trace import stable_id
 
 class BotRuntime:
-    def __init__(self, real=False, store=None):
+    def __init__(self, real=False, store=None, research_style=None, writer=None):
         self.real=real
+        self.research_style=research_style
+        self.last_snapshot=None
+        self.comparisons={}
+        self.comparison_summary={}
+        self.calendar=None
+        self.calendar_key=None
+        self.calendar_at=0
+        self.virtual_start=None
+        self.management_status={"status":"MANAGEMENT_PAUSED","positions":[]}
+        self.management_events=[];self.management_events_at=0
+        self.owns_writer=writer is None
         self.store=store or BotStore(state.ROOT/("bots-real.sqlite" if real else "bots.sqlite"))
-        self.writer=ObservationWriter(self.store)
+        self.writer=writer or ObservationWriter(self.store)
         self.reaction_store=ReactionStore(state.ROOT/("bots-reactions-real.sqlite" if real else "bots-reactions.sqlite"))
         self.registry=SetupRegistry(self.reaction_store)
         self.cache=MarketCache()
@@ -45,10 +56,13 @@ class BotRuntime:
         self.gap=False
         self.binding=None
         self.learning_at=0
+        self.daily_cache=None
+        self.execution_facts={}
 
     def pause(self, slot=None):
         if self.running and slot:state.command(slot,False)
         self.running=False
+        self.armed=False
 
     def interrupt(self, slot=None):
         self.pause(slot)
@@ -66,20 +80,29 @@ class BotRuntime:
         self.last_decision=None
         self.nonce=uuid.uuid4().hex
         self.last_command=0
+        self.management_status={"status":"MANAGEMENT_PAUSED","positions":[]}
+        self.management_events=[];self.management_events_at=0
+        for child in self.comparisons.values():child.interrupt()
+        self.comparisons.clear()
+        self.comparison_summary={}
 
     def close(self,slot):
         self.interrupt(slot)
-        if self.writer:self.writer.close()
+        if self.writer and self.owns_writer:self.writer.close()
 
     def step(self, *, slot, account_key, symbol, stream, epoch, display_generation,
              read, info, tick, account, ledger, base, live, mt=None, execute=None):
         now=int(time.time()*1000)
+        self.execution_facts={}
         key=(account_key,slot,symbol)
         if key!=self.config_key or now-self.config_read>=1000:
             cfg=self.store.config(*key)
             self.config_read=now;self.config_key=key
         else:cfg=self.cfg
         if cfg is None:return
+        if self.research_style:
+            from .trading_styles import style_config
+            cfg={**cfg,**style_config(self.research_style),"mode":"SHADOW","compare_styles":False}
         research_risk=base.get("research_risk")
         risk_base=research_risk if "research_profile" in base else base
         self.binding=profile_binding(risk_base,symbol,account_key,info) if info and risk_base else None
@@ -94,13 +117,44 @@ class BotRuntime:
             self.interrupt(slot)
             self.identity=identity
             self.cfg=cfg
-            self.book=ShadowBook(self.store,*key,writer=self.writer)
+            namespace=("compare:"+self.research_style+":"+str(cfg["revision"]) if self.research_style else
+                       "active:"+cfg["active_style"]+":"+str(cfg["revision"]) if cfg.get("active_style") else "")
+            self.book=ShadowBook(self.store,*key,writer=self.writer,namespace=namespace)
+            if self.research_style:
+                start_id=stable_id("compare-start",key,namespace)
+                saved=self.store.get(*key,"compare-start",start_id)
+                self.virtual_start=float(saved["equity"] if saved else cfg.get("virtual_equity") or getattr(account,"equity",0) or 0)
+                if not saved:self.store.append(*key,"compare-start",start_id,{"equity":self.virtual_start})
+                self.book.virtual_ledger=stable_id("compare-ledger",key,namespace,self.virtual_start)
             self.book.recover()
             self.last_refresh=0
             self.frames={}
             self.analysis=None
             self.context={}
         self.cfg=cfg
+        from .demo_ledger import account_key as identity_key
+        try:
+            demo_verified=bool(not self.real and mt and account.trade_mode==mt.ACCOUNT_TRADE_MODE_DEMO
+                               and identity_key(account.server,account.login)==account_key)
+        except (AttributeError,ValueError,TypeError):demo_verified=False
+        self.execution_facts={**base.get("_execution_state",{}),"demo_verified":demo_verified,
+            "feed_verified":bool(live),"version_eligible":strategy_versions.demo_eligible(self.store,*key,cfg)
+                if cfg.get("mode")=="DEMO_AUTO" else False,
+            "profile_bound":bool(self.binding and cfg.get("profile_binding")==self.binding)}
+        try:
+            limits=risk_base or {}
+            age=now-int(tick.time_msc)
+            spread=(float(tick.ask)-float(tick.bid))/float(info.point)
+            import math
+            if not math.isfinite(spread):raise ValueError("INVALID_QUOTE")
+            cost=cfg.get("cost_model") or {}
+            self.execution_facts.update(quote_fresh=0<=age<=float(limits["max_tick_age_sec"])*1000,
+                quote_details={"age_ms":age},spread_ok=0<=spread<=float(limits["max_spread_points"]),
+                spread_details={"points":spread,"limit":limits["max_spread_points"]},
+                cost_available=cost.get("verified") is True or cost.get("demo_assumption") is True,
+                cost_source="DEMO_ASSUMED" if cost.get("demo_assumption") else
+                            "VERIFIED" if cost.get("verified") else "UNVERIFIED")
+        except (AttributeError,KeyError,ValueError,TypeError,ArithmeticError):pass
         try:
             validate_config({k:v for k,v in cfg.items() if k!="revision"},real=self.real)
             version_params=strategy_versions.params_for(self.store,*key,cfg["version"])
@@ -139,12 +193,37 @@ class BotRuntime:
         if cfg["mode"]=="PAUSED":
             self.publish(slot,key,stream,epoch,display_generation,cfg,{"state":"PAUSED","reason":"USER_PAUSED"},now)
             return
-        auto=cfg["policy"]=="DYNAMIC_RISK_V1" and strategy_versions.is_v2(self.store,*key,cfg["version"])
-        context_tfs=CONTEXT if auto else tuple(cfg["context_timeframes"])
-        setup_tfs=SETUP if auto else (cfg["setup_timeframe"],)
+        style=cfg.get("active_style")
+        auto=cfg["policy"]=="DYNAMIC_RISK_V1" and (bool(style) or strategy_versions.is_v2(self.store,*key,cfg["version"]))
+        if style:
+            from .trading_styles import get_style_policy,policy_frames
+            sp=get_style_policy(style)
+            context_tfs,setup_tfs,entry_tfs=sp.context_tfs,sp.setup_tfs,sp.entry_tfs
+            if cfg.get("scalp_variant"):
+                from .scalp_policy import scalp_policy
+                sp=scalp_policy(cfg["scalp_variant"])
+                context_tfs,setup_tfs,entry_tfs=sp.required_context_tfs,sp.setup_tfs,sp.entry_tfs
+            from .session_calendar import load_calendar
+            if self.calendar_key!=key or now-self.calendar_at>=5000:
+                self.calendar=load_calendar(account_key,symbol,now)
+                self.calendar_key=key;self.calendar_at=now
+        else:
+            context_tfs=CONTEXT if auto else tuple(cfg["context_timeframes"])
+            setup_tfs=SETUP if auto else (cfg["setup_timeframe"],)
+            entry_tfs=ENTRY_TFS
+        calendar=self.calendar if style else None
+        if cfg.get("compare_styles") and not self.research_style:
+            read=self.compare_styles(dict(slot=slot,account_key=account_key,symbol=symbol,stream=stream,epoch=epoch,
+                display_generation=display_generation,read=read,info=info,tick=tick,account=account,ledger=ledger,
+                base=base,live=live,mt=mt,execute=None))
+        elif self.comparisons:
+            for child in self.comparisons.values():child.interrupt()
+            self.comparisons.clear();self.comparison_summary={}
         if now-self.last_refresh>=2000 or not self.frames:
-            tfs=(*context_tfs,*setup_tfs,*ENTRY_TFS)
-            self.frames=self.cache.refresh((account_key,symbol,stream,epoch),tfs,now,read,info)
+            tfs=policy_frames(style) if style else (*context_tfs,*setup_tfs,*ENTRY_TFS)
+            if cfg.get("scalp_variant"):tfs=(*tfs,"H1")
+            self.frames=self.cache.refresh((account_key,symbol,stream,epoch),tfs,now,read,info,calendar=calendar,
+                                           time_offset_ms=base.get("_time_offset_ms"))
             self.last_refresh=now
         frames=self.frames
         valid=any(frames.get(t,{}).get("state")=="READY" for t in setup_tfs) and all(
@@ -169,7 +248,9 @@ class BotRuntime:
         params=self.strategy_params(slot,base)
         matrix,votes,setup_matrix,active=self.registry.update(slot=slot,account=account_key,symbol=symbol,
             stream=stream,epoch=epoch,revision=cfg["revision"],params=params,point=float(info.point),frames=frames,
-            context_tfs=context_tfs,setup_tfs=setup_tfs,now=now,source=source,price=price,basis=basis)
+            context_tfs=tuple(dict.fromkeys((*context_tfs,"H1"))) if cfg.get("scalp_variant") else context_tfs,
+            setup_tfs=setup_tfs,now=now,source=source,price=price,basis=basis,style=style or "",
+            namespace=("compare" if self.research_style else "active") if style else "")
         self.engine=next(iter(self.registry.engines.values()),None)
         if not self.engine:
             self.pause(slot)
@@ -182,37 +263,81 @@ class BotRuntime:
             if value is None:return None
             costs=cfg.get("cost_model") or {}
             return value-float(t["volume"])*sum(float(costs.get(k,0)) for k in ("commission_per_lot","fee_per_lot","swap_reserve_per_lot"))
-        self.book.observe(bid,ask,now,pnl)
-        if (not self.real and cfg["mode"]=="SHADOW" and self.binding and cfg.get("profile_binding")==self.binding
+        self.book.observe(bid,ask,now,pnl,frames=frames,calendar=calendar)
+        if (not self.real and not self.research_style and cfg["mode"]=="SHADOW" and self.binding and cfg.get("profile_binding")==self.binding
             and now-self.learning_at>=60000):
             from .learning_scheduler import schedule
             schedule(self.store,key,cfg["version"])
             self.learning_at=now
-        if self.real and cfg.get("virtual_equity") is not None:
+        if self.research_style or (self.real and cfg.get("virtual_equity") is not None):
             from .real_research import virtual_account
-            self.book.virtual_ledger=stable_id("virtual-ledger-v2",key,cfg["revision"],cfg["virtual_equity"])
+            if not self.research_style:self.book.virtual_ledger=stable_id("virtual-ledger-v2",key,cfg["revision"],cfg["virtual_equity"])
             try:
-                account,ledger=virtual_account(self.store,key,cfg["virtual_equity"],account,self.book,bid,ask,pnl,now)
+                account,ledger=virtual_account(self.store,key,self.virtual_start if self.research_style else cfg["virtual_equity"],
+                                               account,self.book,bid,ask,pnl,now)
             except ValueError as exc:
                 self.book.interrupt()
                 self.publish(slot,key,stream,epoch,display_generation,cfg,{"state":"BLOCKED","reason":str(exc)},now)
                 return
         cohort=stable_id("cohort",slot,symbol,cfg["context_timeframes"],cfg["setup_timeframe"],
                          cfg["risk_mode"],cfg["risk_value"],cfg["cost_model"],cfg["target_r"],
-                         cfg.get("profile_binding"),getattr(account,"currency",None),self.engine.planner.params)
+                         cfg.get("profile_binding"),getattr(account,"currency",None),self.engine.planner.params,
+                         style or "LEGACY",cfg.get("management_policy_version"),self.research_style)
+        if style:
+            from .style_research import binding as style_binding_for
+            style_binding=style_binding_for(*key,cfg)
+        else:style_binding=None
+        broker_day_start=None
+        if style and not self.real and not self.research_style:
+            from .daily_target import broker_day_equity
+            broker_day_start=broker_day_equity(self.store,key,calendar,now,getattr(account,"equity",None))
+        def daily_status(refresh=False,broker_refresh=False):
+            if not style:return {}
+            from .daily_target import evaluate,shadow_evidence
+            stamp=int(time.time()*1000)
+            cache_key=(key,cfg["revision"],style_binding)
+            if (not refresh and self.daily_cache and self.daily_cache[0]==cache_key
+                and stamp-self.daily_cache[1]<2000):
+                return self.daily_cache[2]
+            try:shadow=shadow_evidence(self.store,key,cfg,calendar,stamp,style_binding)
+            except (ValueError,RuntimeError,ArithmeticError,TypeError):shadow={"complete":False}
+            result={"SHADOW":evaluate(self.store,key,cfg,calendar,stamp,"SHADOW",shadow,
+                                       getattr(account,"equity",None))}
+            if not self.real and not self.research_style:
+                try:
+                    fn=base.get("_daily_evidence")
+                    evidence=fn(cfg,calendar,stamp,broker_refresh) if fn else {"complete":False}
+                except Exception:
+                    evidence={"complete":False}
+                result["DEMO"]=evaluate(self.store,key,cfg,calendar,stamp,"DEMO",evidence,
+                                        getattr(account,"equity",None))
+                if cfg.get("daily_target_mode")!="OFF" and not broker_day_start and not result["DEMO"]["block_new_entries"]:
+                    result["DEMO"].update(state="TARGET_UNVERIFIED",reason="BROKER_DAY_EQUITY_UNVERIFIED",block_new_entries=True)
+            self.daily_cache=(cache_key,stamp,result)
+            return result
+        daily=daily_status() if style else {}
         output={"state":"WAIT","reason":"WAIT_SETUP_REACTION","frames":{t:f.get("state") for t,f in frames.items()},
                 "context_matrix":matrix,"setup_matrix":setup_matrix,"mtf_policy":POLICY_ID if auto else "LEGACY_FIXED",
-                "context_votes":votes,"scanner":[{"timeframe":t,"state":"WAITING","reason":"WAIT_SETUP_REACTION"} for t in ENTRY_TFS],
+                "context_votes":votes,"scanner":[{"timeframe":t,"state":"WAITING","reason":"WAIT_SETUP_REACTION"} for t in entry_tfs],
                 "plan":None,"risk":None,"zone":None,"version":cfg["version"]}
+        if style:
+            output["daily_target"]=daily
+            output.update(trading_style=style,style_version=sp.version,management_policy_version=cfg["management_policy_version"],
+                          calendar_state="VERIFIED_DATED" if calendar else "CALENDAR_UNVERIFIED",
+                          management_timeframes=list(sp.management_tfs))
+            if cfg.get("scalp_variant"):
+                output.update(scalp_variant=cfg["scalp_variant"],scalp_confirmation=cfg["scalp_confirmation"],
+                              scalp_policy_version=cfg["scalp_policy_version"],reference_timeframes=["H1"],
+                              setup_timeframes=list(setup_tfs))
         visible=[r for _,_,r in active]
         if visible:
             nearest=min(visible,key=lambda r:abs((r.zone.low+r.zone.high)/2-price))
             output["zone"]=nearest.zone.public()
             output["reason"]="WAIT_ENTRY_STRUCTURE" if nearest.status in ("TRIGGERED","CONFIRMED") else "WAIT_ZONE_REACTION"
-            output["scanner"]=[{"timeframe":t,"state":"WAITING","reason":output["reason"]} for t in ENTRY_TFS]
+            output["scanner"]=[{"timeframe":t,"state":"WAITING","reason":output["reason"]} for t in entry_tfs]
         choices=[]
         challengers={}
-        if (not self.real and not cfg.get("demo_direct") and self.binding and cfg.get("profile_binding")==self.binding and
+        if (not self.real and not style and not self.research_style and not cfg.get("demo_direct") and self.binding and cfg.get("profile_binding")==self.binding and
             cfg["policy"]=="DYNAMIC_RISK_V1" and cfg["mode"] in ("SHADOW","DEMO_AUTO")):
             for p in strategy_versions.proposals(self.store,*key)[:8]:
                 if p["baseline"]==cfg["version"]:
@@ -222,13 +347,19 @@ class BotRuntime:
             z=rt.zone
             if z.context.get("hidden") or rt.status not in ("TRIGGERED","CONFIRMED"):continue
             d=1 if z.direction=="BUY" else -1
-            if d not in votes or -d in votes:continue
+            if cfg.get("scalp_variant"):
+                from .scalp_policy import context_allows
+                if not context_allows(cfg["scalp_variant"],d,matrix,z,frames,now,slot):continue
+            elif d not in votes or -d in votes:continue
             event=next((e for e in reversed(engine.events) if e["zone_id"]==z.id and e["phase"]=="TRIGGERED"),None)
             if not event:continue
             reaction={"status":rt.status,"triggered_at_msc":rt.triggered_at_msc,"id":event["id"],
                       "closed_signal_id":rt.closed_signal_id}
             scfg={**cfg,"context_timeframes":list(context_tfs),"setup_timeframe":setup_tf,"_lookback":version_params["lookback"],
-                  "_auto_v2":auto,"_tick_size":float(info.trade_tick_size)}
+                  "_auto_v2":auto,"_tick_size":float(info.trade_tick_size),"_style":style or "",
+                  "_style_version":cfg.get("style_version") or "", "_params":params,
+                  "_scope":account_key,"_scalp_context_valid":True,"_feed_verified":bool(live),
+                  "_scalp_context_evidence":matrix if cfg.get("scalp_variant") else None}
             rows=scan(slot=slot,symbol=symbol,zone=z,reaction=reaction,frames=frames,config=scfg,now=now,bid=bid,ask=ask)
             candidate=select(rows)
             if output["zone"] and output["zone"]["id"]==z.id:
@@ -250,11 +381,11 @@ class BotRuntime:
                 try:
                     p=build_plan(trial,scope=account_key,slot=slot,now=now,info=info,bid=bid,ask=ask,
                                  target_r=cfg["target_r"] if not auto else None,setup_active=True,
-                                 zone=z if auto else None,frames=frames if auto else None)
+                                 zone=z if auto else None,frames=frames if auto else None,calendar=calendar)
                     profile=research_risk if "research_profile" in base else market.risk_config(base,symbol)
                     rs={**profile,"risk_mode":cfg["risk_mode"],"risk_value":cfg["risk_value"],"cost_model":cfg["cost_model"],
                         "profile_binding":cfg["profile_binding"]}
-                    gate=risk_gate(rs,tick,info,account,ledger,now/1000,real=self.real)
+                    gate=risk_gate(rs,tick,info,account,ledger,now/1000,real=self.real or bool(self.research_style))
                     if gate:continue
                     size=broker_size(mt,p,rs,info,account,ledger)
                     if size.reason=="READY":
@@ -270,15 +401,24 @@ class BotRuntime:
             return
         if auto:
             from .candidate_policy import ranked_choices, VERSION as ranking_version
-            chosen=None;rejected=[]
+            chosen=None;rejected=[];previews={}
             output["selection_policy"]=ranking_version
             for item in ranked_choices(choices,votes):
                 c,z0,_,_,_,_=item
                 if self.running and c.setup_id in self.attempted:
                     rejected.append({"candidate_id":c.id,"reason":"DUPLICATE_SETUP"});continue
                 try:
-                    preview=self.plans.get(c.id) or build_plan(c,scope=account_key,slot=slot,now=now,
-                        info=info,bid=bid,ask=ask,setup_active=True,zone=z0,frames=frames)
+                    cached=self.plans.get(c.id)
+                    if c.scalp_variant:
+                        cached=self.scalp_preview(c,z0,key=(account_key,slot,symbol),cached=cached,now=now,
+                            info=info,bid=bid,ask=ask,frames=frames,calendar=calendar,cfg=cfg)
+                        self.plans[c.id]=cached
+                    if cached and (cached.expected_entry!=(ask if c.direction=="BUY" else bid) or now>=cached.valid_until_msc):
+                        self.plans.pop(c.id,None);cached=None
+                    preview=cached or build_plan(c,scope=account_key,slot=slot,now=now,
+                        info=info,bid=bid,ask=ask,setup_active=True,zone=z0,frames=frames,calendar=calendar,
+                        cost_model_id=stable_id("cost-model",cfg.get("cost_model")))
+                    previews[c.id]=preview
                     if preview.expected_entry!=(ask if c.direction=="BUY" else bid):
                         rejected.append({"candidate_id":c.id,"reason":"QUOTE_CHANGED"});continue
                     if cfg["mode"] in ("SHADOW","DEMO_AUTO") and self.binding and cfg.get("profile_binding")==self.binding:
@@ -286,20 +426,39 @@ class BotRuntime:
                         if not profile:
                             rejected.append({"candidate_id":c.id,"reason":"UNVERIFIED_PROFILE"});continue
                         rs={**profile,"risk_mode":cfg["risk_mode"],"risk_value":cfg["risk_value"],
-                            "cost_model":cfg["cost_model"],"profile_binding":cfg["profile_binding"]}
-                        gate=risk_gate(rs,tick,info,account,ledger,now/1000,real=self.real)
+                            "cost_model":cfg["cost_model"],"profile_binding":cfg["profile_binding"],
+                            "broker_day_start_equity":broker_day_start if cfg.get("daily_target_mode")!="OFF" else None}
+                        gate=risk_gate(rs,tick,info,account,ledger,now/1000,real=self.real or bool(self.research_style))
                         if gate:
                             rejected.append({"candidate_id":c.id,"reason":gate});continue
                         sized=broker_size(mt,preview,rs,info,account,ledger)
                         if sized.reason!="READY":
                             rejected.append({"candidate_id":c.id,"reason":sized.reason});continue
-                    if len(self.plans)>100:self.plans.clear()
+                        from .position_sizing import style_cost_gate
+                        cost_gate=style_cost_gate(mt,preview,rs,info,bid,ask,sized.volume)
+                        if cost_gate:
+                            rejected.append({"candidate_id":c.id,"reason":cost_gate});continue
+                    if len(self.plans)>100:
+                        if c.scalp_variant:
+                            self.plans={k:v for k,v in self.plans.items() if v.valid_until_msc>now}
+                        else:self.plans.clear()
                     self.plans[c.id]=preview
                     chosen=item;break
                 except (ValueError,RuntimeError,ArithmeticError) as exc:
                     rejected.append({"candidate_id":c.id,"reason":str(exc)})
             output["rejected_candidates"]=rejected
-            if not chosen and rejected:output.update(state="SKIP",reason=rejected[0]["reason"])
+            if not chosen and rejected:
+                first=rejected[0]
+                observed=next((i for i in choices if i[0].id==first["candidate_id"]),None)
+                output.update(state="SKIP",reason=first["reason"])
+                if observed:
+                    c,_,r,_,_,rt0=observed
+                    output.update(analysis_ready=True,setup_active=rt0.status in ("TRIGGERED","CONFIRMED"),
+                        entry_confirmed=(bool(c.entry_confirmation_id) if c.scalp_variant else
+                                         rt0.status=="CONFIRMED" and bool(r.get("closed_signal_id"))))
+                if first["candidate_id"] in previews:
+                    output["plan"]=previews[first["candidate_id"]].public()
+                    output["risk"]={"reason":first["reason"]}
         else:
             chosen=max(choices,key=lambda x:(x[0].entry_bar_msc,ENTRY_TFS.index(x[0].entry_timeframe),x[0].id))
         if not chosen:
@@ -308,26 +467,39 @@ class BotRuntime:
         if auto:
             scfg={**scfg,"_context_evidence":matrix,"_setup_evidence":setup_matrix,
                   "_selection_policy":ranking_version,"_rejected_candidates":rejected}
-        output.update(state="ENTRY_CANDIDATE",reason="CANDIDATE",zone=z.public(),
+        output.update(state="ENTRY_CANDIDATE",reason="CANDIDATE",zone=z.public(),analysis_ready=True,
+            setup_active=rt.status in ("TRIGGERED","CONFIRMED"),
+            entry_confirmed=(bool(candidate.entry_confirmation_id and candidate.confirmation_policy_version)
+                if candidate.scalp_variant else rt.status=="CONFIRMED" and bool(reaction.get("closed_signal_id"))),
+            entry_confirmation_id=candidate.entry_confirmation_id,
             scanner=[{**r,"candidate":r["candidate"].public() if r["candidate"] else None,
-                      "state":"SELECTED" if r["candidate"] and r["candidate"].id==candidate.id else r["state"]} for r in rows])
+                      "state":("ANALYSIS_READY" if candidate.scalp_variant else "SELECTED") if r["candidate"] and r["candidate"].id==candidate.id else r["state"]} for r in rows])
         if candidate.id not in self.decisions:
             self.store.append(*key,"candidate",candidate.id,{**candidate.public(),
                 "context_timeframes":list(context_tfs),"context_alignment":votes,
+                "daily_target":daily,
                 "selection_policy":output.get("selection_policy","LEGACY_FIXED"),
                 "rejected_candidates":output.get("rejected_candidates",[])})
             learning_engine.capture(self.store,*key,candidate,z,reaction,frames,scfg,now,bid,ask)
             self.decisions.add(candidate.id)
+        plan=None
         try:
             plan=self.plans.get(candidate.id)
             if not plan:
                 plan=build_plan(candidate,scope=account_key,slot=slot,now=now,info=info,bid=bid,ask=ask,
                                 target_r=cfg["target_r"] if not auto else None,setup_active=rt.status in ("TRIGGERED","CONFIRMED"),
-                                zone=z if auto else None,frames=frames if auto else None)
+                                zone=z if auto else None,frames=frames if auto else None,calendar=calendar,
+                                cost_model_id=stable_id("cost-model",cfg.get("cost_model")))
                 if len(self.plans)>100:self.plans.clear()
                 self.plans[candidate.id]=plan
+            if style:
+                from dataclasses import replace
+                plan=replace(plan,daily_target_state=daily)
             quote_matches=plan.expected_entry==(ask if plan.direction=="BUY" else bid)
             output["plan"]=plan.public()
+            output["quote"]={"bid":bid,"ask":ask,"expected_entry":plan.expected_entry,
+                "candidate_age_msc":now-(candidate.entry_evidence.get("available_at_msc") or candidate.known_at_msc),
+                "revision_no":plan.revision_no,"revision_reason":plan.revision_reason}
             profile=(research_risk if "research_profile" in base else
                      (base.get("risk_profiles") or {}).get(symbol) if self.real else market.risk_config(base,symbol))
             if self.real and profile:profile={**base,**profile,"symbol":symbol}
@@ -338,8 +510,9 @@ class BotRuntime:
                 output["risk"]={"reason":"PROFILE_BINDING_REQUIRED"}
             else:
                 riskcfg={**profile,"risk_mode":cfg["risk_mode"],"risk_value":cfg["risk_value"],"cost_model":cfg["cost_model"],
-                         "profile_binding":cfg["profile_binding"]}
-                gate=risk_gate(riskcfg,tick,info,account,ledger,now/1000,real=self.real)
+                         "profile_binding":cfg["profile_binding"],
+                         "broker_day_start_equity":broker_day_start if cfg.get("daily_target_mode")!="OFF" else None}
+                gate=risk_gate(riskcfg,tick,info,account,ledger,now/1000,real=self.real or bool(self.research_style))
                 if gate:output["risk"]={"reason":gate}
                 else:
                     cachekey=(plan.id,str(getattr(account,"equity",None)),str(getattr(account,"margin_free",None)),
@@ -352,31 +525,131 @@ class BotRuntime:
                         output["risk"]={"reason":"QUOTE_CHANGED"}
                         size=None
             self.store.append(*key,"plan",plan.id,{**plan.public(),"risk":output["risk"]})
-            if (cfg["mode"]=="SHADOW" or (cfg["mode"]=="DEMO_AUTO" and not cfg.get("demo_direct"))) and size and size.reason=="READY":
+            shadow_daily=(daily_status(refresh=True) if cfg.get("daily_target_mode")!="OFF" else daily)
+            shadow_allowed=not (shadow_daily.get("SHADOW") or {}).get("block_new_entries",False)
+            if (cfg["mode"]=="SHADOW" or (cfg["mode"]=="DEMO_AUTO" and not cfg.get("demo_direct"))) and size and size.reason=="READY" and shadow_allowed:
                 slip=float(cfg["cost_model"]["slippage_ticks"])*float(info.trade_tick_size)
                 self.book.start(plan,size,now,cohort,slip,riskcfg.get("max_daily_entries",5),
-                                "DEMO_SPREAD_ONLY" if cfg["cost_model"].get("demo_assumption") else "VERIFIED_COSTS")
+                                "DEMO_SPREAD_ONLY" if cfg["cost_model"].get("demo_assumption") else "VERIFIED_COSTS",
+                                style_binding=style_binding)
             if self.running and not self.real:
                 approved=strategy_versions.demo_eligible(self.store,*key,cfg)
-                if not (approved and quote_matches and size and size.reason=="READY" and rt.status=="CONFIRMED" and
-                        reaction.get("closed_signal_id") and execute):
-                    output["reason"]="DEMO_GATE_BLOCKED"
+                target_blocked=bool((daily.get("DEMO") or {}).get("block_new_entries",False))
+                if target_blocked:
+                    output.update(state="WAIT",reason=(daily["DEMO"]["state"]))
+                entry_confirmed=(bool(candidate.entry_confirmation_id and candidate.confirmation_policy_version)
+                    and rt.status in ("TRIGGERED","CONFIRMED") if candidate.scalp_variant else
+                    rt.status=="CONFIRMED" and bool(reaction.get("closed_signal_id")))
+                if target_blocked:
+                    pass
+                elif not (approved and quote_matches and size and size.reason=="READY" and entry_confirmed and execute):
+                    output["reason"]=("VERSION_NOT_ELIGIBLE" if not approved else
+                        "ENTRY_CONFIRMATION_REQUIRED" if not entry_confirmed else
+                        (output.get("risk") or {}).get("reason","PLAN_NOT_READY") if not size or size.reason!="READY"
+                        else "QUOTE_CHANGED" if not quote_matches else "EXECUTOR_UNAVAILABLE")
                 else:
                     def valid():
                         current=self.store.config(*key)
                         command=self.store.command(*key)
                         return (current["revision"]==cfg["revision"] and current["mode"]=="DEMO_AUTO" and
                                 command and command["nonce"]==self.nonce and command["action"]=="START" and
-                                self.running and self.armed and strategy_versions.demo_eligible(self.store,*key,cfg))
+                                self.running and self.armed and rt.status in ("TRIGGERED","CONFIRMED")
+                                and rt.zone.id==candidate.zone_id and int(time.time()*1000)<candidate.expires_at_msc
+                                and strategy_versions.demo_eligible(self.store,*key,cfg)
+                                and (not style or not daily_status()["DEMO"]["block_new_entries"]))
+                    def before_send():
+                        return (valid() and (not style or not daily_status(
+                            refresh=cfg.get("daily_target_mode")!="OFF",
+                            broker_refresh=cfg.get("daily_target_mode")!="OFF")["DEMO"]["block_new_entries"]))
+                    valid.before_send=before_send
                     if plan.setup_id not in self.attempted:
                         result=execute(plan,size,riskcfg,valid)
-                        if result not in (None,"POSITION_OPEN"):
+                        if result not in (None,"POSITION_OPEN","PREFLIGHT_QUOTE_CHANGED"):
                             self.attempted.add(plan.setup_id)
                         output["state"]=result or "WAIT"
+                        if result:output["reason"]=result
+                        if base.get("_intent_result"):output["broker_result"]=base["_intent_result"](plan)
         except (ValueError,RuntimeError,ArithmeticError) as exc:
             self.pause(slot)
             output.update(state="BLOCKED",reason=str(exc))
+            if plan and base.get("_intent_result"):
+                try:output["broker_result"]=base["_intent_result"](plan)
+                except Exception:pass
         self.publish(slot,key,stream,epoch,display_generation,cfg,output,now)
+
+    def compare_styles(self, arguments):
+        """Three isolated shadow books share each native read within this worker cycle."""
+        from .trading_styles import TradingStyle
+        from .learning_engine import all_rows
+        from .style_research import summarize
+        read=arguments["read"]; memo={}
+        def shared(tf,start,count):
+            key=(tf,start,count)
+            if key not in memo:memo[key]=read(tf,start,count)
+            return memo[key]
+        arguments={**arguments,"read":shared,"execute":None}
+        summaries={}
+        for style in TradingStyle:
+            name=style.value
+            if name not in self.comparisons:
+                self.comparisons[name]=BotRuntime(real=self.real,store=self.store,research_style=name,writer=self.writer)
+                self.comparisons[name].cache=self.cache
+            child=self.comparisons[name]
+            try:
+                child.step(**arguments)
+                snap=child.last_snapshot or {}
+                row={"state":snap.get("state","WAIT"),"reason":snap.get("reason"),
+                     "virtual_equity_start":child.virtual_start,"virtual_ledger":getattr(child.book,"virtual_ledger",None)}
+                now=int(time.time()*1000)
+                cached=getattr(child,"comparison_metrics",{})
+                if now-cached.get("at",0)>30000:
+                    key=(arguments["account_key"],arguments["slot"],arguments["symbol"])
+                    rows=[r for r in all_rows(self.store,*key,"closed")
+                          if r.get("virtual_ledger")==row["virtual_ledger"] and row["virtual_ledger"]
+                          and r.get("data_quality")=="COMPLETE" and r.get("initial_risk") and r.get("net_pnl") is not None]
+                    rows.sort(key=lambda r:r["closed_at"])
+                    child.comparison_metrics={"at":now,**summarize(rows)}
+                row["metrics"]={k:v for k,v in getattr(child,"comparison_metrics",{}).items() if k!="at"}
+                summaries[name]=row
+            except (ValueError,RuntimeError,ArithmeticError,AttributeError) as exc:
+                summaries[name]={"state":"WAIT","reason":type(exc).__name__}
+        self.comparison_summary=summaries
+        return shared
+
+    def scalp_preview(self,c,z,*,key,cached,now,info,bid,ask,frames,calendar,cfg):
+        from dataclasses import replace
+        from .scalp_replan import may_replan, drift_limit
+        if cached:
+            original=cached.original_entry
+        else:
+            ref=self.store.get(*key,"scalp-reference",c.id)
+            if not ref:
+                self.store.append(*key,"scalp-reference",c.id,
+                                  {"reference_price":c.reference_price,"expires_at_msc":c.expires_at_msc})
+                ref=self.store.get(*key,"scalp-reference",c.id)
+            original=ref["reference_price"]
+        if not cached and len(self.plans)>100:
+            self.plans={k:v for k,v in self.plans.items() if v.valid_until_msc>now}
+            if len(self.plans)>100:raise ValueError("REPLAN_CAPACITY")
+        current=ask if c.direction=="BUY" else bid
+        decision=may_replan(now_msc=now,expires_at_msc=c.expires_at_msc,zone_active=True,
+            confirmation_valid=bool(c.entry_confirmation_id),quote_fresh=True,original_entry=original,
+            current_entry=current,allowed_drift=drift_limit(info.trade_tick_size,z.context["median_range"]),
+            send_ever_entered=c.setup_id in self.attempted)
+        if not decision.allowed:raise ValueError(decision.reason)
+        if cached and cached.expected_entry==current and now<cached.valid_until_msc:return cached
+        if cached and cached.revision_no>=3:raise ValueError("REPLAN_LIMIT")
+        plan=build_plan(c,scope=key[0],slot=key[1],now=now,info=info,bid=bid,ask=ask,
+            setup_active=True,zone=z,frames=frames,calendar=calendar,
+            cost_model_id=stable_id("cost-model",cfg.get("cost_model")))
+        plan=replace(plan,original_entry=original)
+        if cached:
+            if plan.stop_loss!=cached.stop_loss or plan.take_profit!=cached.take_profit:
+                raise ValueError("STRUCTURAL_LEVEL_CHANGED")
+            plan=replace(plan,id=stable_id("scalp-plan-revision",cached.id,plan.id),
+                         original_entry=original,revision_of=cached.id,revision_no=cached.revision_no+1,
+                         revision_reason="QUOTE_CHANGED_REVALIDATED")
+        return plan
 
     @staticmethod
     def strategy_params(slot,base):
@@ -384,25 +657,57 @@ class BotRuntime:
         return validate_params(slot,base.get("params",{}))
 
     def publish(self,slot,key,stream,epoch,generation,cfg,data,now):
+        from .execution_diagnostics import execution_diagnostics
+        data={**data,"execution":execution_diagnostics(facts=self.execution_facts,cfg=cfg,data=data,
+                    armed=self.armed,running=self.running,real=self.real)}
         snap={**data,"slot":slot,"symbol":key[2],"account_key":key[0],"stream_id":stream,"stream_epoch":epoch,
               "generation":generation,"config_revision":cfg["revision"],"mode":cfg["mode"],"policy":cfg["policy"],
               "setup_timeframe":cfg["setup_timeframe"],"context_timeframes":cfg["context_timeframes"],
               "instrument_binding":self.binding,
               "armed":self.armed,"running":self.running,"session_nonce":self.nonce if not self.real else None,
               "updated_at_msc":now,"real_read_only":self.real}
+        if self.research_style:
+            self.last_snapshot=snap
+            return
+        if cfg.get("active_style"):
+            snap.update(trading_style=cfg["active_style"],style_version=cfg.get("style_version"),
+                        management_policy_version=cfg.get("management_policy_version"))
+            if cfg.get("scalp_variant"):snap["context_timeframes"]=["M15"]
+            management=self.management_status if self.running else {"status":"MANAGEMENT_PAUSED","positions":[]}
+            positions=list(management.get("positions",[]))
+            if self.book:
+                positions.extend({"position_id":t["id"],"opened_at_msc":t["opened"],
+                    "max_hold_until_msc":t.get("max_hold_until_msc"),"session_cutoff_msc":t.get("session_cutoff_msc"),
+                    "entry":t["entry"],"original_sl":t.get("original_sl"),"current_sl":t["sl"],"tp":t["tp"],
+                    "direction":t["direction"],"style":t.get("trading_style"),"mode":"SHADOW"}
+                    for t in self.book.open.values() if t.get("trading_style"))
+            snap["position_management"]={**management,"positions":positions,"policy_version":cfg.get("management_policy_version")}
+            if now-self.management_events_at>=2000:
+                self.management_events=self.store.page(*key,"management-intent",20)["rows"]
+                self.management_events_at=now
+            snap["management_events"]=self.management_events
+        if cfg.get("compare_styles"):snap["style_comparison"]=self.comparison_summary
         scanner=[{"timeframe":r.get("timeframe"),"state":r.get("state"),"reason":r.get("reason"),
                   "candidate_id":(r.get("candidate") or {}).get("id"),"conditions":r.get("conditions",[])}
                  for r in data.get("scanner",[])]
+        scanner_state=[(r["timeframe"],r["state"],r["reason"],r["candidate_id"],
+                        [(c.get("id"),c.get("passed")) for c in r["conditions"]]) for r in scanner]
+        execution_state=(data["execution"]["reason"],
+            [(c["code"],c["passed"]) for c in data["execution"]["checks"] if c["required"]],
+            data["execution"].get("broker_result"))
         from .analysis_trace import stable_id
         decision=(key,stream,epoch,cfg["revision"],data.get("state"),data.get("reason"),
                   (data.get("risk") or {}).get("reason"),(data.get("plan") or {}).get("id"),
-                  (data.get("zone") or {}).get("id"),stable_id("scanner",scanner),self.armed,self.running)
+                  (data.get("zone") or {}).get("id"),stable_id("scanner",scanner_state),
+                  stable_id("execution",execution_state),self.armed,self.running)
         if decision!=self.last_decision and (not self.real or cfg["revision"]):
             uid=stable_id("bot-decision",decision,now)
             self.store.append(*key,"decision",uid,{"time":now,"state":data.get("state"),
                 "reason":data.get("reason"),"risk_reason":(data.get("risk") or {}).get("reason"),
                 "plan_id":(data.get("plan") or {}).get("id"),"zone_id":(data.get("zone") or {}).get("id"),
                 "scanner":scanner,"mode":cfg["mode"],"revision":cfg["revision"],
+                "trading_style":cfg.get("active_style"),"rejected_candidates":data.get("rejected_candidates",[]),
+                "execution":data["execution"],"daily_target":data.get("daily_target"),
                 "armed":self.armed,"running":self.running})
             self.last_decision=decision
         # Limit IPC writes to one per second, except transitions.

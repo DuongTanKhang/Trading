@@ -112,9 +112,24 @@ def database_url(root):
 
 
 def production_ready(root):
-    manifest = read_json(root / "frontend" / ".next" / "routes-manifest.json", {})
-    return (root / "frontend" / ".next" / "BUILD_ID").is_file() and \
-        "http://127.0.0.1:8000/:path*" in json.dumps(manifest)
+    frontend = root / "frontend"
+    build_id = frontend / ".next" / "BUILD_ID"
+    manifest = read_json(frontend / ".next" / "routes-manifest.json", {})
+    if not build_id.is_file() or "http://127.0.0.1:8000/:path*" not in json.dumps(manifest):
+        return False
+    try:
+        built_at = build_id.stat().st_mtime_ns
+        sources = [frontend / name for name in ("next.config.ts", "next.config.js", "next.config.mjs",
+                   "package.json", "package-lock.json", "tsconfig.json", ".env", ".env.local",
+                   ".env.production", ".env.production.local")]
+        for name in ("app", "pages", "src", "public", "components", "lib"):
+            folder = frontend / name
+            if folder.is_dir():
+                sources.append(folder)
+                sources.extend(folder.rglob("*"))
+        return all(not path.exists() or path.stat().st_mtime_ns <= built_at for path in sources)
+    except OSError:
+        return False
 
 
 class Supervisor:

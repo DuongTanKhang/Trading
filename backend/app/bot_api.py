@@ -1,5 +1,6 @@
 """Local, account-fenced bot research API. This module never owns an MT5 session."""
 from concurrent.futures import ThreadPoolExecutor
+from threading import BoundedSemaphore
 import time, uuid
 from fastapi import APIRouter, HTTPException, Request, Query
 from pydantic import BaseModel, ConfigDict, Field
@@ -10,6 +11,7 @@ from . import strategy_versions, learning_engine
 
 router=APIRouter()
 _jobs=ThreadPoolExecutor(max_workers=1,thread_name_prefix="bot-learning")
+_replay_slot=BoundedSemaphore(1)
 
 def scope(slot):
     if slot not in IDS:raise HTTPException(404,"Unknown slot")
@@ -115,8 +117,15 @@ def approve_research_policy(slot:str,body:ProfileApproval,request:Request):
 def bot(slot:str):
     key,view,real,store=scope(slot)
     cfg=store.config(*key)
+    from dataclasses import asdict
+    from .trading_styles import STYLE_POLICIES
+    from .scalp_policy import SCALP_POLICIES
     return {"snapshot":snapshot(slot,key,view),"config":cfg,
-            "demo_validation":"DIRECT_DEMO_ENABLED" if cfg.get("demo_direct") else
+            "style_policies":{s.value:asdict(p) for s,p in STYLE_POLICIES.items()},
+            "scalp_policies":{name:asdict(p) for name,p in SCALP_POLICIES.items()},
+            "demo_validation":"DIRECT_DEMO_ENABLED" if cfg.get("demo_direct") and not cfg.get("scalp_variant") else
+                ("APPROVED_FOR_DEMO" if strategy_versions.demo_eligible(store,*key,cfg)
+                 else "STYLE_VALIDATION_PENDING") if cfg.get("active_style") else
                 "APPROVED_FOR_DEMO" if strategy_versions.approved(store,*key,cfg["version"]) else "DEMO_VALIDATION_PENDING",
             "currency":view.get("currency"),
             "equity":view.get("equity"),"balance":view.get("balance"),"real_read_only":real}
@@ -141,14 +150,19 @@ def save_config(slot:str,body:ConfigBody,request:Request):
                 raise ValueError("VERIFIED_DEMO_REQUIRED")
             if body.confirmation!="DIRECT DEMO":raise ValueError("EXPLICIT_DIRECT_DEMO_CONFIRMATION_REQUIRED")
         strategy_versions.params_for(store,*key,cfg["version"])
-        if cfg["policy"]=="DYNAMIC_RISK_V1" and cfg["mode"] in ("SHADOW","DEMO_AUTO"):
+        if cfg["policy"]=="DYNAMIC_RISK_V1" and (cfg["mode"] in ("SHADOW","DEMO_AUTO") or cfg.get("compare_styles")):
             snap=snapshot(slot,key,view)
             if not snap or not snap.get("instrument_binding") or cfg.get("profile_binding")!=snap["instrument_binding"]:
                 raise ValueError("VERIFIED_PROFILE_BINDING_REQUIRED")
         if cfg["mode"]=="DEMO_AUTO" and not strategy_versions.demo_eligible(store,*key,cfg):
             raise ValueError("APPROVED_VERSION_REQUIRED")
-        if cfg["mode"]=="DEMO_AUTO" and not strategy_versions.is_v2(store,*key,cfg["version"]):
+        if cfg["mode"]=="DEMO_AUTO" and not cfg.get("active_style") and not strategy_versions.is_v2(store,*key,cfg["version"]):
             raise ValueError("V2_DEMO_VALIDATION_REQUIRED")
+        old=store.config(*key)
+        if (view.get("positions_data") or view.get("orders_data") or view.get("reconciliation_required")) and any(
+            old.get(k)!=cfg.get(k) for k in ("active_style","version","style_version","management_policy_version",
+                                            "scalp_variant","scalp_confirmation","scalp_policy_version")):
+            raise ValueError("FLAT_ACCOUNT_REQUIRED_TO_CHANGE_STYLE")
         # Stop the existing control before changing any risk or mode setting.
         if not real:state.command(slot,False)
         revision=store.save_config(*key,body.expected_revision,cfg)
@@ -179,7 +193,7 @@ def control(slot:str,body:ControlBody,request:Request):
                 cfg["mode"]=="DEMO_AUTO" and
                 cfg["policy"]=="DYNAMIC_RISK_V1" and cfg["risk_value"] is not None and cfg["cost_model"] and
                 cfg.get("profile_binding") and cfg["profile_binding"]==snap.get("instrument_binding") and
-                strategy_versions.is_v2(store,*key,cfg["version"]) and
+                (cfg.get("active_style") or strategy_versions.is_v2(store,*key,cfg["version"])) and
                 strategy_versions.demo_eligible(store,*key,cfg)):
             raise HTTPException(409,"DEMO_GUARDS_NOT_READY")
         if body.action=="ARM" and body.confirmation!="ARM DEMO":
@@ -226,10 +240,18 @@ def review_detail(slot:str,review_id:str):
 @router.get("/api/demo/{slot}/learning")
 def learning(slot:str):
     key,_,_,store=scope(slot)
+    from .style_research import insights
+    from .demo_learning import report as demo_report
+    cfg=store.config(*key)
     return {"proposals":strategy_versions.proposals(store,*key),
             "evaluations":store.page(*key,"evaluation",50)["rows"],
             "approvals":store.page(*key,"approval",50)["rows"],
-            "jobs":store.page(*key,"job",20)["rows"]}
+            "jobs":store.page(*key,"job",20)["rows"],
+            "style_evaluations":store.page(*key,"style-evaluation",30)["rows"],
+            "style_approvals":store.page(*key,"style-approval",30)["rows"],
+            "style_configs":[r for r in store.page(*key,"config",50)["rows"] if r.get("active_style")],
+            "style_insights":insights(store,*key) if cfg.get("active_style") else None,
+            "demo_learning":demo_report(store,*key) if cfg.get("active_style") else None}
 
 @router.get("/api/demo/{slot}/learning/proposals")
 def proposals(slot:str):
@@ -240,6 +262,146 @@ class LearnBody(BaseModel):
     model_config=ConfigDict(extra="forbid")
     action:str
     reference:str
+
+
+class StyleReplayBody(BaseModel):
+    model_config=ConfigDict(extra="forbid",allow_inf_nan=False)
+    datasets:dict[str,str]
+    events:list[dict]=Field(min_length=1,max_length=5000)
+    specification:dict
+    costs:dict
+    calendar:dict
+    initial_equity:float=Field(gt=0)
+    risk_mode:str
+    risk_value:float=Field(gt=0)
+    hard_risk_pct:float=Field(gt=0,le=1)
+    bar_delay_msc:int=Field(default=0,ge=0)
+    execution_delay_msc:int=Field(default=0,ge=0,le=60000)
+    max_quote_age_msc:int=Field(default=10000,gt=0,le=60000)
+    compare_management:bool=False
+
+
+def replay_dataset(row, timeframe):
+    provenance=(row.get("summary") or {}).get("provenance") or {}
+    if row.get("source")!="uploaded_csv" or provenance.get("price_basis")!="bid":
+        raise HTTPException(422,"BID_SOURCE_DATA_REQUIRED")
+    if provenance.get("timeframe")!=timeframe:
+        raise HTTPException(422,"DECLARED_TIMEFRAME_MISMATCH")
+    return row["candles"]
+
+
+@router.post("/api/research/styles/replay")
+def replay_styles_api(body:StyleReplayBody,request:Request):
+    local(request)
+    from . import db
+    from .style_replay import replay_styles
+    from .quad_market import TIMEFRAMES
+    if not body.datasets or any(t not in TIMEFRAMES and t!="W1" for t in body.datasets):
+        raise HTTPException(422,"INVALID_TIMEFRAMES")
+    datasets={};identity=None
+    for tf,uid in body.datasets.items():
+        row=db.load_dataset(uid)
+        if not row:raise HTTPException(404,"DATASET_NOT_FOUND")
+        current=(row["symbol"],row["quote_currency"])
+        if identity and current!=identity:raise HTTPException(422,"DATASET_IDENTITY_MISMATCH")
+        identity=current;datasets[tf]=replay_dataset(row,tf)
+    if not _replay_slot.acquire(blocking=False):raise HTTPException(409,"STYLE_REPLAY_BUSY")
+    try:
+        results=replay_styles(symbol=identity[0],datasets=datasets,events=body.events,spec=body.specification,
+            costs=body.costs,calendar_data=body.calendar,equity=body.initial_equity,risk_mode=body.risk_mode,
+            risk_value=body.risk_value,hard_risk_pct=body.hard_risk_pct,bar_delay_msc=body.bar_delay_msc,
+            execution_delay_msc=body.execution_delay_msc,max_quote_age_msc=body.max_quote_age_msc,
+            compare_management=body.compare_management)
+    except (KeyError,ValueError,TypeError,ArithmeticError) as exc:
+        raise HTTPException(422,str(exc)) from None
+    finally:_replay_slot.release()
+    from .research_evidence import EvidenceStore
+    uid=uuid.uuid4().hex
+    report={"id":uid,"symbol":identity[0],"quote_currency":identity[1],"request":body.model_dump(),
+            "results":results,"source":"SUPPLIED_BID_BARS_AND_QUOTES","created_at_msc":int(time.time()*1000)}
+    EvidenceStore().put("style_replay","research",uid,report)
+    return [{**r,"replay_id":uid} for r in results]
+
+
+@router.get("/api/research/styles/replays")
+def style_replay_history():
+    from .research_evidence import EvidenceStore
+    return [{k:r[k] for k in ("id","symbol","quote_currency","source","created_at_msc")}
+            for r in EvidenceStore().rows("style_replay","research",50)]
+
+
+@router.get("/api/research/styles/replays/{uid}")
+def style_replay_report(uid:str):
+    from .research_evidence import EvidenceStore
+    with EvidenceStore().db() as c:
+        row=c.execute("SELECT payload FROM evidence WHERE kind=? AND scope=? AND revision=?",
+                      ("style_replay","research",uid)).fetchone()
+    if not row:raise HTTPException(404,"STYLE_REPLAY_NOT_FOUND")
+    import json
+    return json.loads(row[0])
+
+
+@router.post("/api/demo/{slot}/styles/evaluate")
+def evaluate_style(slot:str,request:Request):
+    local(request)
+    key,_,_,store=scope(slot)
+    cfg=store.config(*key)
+    if not cfg.get("active_style") or not cfg.get("profile_binding") or not cfg.get("risk_value"):
+        raise HTTPException(409,"SAVED_STYLE_AND_RISK_REQUIRED")
+    job=uuid.uuid4().hex
+    store.append(*key,"job",job+":start",{"job_id":job,"state":"QUEUED"})
+    def run():
+        try:
+            from .style_research import evaluate_style
+            report=evaluate_style(store,*key,cfg)
+            store.append(*key,"style-evaluation",report["id"],report)
+            store.append(*key,"job",job+":done",{"job_id":job,"state":report["status"]})
+        except Exception as exc:
+            store.append(*key,"job",job+":error",{"job_id":job,"state":"FAILED","reason":type(exc).__name__})
+    _jobs.submit(run)
+    return {"job_id":job,"state":"QUEUED"}
+
+
+@router.post("/api/demo/{slot}/styles/approve-demo")
+def approve_style(slot:str,body:LearnBody,request:Request):
+    local(request)
+    key,view,real,store=scope(slot)
+    if real:raise HTTPException(403,"REAL_READ_ONLY")
+    if body.action!="APPROVE STYLE DEMO":raise HTTPException(422,"EXPLICIT_APPROVAL_REQUIRED")
+    if (not view.get("demo_verified") or view.get("positions_data") is None or view.get("orders_data") is None
+        or view.get("positions_data") or view.get("orders_data") or view.get("requested") or view.get("reconciliation_required")):
+        raise HTTPException(409,"FLAT_PAUSED_ACCOUNT_REQUIRED")
+    from .style_research import binding
+    cfg=store.config(*key)
+    report=store.get(*key,"style-evaluation",body.reference)
+    if (not cfg.get("active_style") or not report or report.get("status")!="READY_FOR_REVIEW"
+        or report.get("binding")!=binding(*key,cfg)):
+        raise HTTPException(409,"STYLE_EVALUATION_REQUIRED")
+    store.append(*key,"style-approval","style-approval:"+report["binding"],
+                 {"evaluation":body.reference,"style":cfg["active_style"],"binding":report["binding"]})
+    return {"status":"APPROVED_FOR_DEMO","activated":False}
+
+
+@router.post("/api/demo/{slot}/styles/rollback")
+def rollback_style(slot:str,body:LearnBody,request:Request):
+    local(request)
+    key,view,real,store=scope(slot)
+    if real:raise HTTPException(403,"REAL_READ_ONLY")
+    if body.action!="ROLLBACK STYLE":raise HTTPException(422,"EXPLICIT_ROLLBACK_REQUIRED")
+    if (view.get("positions_data") is None or view.get("orders_data") is None or view.get("positions_data")
+        or view.get("orders_data") or view.get("reconciliation_required")):
+        raise HTTPException(409,"FLAT_ACCOUNT_REQUIRED")
+    old=store.get(*key,"config",body.reference)
+    if not old or not old.get("active_style"):raise HTTPException(404,"STYLE_CONFIG_NOT_FOUND")
+    revision=store.config(*key)["revision"]
+    old={k:v for k,v in old.items() if k!="revision"}
+    old.update(mode="OBSERVE",demo_direct=False,compare_styles=False)
+    try:
+        cfg=validate_config(old)
+        state.command(slot,False)
+        rev=store.save_config(*key,revision,cfg)
+    except ValueError as exc:bad(exc)
+    return {"revision":rev,"mode":"OBSERVE","activated":False}
 
 @router.post("/api/demo/{slot}/learning/evaluate")
 def evaluate(slot:str,body:LearnBody,request:Request):

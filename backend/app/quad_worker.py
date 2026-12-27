@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 from . import demo_state as state, quad_market as market
 from .quad_diagnostics import Diagnostics, REASONS, StageError, sdk
-from .time_basis_verification import TimeMappedTick, mapped_rates, resolve_entry_time
+from .time_basis_verification import TimeMappedTick, mapped_rates, resolve_entry_time, bot_market_state
 from .process_lock import terminal_process_running
 
 class SavedLoginRequired(RuntimeError):
@@ -126,6 +126,7 @@ def run(slot, base, armed):
     research_at=0
     research_request=None
     last_deals=[]
+    history_verified_at=0
     def write_market(kind, data):
         try:market.write(slot, kind, data)
         except OSError as exc:raise StageError("STATE_WRITE", kind=type(exc).__name__) from None
@@ -476,6 +477,7 @@ def run(slot, base, armed):
                 try:
                     rows = history(mt)
                     last_deals=rows
+                    history_verified_at=int(time.time()*1000)
                     if base.get("_allow_saved_login"):intents.snapshot(account_key,rows)
                     try:
                             from .broker_journal import reconcile
@@ -489,6 +491,7 @@ def run(slot, base, armed):
                         "stream_epoch":epoch, "strategy_magic":base["magic"], "rows":rows})
                     history_at = now
                 except Exception as exc:
+                    history_verified_at=0
                     diag.record(exc)
                     write_market("history", {"account_key":account_key, "stream_id":stream,
                         "stream_epoch":epoch, "strategy_magic":base["magic"], "rows":None})
@@ -524,6 +527,10 @@ def run(slot, base, armed):
                 dynamic=True
                 cfg=None  # A failed policy read must never fall back to legacy execution.
             dynamic_cfg=resolved_risk(base,research_profile)
+            if dynamic_cfg and tick:
+                from .instrument_profile import session_spread
+                dynamic_cfg["spread_observations"]=session_spread(profile_monitor,bot,(account_key,slot,symbol),
+                    tick,getattr(info,"point",None),int(now*1000))
             if dynamic:cfg=dynamic_cfg
             if cfg and not dynamic:
                 try:w.verify_config({**cfg, "timeframe":tf})
@@ -568,12 +575,57 @@ def run(slot, base, armed):
                             login=base["login"],server=base["server"],data_path=getattr(terminal,"data_path",""),
                             build=getattr(terminal,"build",None),symbol=symbol,max_age_ms=base["max_tick_age_sec"]*1000,
                             now_ms=int(time.time()*1000)))
+                def daily_evidence(cfg,calendar,stamp,refresh=False):
+                    from .daily_target import demo_evidence
+                    deals=history(mt) if refresh else last_deals
+                    positions=rows_or_none(mt.positions_get(),"ticket identifier symbol")
+                    return demo_evidence(intents,key=(account_key,slot,symbol),cfg={**cfg,"magic":base["magic"]},
+                        calendar=calendar,now=stamp,deals=deals,positions=positions,
+                        offset=bot_time.get("time_offset_ms") if bot_time.get("mapping_verified") else None,
+                        history_fresh=refresh or bool(history_verified_at and 0<=stamp-history_verified_at<60000))
+                def intent_result(plan):
+                    import json
+                    with intents.db() as c:
+                        row=c.execute("""SELECT i.id,i.status,i.result FROM intents i JOIN intent_links l
+                            ON l.intent_id=i.id WHERE l.account_key=? AND l.slot=? AND l.symbol=? AND l.setup_id=?""",
+                            (account_key,slot,symbol,plan.setup_id)).fetchone()
+                    if not row:return {}
+                    result=json.loads(row["result"]) if row["result"] else {}
+                    return {"intent_id":row["id"],"status":row["status"],
+                            "retcode":result.get("retcode"),"event":result.get("event")}
                 bot.step(slot=slot,account_key=account_key,symbol=symbol,stream=stream,epoch=epoch,
                     display_generation=generation,read=lambda frame,start,count: mapped_rates(
                         mt.copy_rates_from_pos(symbol,getattr(mt,"TIMEFRAME_"+frame),start,count),offset),
                     info=info,tick=tick,account=account,ledger=ledger,
-                    base={**base,"research_profile":research_profile,"research_risk":dynamic_cfg},
+                    base={**base,"research_profile":research_profile,"research_risk":dynamic_cfg,
+                          "_daily_evidence":daily_evidence,
+                          "_intent_result":intent_result,
+                          "_execution_state":{"account_flat":(not account_data.get("positions_data") and
+                              not account_data.get("orders_data")) if account_data.get("positions_data") is not None
+                              and account_data.get("orders_data") is not None else None,"reconciled":not outstanding},
+                          "_time_offset_ms":bot_time.get("time_offset_ms") if bot_time.get("mapping_verified") else None},
                     live=bot_live if dynamic else market_state=="LIVE" and basis_verified,mt=mt,execute=execute_plan if cfg else None)
+                # Management is authorized only during the same explicitly armed demo session.
+                # Pausing leaves broker SL/TP in place and does not close positions.
+                if bot.running and bot.armed and bot_live and bot.cfg and bot.cfg.get("active_style") and dynamic_cfg:
+                    from .demo_position_adapter import manage_demo
+                    from . import strategy_versions
+                    from .bot_store import BotStore
+                    def management_valid():
+                        current=bot.store.config(account_key,slot,symbol)
+                        command=bot.store.command(account_key,slot,symbol)
+                        return bool(bot.running and bot.armed and current["revision"]==bot.cfg["revision"]
+                            and current["mode"]=="DEMO_AUTO" and command and command["nonce"]==bot.nonce
+                            and command["action"]=="START" and strategy_versions.demo_eligible(
+                                bot.store,account_key,slot,symbol,current))
+                    def normalized(q):
+                        return time_verifier.live_tick(q,bot_time,login=base["login"],server=base["server"],
+                            data_path=getattr(terminal,"data_path",""),build=getattr(terminal,"build",None),
+                            symbol=symbol,max_age_ms=base["max_tick_age_sec"]*1000,now_ms=int(time.time()*1000))
+                    bot.management_status=manage_demo(mt,cfg={**base,**dynamic_cfg,**bot.cfg},scope=account_key,
+                        slot=slot,symbol=symbol,magic=base["magic"],frames=bot.frames,calendar=bot.calendar,
+                        quote=tick,info=info,valid=management_valid,verify_session=lambda:verify_session(mt,base,w),
+                        normalize_tick=normalized,store=bot.store,intents=intents,now=int(time.time()*1000))
             except Exception as exc:
                 bot.interrupt(slot)
                 diag.record(exc)  # Research failure must never authorize an order.
@@ -593,7 +645,7 @@ def run(slot, base, armed):
                     "tick_epoch":source/1000 if source else None, "tick_time":w.utc(source/1000) if source else None,
                     "tick_max_age_sec":base["max_tick_age_sec"], "bar_open_time_msc":forming["time"] if forming else None, "trade_ready":ready, "entry_allowed":ready,
                     "time_verification":time_check,"bot_time_verification":bot_time,
-                    "bot_market_state":"LIVE" if bot_live else "TIME_BASIS_UNVERIFIED",
+                    "bot_market_state":bot_market_state(bot_time,bool(td and td.get("bid") and td.get("ask") and 0<td["bid"]<=td["ask"])),
                     "terminal_verified":True,"quote_available":bool(td and td.get("bid") and td.get("ask")),
                     "user_requested":requested, "instrument":instrument, "candles": [asdict(b) for b in bars[-100:]],
                     "events":chart["events"] if chart else [], "target":signals[-1] if signals else None,

@@ -9,7 +9,10 @@ MODES = ("OBSERVE","SHADOW","DEMO_AUTO","PAUSED")
 DEFAULT = {"mode":"OBSERVE","policy":"DYNAMIC_RISK_V1","context_timeframes":["H4","H1"],
            "setup_timeframe":"H1","entry_timeframes":["M1","M3","M5"],"risk_mode":"MONEY",
            "risk_value":None,"cost_model":None,"profile_binding":None,"target_r":2.0,"version":"mtf-entry-2.0",
-           "virtual_equity":None,"demo_direct":False}
+           "virtual_equity":None,"demo_direct":False,"active_style":None,"style_version":None,
+           "management_policy_version":None,"compare_styles":False,
+           "scalp_variant":None,"scalp_confirmation":None,"scalp_policy_version":None,
+           "daily_target_mode":"OFF","daily_target_value":None}
 
 def encode(x):
     return json.dumps(x, allow_nan=False, sort_keys=True, separators=(",",":"))
@@ -64,6 +67,8 @@ class BotStore:
         return {**DEFAULT,**(json.loads(row["payload"]) if row else {}),"revision":row["revision"] if row else 0}
 
     def save_config(self,scope,slot,symbol,revision,payload):
+        if payload.get("active_style"):
+            self.backup_before_style()
         with self.db() as c:
             c.execute("BEGIN IMMEDIATE")
             row=c.execute("SELECT revision FROM configs WHERE scope=? AND slot=? AND symbol=?",(scope,slot,symbol)).fetchone()
@@ -73,6 +78,30 @@ class BotStore:
             c.execute("DELETE FROM controls WHERE scope=? AND slot=? AND symbol=?",(scope,slot,symbol))
             self._append(c,scope,slot,symbol,"config",f"config:{scope}:{slot}:{symbol}:{rev}",{"revision":rev,**payload})
             return rev
+
+    def backup_before_style(self):
+        """Consistent, one-time backup before the first V3 configuration migration."""
+        if not self.path.exists() or not self.path.stat().st_size:return
+        dest=self.path.with_name(self.path.name+".pre-style-v3.bak")
+        if dest.exists():return
+        from contextlib import closing
+        import os
+        temp=dest.with_name(dest.name+"."+uuid.uuid4().hex+".tmp")
+        try:
+            with closing(sqlite3.connect(self.path,timeout=10)) as source, closing(sqlite3.connect(temp)) as backup:
+                source.backup(backup)
+                if backup.execute("PRAGMA integrity_check").fetchone()[0]!="ok":
+                    raise RuntimeError("BOT_BACKUP_INVALID")
+            # Concurrent workers may already have created the same backup.
+            try:os.link(temp,dest)
+            except FileExistsError:pass
+        finally:temp.unlink(missing_ok=True)
+
+    def reserve_management(self, scope, slot, symbol, uid, payload):
+        with self.db() as c:
+            cur=c.execute("INSERT OR IGNORE INTO records(id,scope,slot,symbol,kind,created,payload) VALUES(?,?,?,?,?,?,?)",
+                          (uid,scope,slot,symbol,"management-intent",int(time.time()*1000),encode(payload)))
+            return cur.rowcount==1
 
     @staticmethod
     def _append(c,scope,slot,symbol,kind,uid,payload):
@@ -119,32 +148,64 @@ def validate_config(body, *, real=False):
     allowed=set(DEFAULT)
     if set(body)-allowed:raise ValueError("UNKNOWN_CONFIG_FIELD")
     c={**DEFAULT,**body}
+    from .trading_styles import TradingStyle, STYLE_VERSION, MANAGEMENT_VERSION, get_style_policy
+    if type(c["compare_styles"]) is not bool:raise ValueError("INVALID_COMPARE_STYLES")
+    if c["active_style"] is not None:
+        try:p=get_style_policy(c["active_style"])
+        except (ValueError,TypeError):raise ValueError("INVALID_TRADING_STYLE") from None
+        if (c["style_version"]!=p.version or c["management_policy_version"]!=MANAGEMENT_VERSION
+            or c["version"]!=STYLE_VERSION):
+            raise ValueError("INVALID_STYLE_VERSION")
+    elif c["style_version"] is not None or c["management_policy_version"] is not None or c["compare_styles"]:
+        raise ValueError("STYLE_REQUIRED")
+    elif c["version"]==STYLE_VERSION:raise ValueError("STYLE_REQUIRED")
+    if c["scalp_variant"] is not None:
+        from .scalp_policy import scalp_policy, CONFIRMATIONS
+        sp=scalp_policy(c["scalp_variant"])
+        if (c["active_style"]!="SCALPING" or c["scalp_policy_version"]!=sp.version or
+            c["scalp_confirmation"] not in CONFIRMATIONS):
+            raise ValueError("INVALID_SCALP_POLICY")
+    elif c["scalp_confirmation"] is not None or c["scalp_policy_version"] is not None:
+        raise ValueError("SCALP_VARIANT_REQUIRED")
+    if c["daily_target_mode"] not in ("OFF","MONEY","EQUITY_PERCENT"):
+        raise ValueError("INVALID_DAILY_TARGET")
+    if c["daily_target_mode"]!="OFF" and not c["active_style"]:
+        raise ValueError("DAILY_TARGET_REQUIRES_STYLE")
+    if c["daily_target_mode"]!="OFF" and (c["daily_target_value"] is None or D(c["daily_target_value"])<=0):
+        raise ValueError("INVALID_DAILY_TARGET")
     if c["mode"] not in MODES or c["policy"] not in ("LEGACY_FIXED","DYNAMIC_RISK_V1"):
         raise ValueError("INVALID_MODE")
     if real and c["mode"]=="DEMO_AUTO":raise ValueError("REAL_READ_ONLY")
     if type(c["demo_direct"]) is not bool:raise ValueError("INVALID_DEMO_DIRECT")
     if c["demo_direct"] and (real or c["mode"]!="DEMO_AUTO" or c["policy"]!="DYNAMIC_RISK_V1" or
-                             c["version"]!="mtf-entry-2.0"):
-        raise ValueError("DIRECT_DEMO_REQUIRES_V2_DEMO_AUTO")
+            c["version"]!=(STYLE_VERSION if c["active_style"] else "mtf-entry-2.0")):
+        raise ValueError("DIRECT_DEMO_REQUIRES_DEMO_AUTO")
     if c["policy"]=="LEGACY_FIXED" and c["mode"] in ("SHADOW","DEMO_AUTO"):raise ValueError("DYNAMIC_POLICY_REQUIRED")
     frames=c["context_timeframes"]
-    if not isinstance(frames,list) or not 1<=len(frames)<=3 or any(not isinstance(t,str) or not TIMEFRAMES.get(t) for t in frames):
+    if c["active_style"]:
+        if (tuple(frames) != p.context_tfs if isinstance(frames,(list,tuple)) else True) or c["setup_timeframe"]!=p.setup_tfs[0]:
+            raise ValueError("STYLE_TIMEFRAMES_FIXED")
+    if not isinstance(frames,(list,tuple)) or not 1<=len(frames)<=3 or any(
+            not isinstance(t,str) or (not TIMEFRAMES.get(t) and not (c["active_style"] and t in ("D1","W1"))) for t in frames):
         raise ValueError("INVALID_CONTEXT_TIMEFRAME")
     if (not isinstance(c["setup_timeframe"],str) or not TIMEFRAMES.get(c["setup_timeframe"]) or
-        not isinstance(c["entry_timeframes"],(list,tuple)) or tuple(c["entry_timeframes"])!=ENTRY_TFS):
+        not isinstance(c["entry_timeframes"],(list,tuple)) or
+        tuple(c["entry_timeframes"])!=(p.entry_tfs if c["active_style"] else ENTRY_TFS)):
         raise ValueError("INVALID_SETUP_OR_ENTRY_TIMEFRAME")
     import re
     if c["profile_binding"] is not None and not (isinstance(c["profile_binding"],str) and
             re.fullmatch(r"[a-f0-9]{24}",c["profile_binding"])):
         raise ValueError("INVALID_PROFILE_BINDING")
     if c["risk_mode"] not in ("MONEY","EQUITY_PERCENT") or not (
-            c["version"] in ("mtf-entry-1.0","mtf-entry-2.0") or isinstance(c["version"],str) and
+            c["version"] in ("mtf-entry-1.0","mtf-entry-2.0",STYLE_VERSION) or isinstance(c["version"],str) and
             re.fullmatch(r"bot-[a-f0-9]{16}",c["version"])):
         raise ValueError("INVALID_RISK_OR_VERSION")
     if c["risk_value"] is not None and D(c["risk_value"])<=0:raise ValueError("INVALID_RISK_INPUT")
     if c["virtual_equity"] is not None and (not real or D(c["virtual_equity"])<=0):
         raise ValueError("INVALID_VIRTUAL_EQUITY")
-    if c["policy"]=="DYNAMIC_RISK_V1" and c["mode"] in ("SHADOW","DEMO_AUTO") and c["risk_value"] is None:
+    if real and c.get("scalp_variant") and c["mode"]=="SHADOW" and c["virtual_equity"] is None:
+        raise ValueError("VIRTUAL_EQUITY_REQUIRED")
+    if c["policy"]=="DYNAMIC_RISK_V1" and (c["mode"] in ("SHADOW","DEMO_AUTO") or c["compare_styles"]) and c["risk_value"] is None:
         raise ValueError("RISK_BUDGET_REQUIRED")
     if not 0<D(c["target_r"])<=10:raise ValueError("INVALID_EXIT_POLICY")
     costs=c["cost_model"]

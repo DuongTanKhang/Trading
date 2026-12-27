@@ -9,6 +9,13 @@ from .research_evidence import EvidenceStore
 MAX_QUOTE_LEAD_MS=3000
 
 
+def bot_market_state(proof, quote_available):
+    """Keep stale quotes distinct from missing time evidence in the UI."""
+    if proof.get("status")=="STALE":return "STALE"
+    if not quote_available:return "WAITING_FOR_TICK"
+    return "LIVE" if proof.get("status")=="VERIFIED" else "TIME_BASIS_UNVERIFIED"
+
+
 @dataclass(frozen=True)
 class TimeCheck:
     status: str
@@ -148,7 +155,11 @@ class TimeVerifier:
             previous_open_ms=previous_ms-applied if previous_ms is not None else None,
             interval_seconds=interval,max_age_ms=max_age_ms,verified_binding=valid)
         result=asdict(check)
+        result["observation_reason"]=check.reason
         if check.status=="OBSERVED":result["reason"]=reason
+        if not valid and check.status=="CLOCK_MISMATCH" and reason in (
+            "NATIVE_BRIDGE_REQUIRED","SYSTEM_CLOCK_REFERENCE_REQUIRED","COLLECTING_NATIVE_SAMPLES","TIME_COORDINATES_UNVERIFIED"):
+            result["reason"]=reason
         if reason in ("NATIVE_BINDING_MISMATCH","NATIVE_SAMPLE_STALE","NATIVE_PYTHON_TIME_MISMATCH","INVALID_NATIVE_EVIDENCE"):
             result["reason"]=reason
         result.update(binding=key if valid else None, clock_status="VERIFIED" if clock and

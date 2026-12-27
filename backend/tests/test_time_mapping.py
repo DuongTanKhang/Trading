@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 from app.research_evidence import EvidenceStore
-from app.time_basis_verification import TimeVerifier, TimeMappedTick, mapped_rates, wait_for_mapped_quote
+from app.time_basis_verification import TimeVerifier, TimeMappedTick, mapped_rates, wait_for_mapped_quote, bot_market_state
 
 
 class TimeMappingTests(unittest.TestCase):
@@ -84,6 +84,19 @@ class TimeMappingTests(unittest.TestCase):
             now=self.now+i*2000
             result=self.sample(i,7200000,tick_ms=now+7200000-50000)
         self.assertNotEqual(result['status'],'VERIFIED')
+
+    def test_stale_quote_is_reported_separately_from_time_verification(self):
+        self.assertEqual(bot_market_state({'status':'STALE'},True),'STALE')
+        self.assertEqual(bot_market_state({'status':'CLOCK_MISMATCH'},True),'TIME_BASIS_UNVERIFIED')
+        self.assertEqual(bot_market_state({'status':'VERIFIED'},False),'WAITING_FOR_TICK')
+        self.assertEqual(bot_market_state({'status':'VERIFIED'},True),'LIVE')
+
+    def test_missing_clock_reference_explains_future_server_coordinates(self):
+        self.store.put('clock','system','test',dict(status='UNVERIFIED',checked_at_msc=self.now))
+        result=self.sample(0,7200000)
+        self.assertEqual(result['reason'],'SYSTEM_CLOCK_REFERENCE_REQUIRED')
+        self.assertEqual(result['observation_reason'],'TICK_IN_FUTURE')
+        self.assertFalse(result['mapping_verified'])
 
     def test_rates_and_tick_are_copied_without_mutation(self):
         raw=[dict(time=1800007200,open=1)]

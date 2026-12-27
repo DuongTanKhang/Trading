@@ -16,6 +16,9 @@ from . import demo_state as state
 from .demo_ledger import IntentLedger
 from .quad_market import TIMEFRAMES
 
+class PreflightQuoteChanged(RuntimeError):
+    pass
+
 def utc(t):return datetime.fromtimestamp(float(t),timezone.utc).isoformat().replace("+00:00","Z")
 def require_demo(mt, cfg, account=None):
     a=account if account is not None else mt.account_info()
@@ -31,7 +34,7 @@ def guard(mt,cfg,tick,info,account,ledger,now):
     peak=max(float(ledger.get("peak",0)),float(account.equity))
     if peak<=0 or account.equity<=0 or 100*(peak-account.equity)/peak>=cfg["max_drawdown_pct"]:raise RuntimeError("Drawdown limit")
     if account.margin_free<cfg["min_free_margin"]:raise RuntimeError("Free margin limit")
-    start_eq=float(ledger.get("day_start_equity",account.equity))
+    start_eq=max(float(ledger.get("day_start_equity",account.equity)),float(cfg.get("broker_day_start_equity") or 0))
     if start_eq<=0 or (start_eq-account.equity)*100/start_eq>=cfg.get("max_daily_loss_pct",2):raise RuntimeError("Daily loss limit")
     return peak
 
@@ -119,6 +122,11 @@ def _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,*,plan=None,s
     if ledger.get("last_bar")==intent_bar:return "SKIPPED_DUPLICATE"
     intents=IntentLedger()
     key=intents.account_key(cfg["server"],cfg["login"])
+    if plan and plan.trading_style:
+        from .demo_position_adapter import pending_management
+        from .bot_store import BotStore
+        if pending_management(BotStore(),key,slot,cfg["symbol"]):
+            raise RuntimeError("Position management reconciliation required")
     day_start=datetime.now(timezone.utc).replace(hour=0,minute=0,second=0,microsecond=0).timestamp()
     if intents.outstanding(slot,key):raise RuntimeError("Unreconciled intent")
     if intents.count_today(slot,key,day_start)>=cfg.get("max_daily_entries",5):raise RuntimeError("Daily order cap")
@@ -144,7 +152,9 @@ def _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,*,plan=None,s
     margin=mt.order_calc_margin(typ,cfg["symbol"],volume,price)
     if margin is None or margin<0 or margin>account.margin_free-cfg["min_free_margin"]:raise RuntimeError("Margin insufficient")
     if plan:
-        if price!=plan.expected_entry:raise RuntimeError("Quote changed since plan")
+        if price!=plan.expected_entry:
+            if plan.scalp_variant:return "PREFLIGHT_QUOTE_CHANGED"
+            raise RuntimeError("Quote changed since plan")
         sl,tp=plan.stop_loss,plan.take_profit
         if min((price-sl)*target,(tp-price)*target)<max(info.trade_stops_level,1)*info.point:
             raise RuntimeError("Stops below broker minimum")
@@ -165,9 +175,10 @@ def _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,*,plan=None,s
     uid=intents.reserve(slot,key,intent_bar,cfg["symbol"],target,req,link=link)
     if not uid:return "SKIPPED_DUPLICATE"
     req["comment"]="D"+uid[:22]
-    ledger["last_bar"]=intent_bar
-    if cfg.get("_allow_saved_login"):intents.save_risk(slot,key,ledger)
-    else:state.write(slot,"ledger",ledger)
+    if not plan or not plan.scalp_variant:
+        ledger["last_bar"]=intent_bar
+        if cfg.get("_allow_saved_login"):intents.save_risk(slot,key,ledger)
+        else:state.write(slot,"ledger",ledger)
     try:
         if plan:
             # Revalidate immediately before the broker check as well as before sending.
@@ -175,6 +186,8 @@ def _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,*,plan=None,s
             q=mt.symbol_info_tick(cfg["symbol"])
             if q and normalize_tick:q=normalize_tick(q)
             spec=mt.symbol_info(cfg["symbol"])
+            if q and (q.ask if target>0 else q.bid)!=plan.expected_entry and plan.scalp_variant:
+                raise PreflightQuoteChanged()
             if (not q or not spec or not valid() or stop_requested() or
                 not (state.read_strict(slot,"control",{}) or {}).get("enabled") or
                 (q.ask if target>0 else q.bid)!=plan.expected_entry or
@@ -206,19 +219,43 @@ def _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,*,plan=None,s
             if not latest_info or profile_binding(cfg,cfg["symbol"],plan.account_scope,latest_info)!=cfg["profile_binding"]:
                 raise RuntimeError("Broker risk profile changed before send")
             guard(mt,cfg,latest,latest_info,a,ledger,time.time())
-            if not valid() or int(time.time()*1000)>=plan.valid_until_msc or live_price!=plan.expected_entry:
+            if live_price!=plan.expected_entry and plan.scalp_variant:raise PreflightQuoteChanged()
+            if not getattr(valid,"before_send",valid)() or int(time.time()*1000)>=plan.valid_until_msc or live_price!=plan.expected_entry:
                 raise RuntimeError("Dynamic plan changed before send")
             refreshed=broker_size(mt,plan,{**cfg,"volume":volume},latest_info,a,ledger)
             if refreshed.reason!="READY" or refreshed.volume!=size.volume:
                 raise RuntimeError("Dynamic risk changed before send")
+            if plan.trading_style:
+                from .position_sizing import style_cost_gate
+                reason=style_cost_gate(mt,plan,cfg,latest_info,latest.bid,latest.ask,size.volume)
+                if reason:raise RuntimeError(reason)
         elif abs(live_price-price)/info.point>10:raise RuntimeError("Quote moved since order_check")
         # Reread account immediately before request, then make only one demo send.
         require_demo(mt,cfg)
         if plan and not valid_execution(cfg):raise RuntimeError("Demo cost assumption changed")
+        if plan and plan.scalp_variant:
+            final_tick=mt.symbol_info_tick(cfg["symbol"])
+            if final_tick and normalize_tick:final_tick=normalize_tick(final_tick)
+            if not final_tick:raise RuntimeError("No tick")
+            guard(mt,cfg,final_tick,info,a,ledger,time.time())
+            if (final_tick.ask if target>0 else final_tick.bid)!=plan.expected_entry:
+                raise PreflightQuoteChanged()
+        if plan:
+            require_demo(mt,cfg)
+            if stop_requested() or not (state.read_strict(slot,"control",{}) or {}).get("enabled") or not valid():
+                raise RuntimeError("Paused before send")
+    except PreflightQuoteChanged:
+        intents.transition(uid,"RESERVED","CANCELLED",{"reason":"QUOTE_CHANGED_BEFORE_SEND"})
+        append_log(slot,{"time":utc(time.time()),"event":"PREFLIGHT_QUOTE_CHANGED","intent":uid},key,cfg["symbol"])
+        return "PREFLIGHT_QUOTE_CHANGED"
     except Exception:
         intents.transition(uid,"RESERVED","CANCELLED")
         raise
     intents.transition(uid,"RESERVED","SENDING")
+    if plan and plan.scalp_variant:
+        ledger["last_bar"]=intent_bar
+        if cfg.get("_allow_saved_login"):intents.save_risk(slot,key,ledger)
+        else:state.write(slot,"ledger",ledger)
     begin=time.monotonic()
     try:result=mt.order_send(req)
     except Exception:

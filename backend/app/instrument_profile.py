@@ -102,6 +102,7 @@ def resolved_risk(base, profile):
     return {**base,**{k:float(v) for k,v in limits.items()},"max_daily_entries":int(D(limits["max_daily_entries"])),
             "demo_assumption_allowed":assumed,
             "fill_mode":fill,"profile_binding":profile["binding"],"cost_model":profile["cost"]["model"],
+            "overnight_evidence":profile["cost"].get("overnight_evidence"),
             "research_binding":{"fingerprint":profile["fingerprint"],"server":profile["metadata"]["server"],
              "currency":profile["metadata"]["account_currency"],"cost_id":profile["cost"]["id"],
              "demo_cost_scope":profile.get("cost_scope") if assumed else None}}
@@ -113,7 +114,7 @@ class ProfileMonitor:
         self.store=store or EvidenceStore()
         self.costs=CostMonitor(self.store);self.cache={};self.spreads={}
 
-    def observe_spread(self,key,tick,point,now_msc,summary=True):
+    def observe_spread(self,key,tick,point,now_msc,summary=True,session_start_msc=None):
         from collections import deque
         try:
             stamp=int(tick.time_msc);spread=(D(tick.ask)-D(tick.bid))/D(point)
@@ -122,11 +123,13 @@ class ProfileMonitor:
             if not q or stamp>q[-1][0]:q.append((stamp,float(spread)))
             while q and now_msc-q[0][0]>900000:q.popleft()
             if not summary:return None
-            values=sorted(v for _,v in q)
+            samples=[(t,v) for t,v in q if session_start_msc is None or t>=session_start_msc]
+            values=sorted(v for _,v in samples)
             if not values:return None
             return {"count":len(values),"p50_points":values[(len(values)-1)//2],
                     "p95_points":values[min(len(values)-1,(len(values)*95+99)//100-1)],
-                    "window_ms":900000,"source":"OBSERVED_BID_ASK"}
+                    "window_ms":900000,"source":"OBSERVED_BID_ASK","session_start_msc":session_start_msc,
+                    "observed_at_msc":now_msc,"last_tick_msc":samples[-1][0]}
         except (AttributeError,ValueError,ArithmeticError,TypeError):return None
 
     def update(self, *, account_key, slot, symbol, server, info, currency, base, deals, fills, now_msc, research_only=False, allow_demo_assumption=False):
@@ -149,3 +152,12 @@ class ProfileMonitor:
         profile["demo_assumption_enabled"]=bool(assumption)
         self.cache[key]=(fp,now_msc,profile)
         return profile
+
+
+def session_spread(monitor,bot,key,tick,point,now):
+    """Return observations only for the verified account's current trading segment."""
+    if bot.calendar_key!=key or not bot.calendar:return None
+    session=bot.calendar.session_at(now)
+    if not session:return None
+    summary=monitor.observe_spread(key,tick,point,now,session_start_msc=session.start_msc)
+    return {**summary,"session_end_msc":session.end_msc} if summary else None

@@ -1,16 +1,12 @@
-import atexit
-import os
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
-tmp=tempfile.TemporaryDirectory()
-os.environ["DATABASE_URL"]="sqlite:///"+str(Path(tmp.name)/"test.sqlite")
 from fastapi.testclient import TestClient
 from app.main import app
 from app import db
-atexit.register(db.engine.dispose)
+from sqlalchemy import create_engine
 from app.data import Candle,parse_csv,synthetic
 from app.strategies import signals,validate_params
 from app.backtest import BacktestConfig,run_backtest
@@ -51,7 +47,19 @@ class TestData(unittest.TestCase):
     def test_invalid_strategy(self):
         with self.assertRaises(ValueError):validate_params("sma_cross",{"fast":50,"slow":20})
 
-class TestApi(unittest.TestCase):
+class IsolatedDatabaseTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.engine=create_engine("sqlite:///"+str(Path(self.tmp.name)/"test.sqlite"),
+                                  connect_args={"check_same_thread":False})
+        self.engine_patch=patch.object(db,"engine",self.engine)
+        self.engine_patch.start()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self.engine.dispose)
+        self.addCleanup(self.engine_patch.stop)
+
+
+class TestApi(IsolatedDatabaseTest):
     def test_websocket_research_only(self):
         with TestClient(app) as api:
             with api.websocket_connect("/ws/status") as ws:
@@ -76,7 +84,7 @@ class TestApi(unittest.TestCase):
             self.assertEqual(api.post("/api/datasets",json={"name":"bad","symbol":"EURUSD","csv_text":"invalid"}).status_code,422)
             self.assertEqual(api.post("/api/orders",json={}).status_code,404)
 
-class TestCommandCenter(unittest.TestCase):
+class TestCommandCenter(IsolatedDatabaseTest):
     def test_compare_four_and_annotations(self):
         with TestClient(app) as api:
             r=api.post("/api/research/compare",json={"dataset_id":"synthetic-eurusd-1","segment":"holdout"})
@@ -96,7 +104,7 @@ class TestCommandCenter(unittest.TestCase):
                 self.assertEqual(api.post("/api/demo/all/control",json={"enabled":True},headers=headers).status_code,409)
             self.assertEqual(api.post("/api/demo/all/control",json={"enabled":False},headers=headers).status_code,200)
 
-class TestV3Api(unittest.TestCase):
+class TestV3Api(IsolatedDatabaseTest):
     def test_bracket_and_walk_forward(self):
         with TestClient(app) as api:
             r=api.post("/api/research/bracket/compare",json={"dataset_id":"synthetic-eurusd-1"})

@@ -13,7 +13,7 @@ from . import market_portfolio as portfolio
 from .signal_insights import SignalStore, build, unavailable
 from .strategies import validate_params
 from .worker_common import bars_from_rates, stop_requested, utc, worker_lock
-from .time_basis_verification import TimeMappedTick, mapped_rates, resolve_entry_time
+from .time_basis_verification import TimeMappedTick, mapped_rates, resolve_entry_time, bot_market_state
 
 
 class ReadOnlySessionError(RuntimeError):
@@ -361,6 +361,10 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
                         research_at=now;research_request=check
                     if tick:profile_monitor.observe_spread((key,slot,symbol),tick,getattr(info,"point",None),int(now*1000),False)
                     research_risk=resolved_risk(research_limits(symbol),research_profile)
+                    if research_risk and tick:
+                        from .instrument_profile import session_spread
+                        research_risk["spread_observations"]=session_spread(profile_monitor,bot,(key,slot,symbol),
+                            tick,getattr(info,"point",None),int(now*1000))
                     day=int(now//86400)
                     if day!=research_day:
                         research_day,research_equity=day,float(getattr(account,"equity",0) or 0)
@@ -372,7 +376,8 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
                         info=info,tick=tick,account=research_account(account),
                         ledger={"day_start_equity":research_equity,"peak":research_peak},
                         base={**research_limits(symbol),"params":params,"research_profile":research_profile,
-                              "research_risk":research_risk},live=bot_live,
+                              "research_risk":research_risk,"_time_offset_ms":bot_time.get("time_offset_ms")
+                              if bot_time.get("mapping_verified") else None},live=bot_live,
                         mt=ReadOnlyEstimator(reader))
                 except Exception as exc:
                     bot.interrupt(slot)
@@ -396,7 +401,7 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
                 if now-status_at>=2:
                     publish("CONNECTED_MARKET_DATA",extra={"symbol":symbol,"timeframe":tf,"generation":generation,
                         "time_verification":time_check,"terminal_verified":True,"quote_available":bool(bid and ask),
-                        "bot_time_verification":bot_time,"bot_market_state":"LIVE" if bot_live else "TIME_BASIS_UNVERIFIED",
+                        "bot_time_verification":bot_time,"bot_market_state":bot_market_state(bot_time,bool(bid and ask and 0<bid<=ask)),
                         "market_state":market_state,"tick_epoch":source/1000 if source else None,"tick_max_age_sec":10,
                         "tick_time":utc(source/1000) if source else None,"bid":bid,"ask":ask,
                         "spread_points":(ask-bid)/info.point if bid and ask and info.point else None,

@@ -9,12 +9,25 @@ def ranked_choices(choices, votes):
     for item in choices:
         candidate,zone,reaction,rows,config,runtime=item
         direction=1 if candidate.direction=="BUY" else -1
-        if direction not in votes or -direction in votes:continue
+        if getattr(candidate,"scalp_variant",""):
+            if not candidate.entry_confirmation_id:continue
+        elif direction not in votes or -direction in votes:continue
         if runtime.status not in ("TRIGGERED","CONFIRMED"):continue
         if not all(c.get("passed") is True for c in candidate.conditions if c.get("required",True)):continue
+        if getattr(candidate,"scalp_variant",""):
+            rank=(candidate.entry_evidence.get("closed_at_msc",0),
+                  config["setup_timeframe"]=="M5", -("M1","M3","M5").index(candidate.entry_timeframe),candidate.id)
+            eligible.append((rank,item));continue
         # Confirmation, causal entry recency, then fixed timeframe tie-breaks.
-        rank=(runtime.status=="CONFIRMED",candidate.entry_bar_msc,
-              -SETUP.index(config["setup_timeframe"]),ENTRY.index(candidate.entry_timeframe),candidate.id)
+        if getattr(candidate,"trading_style",""):
+            from .trading_styles import get_style_policy
+            if candidate.trading_style=="SWING" and votes.count(direction)<2:continue
+            p=get_style_policy(candidate.trading_style)
+            rank=(runtime.status=="CONFIRMED",-p.setup_tfs.index(config["setup_timeframe"]),
+                  -p.entry_tfs.index(candidate.entry_timeframe),candidate.entry_bar_msc,candidate.id)
+        else:
+            rank=(runtime.status=="CONFIRMED",candidate.entry_bar_msc,
+                  -SETUP.index(config["setup_timeframe"]),ENTRY.index(candidate.entry_timeframe),candidate.id)
         eligible.append((rank,item))
     return [item for _,item in sorted(eligible,key=lambda row:row[0],reverse=True)]
 

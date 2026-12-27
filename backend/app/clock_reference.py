@@ -56,9 +56,13 @@ def start_clock_probe():
                     try:
                         result=probe()
                         store.put("clock","system","sntp",result)
-                    except (OSError,ValueError,TimeoutError):
-                        store.put("clock","system","sntp",{"status":"UNVERIFIED","reason":"NTP_UNAVAILABLE",
+                        retry_seconds=900
+                    except (OSError,ValueError,TimeoutError) as exc:
+                        known={"INVALID_NTP_RESPONSE","NTP_DELAY_UNCERTAIN","NTP_SAMPLES_DISAGREE","SYSTEM_CLOCK_OFFSET_TOO_LARGE"}
+                        reason=str(exc) if isinstance(exc,ValueError) and str(exc) in known else "NTP_UNAVAILABLE"
+                        store.put("clock","system","sntp",{"status":"UNVERIFIED","reason":reason,
                                   "checked_at_msc":int(time.time()*1000)})
-                    time.sleep(900)
+                        retry_seconds=30
+                    time.sleep(retry_seconds)
             finally:lock.release()
         _thread=threading.Thread(target=run,name="clock-reference",daemon=True);_thread.start()

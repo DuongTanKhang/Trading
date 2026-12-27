@@ -3,11 +3,12 @@ from .analysis_trace import stable_id
 from .trade_review import review
 
 class ShadowBook:
-    def __init__(self,store,scope,slot,symbol,writer=None):
+    def __init__(self,store,scope,slot,symbol,writer=None,namespace=""):
         self.store,self.scope,self.slot,self.symbol=store,scope,slot,symbol
         self.writer=writer
         self.open={}
         self.previous=None
+        self.namespace=namespace
 
     def recover(self):
         # A restarted worker cannot reconstruct the missing quote path.
@@ -19,13 +20,14 @@ class ShadowBook:
                 if cursor is None:return result
         finished={r.get("journey_id") for r in rows("closed")}
         for trade in rows("journey"):
-            if trade.get("mode")=="SHADOW" and trade["id"] not in finished:
+            if trade.get("mode")=="SHADOW" and trade.get("namespace","")==self.namespace and trade["id"] not in finished:
                 trade.pop("created",None)
                 self._finish(trade["plan_id"],{**trade,"gap":True},"INTERRUPTED",None,None)
 
-    def start(self,plan,size,now,cohort=None,slip_price=0,max_daily_entries=None,cost_basis=None):
+    def start(self,plan,size,now,cohort=None,slip_price=0,max_daily_entries=None,cost_basis=None,style_binding=None):
         if plan.id in self.open:return
-        tid=stable_id("shadow",self.scope,self.slot,self.symbol,plan.setup_id,plan.strategy_version)
+        tid=stable_id("shadow",self.scope,self.slot,self.symbol,plan.setup_id,plan.strategy_version,
+                      *([self.namespace] if self.namespace else []))
         if self.store.get(self.scope,self.slot,self.symbol,"journey",tid):return
         skipped=stable_id("shadow-skip",tid)
         if self.store.get(self.scope,self.slot,self.symbol,"skipped",skipped):return
@@ -57,6 +59,16 @@ class ShadowBook:
                "initial_risk":str(size.estimated_loss),"opened":now,"bot_owned":True,"gap":False,
                "mae_observed":None,"mfe_observed":None,"path_quality":"OBSERVED_ONLY",
                "virtual_ledger":getattr(self,"virtual_ledger",None)}
+        if plan.trading_style:
+            trade.update(trading_style=plan.trading_style,style_version=plan.style_version,
+                         management_policy_version=plan.management_policy_version,namespace=self.namespace,
+                         management_timeframes=plan.management_timeframes,max_hold_until_msc=now+plan.max_hold_seconds*1000,
+                         session_cutoff_msc=plan.session_cutoff_msc,setup_invalidation=plan.setup_invalidation,
+                         setup_timeframe=plan.setup_timeframe,
+                         scalp_variant=plan.scalp_variant,entry_confirmation_id=plan.entry_confirmation_id,
+                         confirmation_policy_version=plan.confirmation_policy_version,entry_evidence=plan.entry_evidence,
+                         daily_target_state=plan.daily_target_state,revision_no=plan.revision_no,
+                         original_sl=plan.stop_loss,current_sl=plan.stop_loss,style_binding=style_binding)
         self.open[plan.id]=trade
         self.store.append(self.scope,self.slot,self.symbol,"journey",trade["id"],trade)
 
@@ -78,7 +90,7 @@ class ShadowBook:
         self.store.append(self.scope,self.slot,self.symbol,"review",r["id"],r)
         self.open.pop(key,None)
 
-    def observe(self,bid,ask,now,profit):
+    def observe(self,bid,ask,now,profit,frames=None,calendar=None):
         for key,t in list(self.open.items()):
             d=1 if t["direction"]=="BUY" else -1
             price=bid if d==1 else ask
@@ -93,6 +105,14 @@ class ShadowBook:
                     if not self.writer.offer(self.scope,self.slot,self.symbol,uid,row):t["gap"]=True
                 else:self.store.append(self.scope,self.slot,self.symbol,"observation",uid,row)
             reason="STOP_LOSS" if (price-t["sl"])*d<=0 else "TAKE_PROFIT" if (price-t["tp"])*d>=0 else None
+            if not reason and t.get("trading_style"):
+                from .position_manager import ManagementSnapshot,decide_management,observed_structure
+                invalid,evidence,_=observed_structure(frames or {},t["management_timeframes"],d,
+                                                       t.get("setup_invalidation"),t["opened"],now)
+                action=decide_management(ManagementSnapshot(t["id"],now,True,True,
+                    bool(calendar and calendar.session_at(now)),d,t["entry"],t["sl"],t["tp"],bid,ask,
+                    t["opened"],t["max_hold_until_msc"],t.get("session_cutoff_msc"),invalid,evidence))
+                if action.kind=="EXIT_REMAINDER":reason=action.reason
             if reason:
                 # profit callback converts the observed close quote to account currency.
                 fill=price-d*t.get("slip_price",0)

@@ -41,8 +41,8 @@ export function RiskCalculator({config,setConfig,envelope,bot,slot,session,act}:
    onChange={e=>setConfig({...config,risk_value:e.target.value||null})}/></label>
   <p className="qt-muted">Giới hạn tài khoản vẫn áp dụng. Lỗ dự kiến tại SL có thể thay đổi vì trượt giá hoặc gap.</p>
   {envelope?.real_read_only&&<p className="qt-muted">REAL chỉ mô phỏng với trần nghiên cứu 0,5% equity và 0,1 lot.</p>}
-  {envelope?.real_read_only&&<label>Vốn ảo ban đầu (tùy chọn) · {envelope.currency||""}
-   <input inputMode="decimal" value={config.virtual_equity??""} placeholder="Dùng equity tài khoản"
+  {envelope?.real_read_only&&<label>Vốn ảo ban đầu {config.scalp_variant?"· cần cho Shadow Scalping":"(tùy chọn)"} · {envelope.currency||""}
+   <input inputMode="decimal" value={config.virtual_equity??""} placeholder={config.scalp_variant?"Nhập vốn ảo":"Dùng equity tài khoản"}
     onChange={e=>setConfig({...config,virtual_equity:e.target.value||null})}/></label>}
   {envelope?.real_read_only&&<small>Lưu cấu hình mới sẽ bắt đầu sổ vốn ảo riêng cho phiên bản đó.</small>}
   <div className="qt-bot-box"><strong>Hồ sơ broker · {p?.status||"Đang chờ dữ liệu"}</strong>

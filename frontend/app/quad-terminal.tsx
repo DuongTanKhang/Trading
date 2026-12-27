@@ -190,7 +190,7 @@ function useMarketStream(onPanel:(p:Panel)=>void,onSummary:(s:boolean,r:boolean)
      if(!d.data){clearBot(slot);return;}
      setBots(v=>({...v,[slot]:d.data as BotSnapshot}));return;
     }
-    if(d.type==="trade_update"||d.type==="learning_update"){
+    if(d.type==="trade_update"||d.type==="learning_update"||d.type==="trade_journey_update"||d.type==="style_evaluation_update"){
      if(fence(slot,d.stream_epoch||0,d.stream_id,d.generation||0))
       window.dispatchEvent(new CustomEvent("studio-bot-journal",{detail:{slot,type:d.type}}));
      return;

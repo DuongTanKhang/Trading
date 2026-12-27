@@ -32,10 +32,14 @@ class ReactionScope:
     stream_epoch: int
     generation: int
     rule_version: str = RULE_VERSION
+    trading_style: str = ""
+    research_namespace: str = ""
 
     def identity(self):
-        return (self.slot, self.account_key, self.symbol, self.timeframe,
+        base = (self.slot, self.account_key, self.symbol, self.timeframe,
                 self.stream_id, self.stream_epoch, self.generation, self.rule_version)
+        if self.research_namespace:return (*base,self.trading_style,self.research_namespace)
+        return (*base, self.trading_style) if self.trading_style else base
 
     def public(self):
         return {k: v for k, v in asdict(self).items() if k != "account_key"}
@@ -111,11 +115,13 @@ class ZonePlanner:
                 overlap = intersect_zones((a, b))
                 if not overlap:
                     continue
-                result.append(self._zone("hybrid", "Method overlap", a.direction, overlap,
+                zone=self._zone("hybrid", "Method overlap", a.direction, overlap,
                     max(a.known_bar_time, b.known_bar_time), observed_msc, (a.id, b.id), {
                         "members": [a.id, b.id], "methods": [a.strategy, b.strategy],
                         "window_bars": REACTION_BARS, "median_range": max(self.point, a.context["median_range"])
-                    }))
+                    })
+                # Zone IDs include stream provenance. Setup identity must survive reconnects.
+                result.append(replace(zone,setup_id=stable_id("hybrid-setup",sorted((a.setup_id,b.setup_id)))))
             return result
         if self.scope.slot == "elliott":
             self.structure_points = self._wave_structure(analysis)
@@ -174,7 +180,9 @@ class ZonePlanner:
             for kind, direction, bounds in (
                 ("Spring Watch Zone / Lower Trading Range", "BUY", (lo-width, lo+width)),
                 ("Upthrust Watch Zone / Upper Trading Range", "SELL", (hi-width, hi+width))):
-                source = stable_id("range", prior[0].time, last, lo, hi)
+                low_time=next(b.time for b in prior if b.low==lo)
+                high_time=next(b.time for b in prior if b.high==hi)
+                source = stable_id("range", low_time, high_time, lo, hi)
                 result.append(self._zone(strategy, kind, direction, bounds, last, at, (source,),
                     {**ctx, "range_low": lo, "range_high": hi}))
             pending = None

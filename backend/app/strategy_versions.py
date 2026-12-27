@@ -1,5 +1,6 @@
 """Version registry. Approval records never change risk limits or activate execution."""
 from .analysis_trace import stable_id
+from .trading_styles import STYLE_VERSION
 
 BASE="mtf-entry-1.0"
 BASE_V2="mtf-entry-2.0"
@@ -9,7 +10,7 @@ def version_id(slot,baseline,params,scope=None,symbol=None):
     return "bot-"+stable_id("version",scope,slot,symbol,baseline,params)[:16]
 
 def params_for(store,scope,slot,symbol,version):
-    if version in (BASE,BASE_V2):return dict(DEFAULT_PARAMS)
+    if version in (BASE,BASE_V2,STYLE_VERSION):return dict(DEFAULT_PARAMS)
     row=store.get(scope,slot,symbol,"version",version)
     if not row or row.get("slot")!=slot:raise ValueError("UNKNOWN_STRATEGY_VERSION")
     return validate_params(row["params"])
@@ -30,9 +31,31 @@ def approved(store,scope,slot,symbol,version):
 
 def demo_eligible(store,scope,slot,symbol,cfg):
     """Direct demo is a separate opt-in, never a strategy approval."""
+    if cfg.get("scalp_variant"):
+        if cfg.get("mode")!="DEMO_AUTO" or cfg.get("policy")!="DYNAMIC_RISK_V1":return False
+        from .scalp_policy import scalp_policy
+        from .style_research import binding
+        from .trading_styles import get_style_policy, MANAGEMENT_VERSION
+        try:p=scalp_policy(cfg["scalp_variant"])
+        except ValueError:return False
+        return (cfg.get("active_style")=="SCALPING" and cfg.get("scalp_policy_version")==p.version
+                and cfg.get("version")==STYLE_VERSION
+                and cfg.get("style_version")==get_style_policy("SCALPING").version
+                and cfg.get("management_policy_version")==MANAGEMENT_VERSION
+                and cfg.get("scalp_confirmation") in ("SETUP_CLOSE_REQUIRED","LOWER_TF_CONFIRMATION")
+                and bool(store.get(scope,slot,symbol,"style-approval","style-approval:"+binding(scope,slot,symbol,cfg))))
     if cfg.get("demo_direct") is True:
-        return (cfg.get("mode")=="DEMO_AUTO" and cfg.get("policy")=="DYNAMIC_RISK_V1" and
-                cfg.get("version")==BASE_V2)
+        if cfg.get("mode")!="DEMO_AUTO" or cfg.get("policy")!="DYNAMIC_RISK_V1":return False
+        if cfg.get("active_style"):
+            from .trading_styles import get_style_policy, MANAGEMENT_VERSION
+            try:policy=get_style_policy(cfg["active_style"])
+            except (ValueError,TypeError):return False
+            return (cfg.get("version")==STYLE_VERSION and cfg.get("style_version")==policy.version
+                    and cfg.get("management_policy_version")==MANAGEMENT_VERSION)
+        return cfg.get("version")==BASE_V2
+    if cfg.get("active_style"):
+        from .style_research import binding
+        return bool(store.get(scope,slot,symbol,"style-approval","style-approval:"+binding(scope,slot,symbol,cfg)))
     return is_v2(store,scope,slot,symbol,cfg["version"]) and approved(store,scope,slot,symbol,cfg["version"])
 
 def proposals(store,scope,slot,symbol):

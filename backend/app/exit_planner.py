@@ -31,13 +31,16 @@ def plan_exit(candidate, zone, frames, now):
         for event in ctx.get("structure",[]):
             if event.get("kind")==('EQH' if direction==1 else 'EQL'):
                 add(event.get("price"),"LIQUIDITY_LEVEL",event,zone.available_from_msc)
-        frame=frames.get(candidate.setup_timeframe,{})
-        bars=eligible_closed_bars(frame.get("bars",()),now)
-        candles=[b.candle for b in bars]
-        for i in range(4,len(bars)):
-            p=confirmed_pivot(candles,i,2)
-            if p and p.kind==direction:
-                add(p.price,"CONFIRMED_OPPOSING_SWING",(candidate.setup_timeframe,bars[p.index].opened_at_msc),
-                    bars[p.known].available_at_msc)
+        from .trading_styles import get_style_policy
+        tfs=get_style_policy(candidate.trading_style).setup_tfs if candidate.trading_style else (candidate.setup_timeframe,)
+        for tf in tfs:
+            frame=frames.get(tf,{})
+            bars=eligible_closed_bars(frame.get("bars",()),now)
+            candles=[b.candle for b in bars]
+            for i in range(4,len(bars)):
+                p=confirmed_pivot(candles,i,2)
+                if p and p.kind==direction:
+                    add(p.price,"CONFIRMED_OPPOSING_SWING",(tf,bars[p.index].opened_at_msc),
+                        bars[p.known].available_at_msc)
     targets.sort(key=lambda t:(abs(t.price-entry),t.known_at_msc,t.evidence_id))
     return (targets[0] if targets else None),[asdict(t) for t in targets]

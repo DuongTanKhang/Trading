@@ -64,6 +64,11 @@ def risk_gate(cfg,tick,info,account,ledger,now,*,real=False):
         if (ask-bid)/point>D(cfg["max_spread_points"]):return "SPREAD_LIMIT"
         if 100*(max(peak,eq)-eq)/max(peak,eq)>=D(cfg["max_drawdown_pct"]):return "DRAWDOWN_LIMIT"
         if 100*(start-eq)/start>=D(cfg.get("max_daily_loss_pct",2)):return "DAILY_LOSS_LIMIT"
+        if cfg.get("broker_day_start_equity") is not None:
+            broker_start=D(cfg["broker_day_start_equity"])
+            if broker_start<=0:return "RISK_STATE_UNAVAILABLE"
+            if 100*(broker_start-eq)/broker_start>=D(cfg.get("max_daily_loss_pct",2)):
+                return "BROKER_DAY_LOSS_LIMIT"
         if free<D(cfg["min_free_margin"]):return "FREE_MARGIN_LIMIT"
     except (AttributeError,KeyError,ValueError,TypeError,ArithmeticError):return "RISK_STATE_UNAVAILABLE"
     return None
@@ -140,7 +145,7 @@ def broker_size(mt, plan, cfg, info, account, ledger):
         exit_price = D(plan.stop_loss)-direction*slip*tick_size
         adverse_entry=D(plan.expected_entry)+direction*slip*tick_size
         equity = D(account.equity)
-        daily_start = D(ledger["day_start_equity"])
+        daily_start = max(D(ledger["day_start_equity"]),D(cfg.get("broker_day_start_equity") or 0))
         daily_left = max(D(0), equity-daily_start*(D(1)-D(cfg.get("max_daily_loss_pct", 2))/100))
         # With the single-position policy, no open exposure may remain.
         budget = effective_budget(equity=equity, user_amount=cfg["risk_value"], user_mode=cfg["risk_mode"],
@@ -150,7 +155,13 @@ def broker_size(mt, plan, cfg, info, account, ledger):
             p = mt.order_calc_profit(typ, plan.symbol, float(v), float(adverse_entry), float(exit_price))
             if p is None or not isfinite(float(p)) or p >= 0:
                 raise ValueError()
-            return -D(p)+(commission+fee+swap)*v
+            gap=D(0)
+            if getattr(plan,"trading_style","")=="SWING":
+                evidence=cfg.get("overnight_evidence") or {}
+                if not evidence.get("source_ref"):raise ValueError()
+                gap=D(evidence["gap_reserve_per_lot"])
+                if gap<0:raise ValueError()
+            return -D(p)+(commission+fee+swap+gap)*v
         def margin(v):
             m = mt.order_calc_margin(typ, plan.symbol, float(v), float(adverse_entry))
             if m is None:
@@ -164,3 +175,52 @@ def broker_size(mt, plan, cfg, info, account, ledger):
             estimate_loss=loss, estimate_margin=margin, max_grid_points=1000)
     except (KeyError, ValueError, TypeError, ArithmeticError, AttributeError):
         return SizeResult(D(0), None, None, D(0), "COST_MODEL_UNAVAILABLE")
+
+
+def style_cost_gate(mt, plan, cfg, info, bid, ask, volume, now_msc=None):
+    """Estimate net reward without charging the bid/ask spread twice."""
+    if not plan.trading_style:return None
+    try:
+        costs=cfg["cost_model"]
+        if plan.trading_style=="SWING":
+            import time
+            now_msc=now_msc if now_msc is not None else int(time.time()*1000)
+            evidence=cfg.get("overnight_evidence") or {}
+            if (costs.get("verified") is not True or not evidence.get("source_ref")
+                or int(evidence.get("horizon_days",0))<14
+                or evidence.get("triple_swap_day") not in (0,1,2,3,4,5,6,"DISABLED")
+                or int(evidence.get("valid_until_msc",0))<=now_msc):
+                return "OVERNIGHT_COST_UNVERIFIED"
+        if not (costs.get("verified") is True or costs.get("demo_assumption") is True):
+            return "COST_MODEL_UNAVAILABLE"
+        d=1 if plan.direction=="BUY" else -1
+        typ=mt.ORDER_TYPE_BUY if d==1 else mt.ORDER_TYPE_SELL
+        v,tick=D(volume),D(info.trade_tick_size)
+        if v<=0 or tick<=0 or not 0<D(bid)<=D(ask):return "INVALID_MARKET_OR_ACCOUNT"
+        if plan.trading_style=="SCALPING":
+            import time
+            now=now_msc if now_msc is not None else int(time.time()*1000)
+            spread=cfg.get("spread_observations") or {}
+            point=D(info.point)
+            if (point<=0 or int(spread.get("count",0))<20 or not
+                int(spread.get("session_start_msc",now+1))<=now<int(spread.get("session_end_msc",0))
+                or not 0<=now-int(spread.get("observed_at_msc",0))<=30000
+                or not 0<=now-int(spread.get("last_tick_msc",0))<=30000):
+                return "SPREAD_DISTRIBUTION_REQUIRED"
+            p95=D(spread["p95_points"])
+            if p95<0 or (D(ask)-D(bid))/point>p95*D("1.5"):
+                return "SPREAD_OUTLIER"
+        slip=D(costs["slippage_ticks"])*tick
+        fees=sum((D(costs[k]) for k in ("commission_per_lot","fee_per_lot","swap_reserve_per_lot")),D(0))*v
+        if plan.trading_style=="SWING":fees+=D(cfg["overnight_evidence"]["gap_reserve_per_lot"])*v
+        def profit(a,b):
+            return D(mt.order_calc_profit(typ,plan.symbol,float(v),float(a),float(b)))
+        gross=profit(D(plan.expected_entry),D(plan.take_profit))
+        spread=abs(profit(D(plan.expected_entry),D(bid if d==1 else ask)))
+        net=profit(D(plan.expected_entry)+d*slip,D(plan.take_profit)-d*slip)-fees
+        if gross<=0 or net<=0:return "NET_REWARD_UNAVAILABLE"
+        limit=D("0.35") if plan.trading_style=="SCALPING" else D("0.5")
+        if (gross-net+spread)/(gross+spread)>limit:return "COST_TO_REWARD_LIMIT"
+        return None
+    except (KeyError, ValueError, TypeError, ArithmeticError, AttributeError):
+        return "COST_MODEL_UNAVAILABLE"

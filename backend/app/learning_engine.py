@@ -26,7 +26,7 @@ def eligible_rows(store,scope,slot,symbol,version):
 
 def capture(store,scope,slot,symbol,candidate,zone,reaction,frames,config,now,bid,ask):
     # Save the precise causal inputs only when a candidate is emitted.
-    keep=max(12,int(config.get("_lookback",3))+2)
+    keep=100 if config.get("scalp_variant") else max(12,int(config.get("_lookback",3))+2)
     packed={}
     for tf,frame in frames.items():
         if frame.get("state")=="READY":
@@ -43,7 +43,9 @@ def replay(data,slot,symbol):
             bars=[]
             for b in f["bars"]:
                 bars.append(KnownBar(b["timeframe"],b["opened_at_msc"],b["closed_at_msc"],
-                                     b["available_at_msc"],Candle(**b["candle"])))
+                                     b["available_at_msc"],Candle(**b["candle"]),b.get("raw_time_msc"),
+                                     b.get("normalized_time_msc"),b.get("source_session"),
+                                     b.get("verification_status","UNVERIFIED")))
             frames[tf]={"state":"READY","bars":tuple(bars)}
         rows=scan(slot=slot,symbol=symbol,zone=zone,reaction=data["reaction"],frames=frames,
                   config=data["config"],now=data["now"],bid=data["bid"],ask=data["ask"])

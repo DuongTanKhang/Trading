@@ -28,6 +28,7 @@ class IntentLedger:
             time.sleep(.05)
         try:
             self.backup_before_links()
+            self.backup_before_scalp()
             self.initialize()
         finally:lock.release()
 
@@ -68,6 +69,27 @@ class IntentLedger:
                 intent_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, slot TEXT NOT NULL,
                 symbol TEXT NOT NULL, setup_id TEXT NOT NULL, payload TEXT NOT NULL,
                 UNIQUE(account_key,slot,symbol,setup_id))""")
+            c.execute("""CREATE TABLE IF NOT EXISTS intent_preflights (
+                intent_id TEXT NOT NULL, attempt INTEGER NOT NULL, plan TEXT NOT NULL,
+                request TEXT NOT NULL, status TEXT NOT NULL, result TEXT,
+                PRIMARY KEY(intent_id,attempt))""")
+
+    def backup_before_scalp(self):
+        if not self.path.exists() or not self.path.stat().st_size:return
+        with closing(sqlite3.connect(self.path,timeout=10)) as source:
+            tables={r[0] for r in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            # A legacy ledger was already backed up by backup_before_links().
+            if "intent_links" not in tables or "intent_preflights" in tables:return
+            dest=self.path.with_name(self.path.name+".pre-scalp-v31.bak")
+            if dest.exists():dest=self.path.with_name(self.path.name+".pre-scalp-v31."+uuid.uuid4().hex+".bak")
+            temp=dest.with_name(dest.name+"."+uuid.uuid4().hex+".tmp")
+            try:
+                with closing(sqlite3.connect(temp)) as backup:
+                    source.backup(backup)
+                    if backup.execute("PRAGMA integrity_check").fetchone()[0]!="ok":
+                        raise RuntimeError("INTENT_BACKUP_INVALID")
+                os.replace(temp,dest)
+            finally:temp.unlink(missing_ok=True)
 
     @contextmanager
     def db(self):
@@ -184,6 +206,26 @@ class IntentLedger:
             c.execute("BEGIN IMMEDIATE")
             if c.execute(f"SELECT id FROM intents WHERE account_key=? AND status IN {UNRESOLVED}",(key,)).fetchone():
                 raise RuntimeError("Unreconciled intent")
+            if link and link.get("scalp_variant"):
+                prior=c.execute("""SELECT i.id,i.status,i.result,l.payload FROM intent_links l
+                    JOIN intents i ON i.id=l.intent_id WHERE l.account_key=? AND l.slot=?
+                    AND l.symbol=? AND l.setup_id=?""",(key,slot,symbol,link["setup_id"])).fetchone()
+                if prior:
+                    result=json.loads(prior["result"]) if prior["result"] else {}
+                    old=json.loads(prior["payload"])
+                    attempts=c.execute("SELECT attempt,status FROM intent_preflights WHERE intent_id=? ORDER BY attempt",
+                                       (prior["id"],)).fetchall()
+                    if (prior["status"]!="CANCELLED" or result.get("reason")!="QUOTE_CHANGED_BEFORE_SEND"
+                        or old.get("candidate_id")!=link.get("candidate_id") or not attempts or len(attempts)>=3
+                        or any(a["status"]!="CANCELLED" for a in attempts)):
+                        return None
+                    uid=prior["id"];request={**request,"comment":"D"+uid[:22]}
+                    c.execute("UPDATE intents SET status='RESERVED',updated=?,request=?,result=NULL WHERE id=?",
+                              (now,json.dumps(request,allow_nan=False),uid))
+                    c.execute("UPDATE intent_links SET payload=? WHERE intent_id=?",(json.dumps(link,allow_nan=False),uid))
+                    c.execute("INSERT INTO intent_preflights VALUES (?,?,?,?,?,NULL)",
+                              (uid,len(attempts)+1,json.dumps(link,allow_nan=False),json.dumps(request,allow_nan=False),"RESERVED"))
+                    return uid
             if c.execute("SELECT id FROM intents WHERE account_key=? AND symbol=? AND bar=?",(key,symbol,bar)).fetchone():
                 return None
             if link and c.execute("SELECT intent_id FROM intent_links WHERE account_key=? AND slot=? AND symbol=? AND setup_id=?",
@@ -196,6 +238,9 @@ class IntentLedger:
             if link:
                 c.execute("INSERT INTO intent_links VALUES (?,?,?,?,?,?)",
                           (uid,key,slot,symbol,link["setup_id"],json.dumps(link,allow_nan=False)))
+                if link.get("scalp_variant"):
+                    c.execute("INSERT INTO intent_preflights VALUES (?,?,?,?,?,NULL)",
+                              (uid,1,json.dumps(link,allow_nan=False),json.dumps(request,allow_nan=False),"RESERVED"))
         return uid
 
     def transition(self,uid,old,new,result=None):
@@ -206,6 +251,9 @@ class IntentLedger:
             n=c.execute("UPDATE intents SET status=?,updated=?,result=? WHERE id=? AND status=?",
                 (new,time.time(),json.dumps(result,allow_nan=False) if result is not None else None,uid,old)).rowcount
             if n!=1: raise RuntimeError("Intent state mismatch")
+            c.execute("""UPDATE intent_preflights SET status=?,result=? WHERE intent_id=?
+                AND attempt=(SELECT MAX(attempt) FROM intent_preflights WHERE intent_id=?)""",
+                (new,json.dumps(result,allow_nan=False) if result is not None else None,uid,uid))
 
     def outstanding(self,slot,key):
         with self.db() as c:

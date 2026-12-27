@@ -17,12 +17,20 @@ parser.add_argument("--confirm",required=True,choices=["APPROVE BROKER SCHEDULE"
 args=parser.parse_args()
 data=json.loads(args.file.read_text(encoding="utf-8-sig"))
 keys=("commission_per_lot","fee_per_lot","swap_reserve_per_lot","slippage_ticks")
-if set(data)!={"cost_scope","fingerprint","currency","source_ref","valid_until_msc",*keys}:
+required={"cost_scope","fingerprint","currency","source_ref","valid_until_msc",*keys}
+if not required<=set(data) or set(data)-required-{"overnight_evidence"}:
     raise SystemExit("Unexpected or missing schedule fields")
 url=urlparse(data["source_ref"])
 if url.scheme!="https" or not url.hostname or int(data["valid_until_msc"])<=int(time.time()*1000):
     raise SystemExit("A current HTTPS broker source is required")
 if any(D(data[k])<0 for k in keys):raise SystemExit("Costs must be nonnegative")
+if "overnight_evidence" in data:
+    overnight=data["overnight_evidence"]
+    ref=urlparse(overnight.get("source_ref",""))
+    if (ref.scheme!="https" or not ref.hostname or int(overnight.get("horizon_days",0))<14
+        or overnight.get("triple_swap_day") not in (0,1,2,3,4,5,6,"DISABLED")
+        or D(overnight.get("gap_reserve_per_lot"))<0):
+        raise SystemExit("A reviewed 14-day swap horizon and gap reserve are required")
 store=EvidenceStore()
 observed=store.latest("spec_observed",data["cost_scope"])
 if not observed or observed.get("fingerprint")!=data["fingerprint"] or observed.get("currency")!=data["currency"]:

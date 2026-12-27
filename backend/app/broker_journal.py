@@ -41,7 +41,15 @@ def reconcile(store, intents, *, scope, slot, symbol, magic, deals, positions, m
         common={"intent_id":link["intent_id"],"plan_id":plan["id"],"position_id":pid,
                 "setup_id":plan["setup_id"],"candidate_id":plan["candidate_id"],
                 "strategy":slot,"version":plan["strategy_version"],"entry_timeframe":plan["entry_timeframe"],
-                "mode":"DEMO","bot_owned":True,"cost_basis":plan.get("cost_basis")}
+                "mode":"DEMO","bot_owned":True,"cost_basis":plan.get("cost_basis"),
+                "trading_style":plan.get("trading_style"),"style_version":plan.get("style_version"),
+                "management_policy_version":plan.get("management_policy_version"),
+                "setup_timeframe":plan.get("setup_timeframe"),"original_sl":plan.get("stop_loss"),
+                "scalp_variant":plan.get("scalp_variant"),"entry_confirmation_id":plan.get("entry_confirmation_id"),
+                "confirmation_policy_version":plan.get("confirmation_policy_version"),
+                "entry_evidence":plan.get("entry_evidence"),"plan_revision":plan.get("revision_no"),
+                "daily_target_state":plan.get("daily_target_state"),
+                "take_profit":plan.get("take_profit")}
         store.append(scope,slot,symbol,"journey",tid,{**common,"state":"POSITION_OBSERVED"})
         summary=reconcile_deals(deals,position_id=pid,symbol=symbol,magic=magic,
             entry_in=getattr(mt,"DEAL_ENTRY_IN",0),
@@ -90,3 +98,5 @@ def reconcile(store, intents, *, scope, slot, symbol, magic, deals, positions, m
         store.append(scope,slot,symbol,"closed",trade["id"],trade)
         r=review(trade,exit_reason=trade["exit_reason"])
         store.append(scope,slot,symbol,"review",r["id"],r)
+        from .demo_learning import record
+        record(store,scope,slot,symbol,trade,r)

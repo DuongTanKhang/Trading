@@ -93,6 +93,11 @@ class ReactionEngine:
         store.prune(now - 90*24*60*60*1000)
         # A restarted observer cannot attest to the unobserved interval.
         checkpoints = store.checkpoints(scope.account_key, scope.slot)
+        checkpoints = [row for row in checkpoints if
+            row.get("scope",{}).get("symbol")==scope.symbol and
+            row.get("scope",{}).get("timeframe")==scope.timeframe and
+            row.get("scope",{}).get("trading_style","")==scope.trading_style and
+            row.get("scope",{}).get("research_namespace","")==scope.research_namespace]
         if checkpoints:
             self.planner.activation = now
         for old in checkpoints:
