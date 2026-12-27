@@ -133,6 +133,8 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
     profile_monitor=ProfileMonitor()
     research_profile=None
     research_at=0
+    calendar_published_at=0
+    calendar_identity=None
     research_request=None
     key=profile_key(profile)
     diag=Diagnostics(slot)
@@ -359,6 +361,16 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
                         market.write(slot,"research-profile",{**research_profile,"account_key":key,"symbol":symbol,
                             "stream_id":stream,"stream_epoch":epoch,"updated_at_msc":int(now*1000),"request_id":check})
                         research_at=now;research_request=check
+                    from .broker_calendar.native import publish_template
+                    calendar_key=(key,symbol,stream,epoch,generation,(research_profile or {}).get("fingerprint"))
+                    if calendar_key!=calendar_identity or now-calendar_published_at>=30:
+                        try:
+                            publish_template(slot,account=key,server=profile["server"],symbol=symbol,
+                                stream=stream,epoch=epoch,generation=generation,fingerprint=calendar_key[-1],
+                                data_path=getattr(terminal,"data_path",""),login=profile["login"],
+                                build=getattr(terminal,"build",None),time_proof=bot_time,now=int(now*1000))
+                        except (OSError,ValueError,TypeError) as exc:diag.record(exc)
+                        calendar_identity=calendar_key;calendar_published_at=now
                     if tick:profile_monitor.observe_spread((key,slot,symbol),tick,getattr(info,"point",None),int(now*1000),False)
                     research_risk=resolved_risk(research_limits(symbol),research_profile)
                     if research_risk and tick:
@@ -377,6 +389,7 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
                         info=info,tick=tick,account=research_account(account),
                         ledger={"day_start_equity":research_equity,"peak":research_peak},
                         base={**research_limits(symbol),"params":params,"research_profile":research_profile,
+                              "_calendar_time_proof":bot_time,"_calendar_server":profile["server"],
                               "research_risk":research_risk,"_time_offset_ms":bot_time.get("time_offset_ms")
                               if bot_time.get("mapping_verified") else None},live=bot_live,
                         mt=ReadOnlyEstimator(reader))

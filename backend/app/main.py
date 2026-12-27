@@ -17,7 +17,21 @@ from .backtest import BacktestConfig, run_backtest
 @asynccontextmanager
 async def lifespan(app):
     db.init()
-    yield
+    async def calendar_loop():
+        from .broker_calendar.service import schedule_connected
+        while True:
+            try:await asyncio.to_thread(schedule_connected)
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception("Broker calendar scheduling failed")
+            await asyncio.sleep(30)
+    task=asyncio.create_task(calendar_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:await task
+        except asyncio.CancelledError:pass
 
 app=FastAPI(title="Forex Trading Studio – demo only",version="0.3.0",lifespan=lifespan)
 app.add_middleware(CORSMiddleware,allow_origins=["http://localhost:3000","http://127.0.0.1:3000","http://localhost:3100","http://127.0.0.1:3100"],allow_methods=["GET","POST"],allow_headers=["Content-Type","X-Studio-Control"],allow_credentials=False)

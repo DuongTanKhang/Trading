@@ -28,9 +28,34 @@ def atomic_json(path, value):
     tmp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
     try:
         tmp.write_text(json.dumps(value, allow_nan=False), encoding="utf-8")
-        os.replace(tmp, path)
+        for attempt in range(7):
+            try:
+                os.replace(tmp, path)
+                break
+            except OSError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 6:
+                    raise
+                time.sleep(min(0.05 * 2 ** attempt, 0.5))
     finally:
         tmp.unlink(missing_ok=True)
+
+
+class WindowsRotatingFileHandler(RotatingFileHandler):
+    """Keep writing when another Windows process temporarily holds the log."""
+    retry_rotation_at = 0.0
+
+    def shouldRollover(self, record):
+        return time.monotonic() >= self.retry_rotation_at and super().shouldRollover(record)
+
+    def doRollover(self):
+        try:
+            super().doRollover()
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32, 33):
+                raise
+            if self.stream is None:
+                self.stream = self._open()
+            self.retry_rotation_at = time.monotonic() + 60
 
 
 def read_json(path, default=None):
@@ -163,7 +188,7 @@ class Supervisor:
         log = logging.getLogger("trading." + self.session + "." + role)
         log.setLevel(logging.INFO); log.propagate = False
         if not log.handlers:
-            handler = RotatingFileHandler(folder / (role + ".log"), maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+            handler = WindowsRotatingFileHandler(folder / (role + ".log"), maxBytes=1_000_000, backupCount=3, encoding="utf-8")
             handler.setFormatter(logging.Formatter("%(asctime)s %(message)s")); log.addHandler(handler)
         return log
 

@@ -131,3 +131,5 @@ Command Center có bốn workspace độc lập, danh mục broker, biểu đồ
 Xem [Vùng dự báo và phản ứng giá](docs/PREDICTIVE_REACTIONS.md) để đọc quy tắc nghiên cứu, replay, kết quả đo và ảnh kiểm thử.
 
 Xem [Broker-aware Execution V3.2](docs/BROKER_AWARE_EXECUTION_V3_2.md) để kiểm tra spread, lịch phiên, KPI và trạng thái Bot Control.
+See [Automatic Broker Calendar V3.3](docs/AUTOMATIC_BROKER_CALENDAR_V3_3.md) for
+calendar synchronization, indicator setup and source-access limitations.

@@ -84,20 +84,116 @@ class CalendarImport(BaseModel):
 def get_calendar(slot:str):
     key,view,real,_=scope(slot)
     from .session_calendar import calendar_status,calendar_gate
+    from .broker_calendar.service import context_for,binding_for,service
+    ctx=context_for(slot)
+    if ctx:service.ensure(ctx)
     now=int(time.time()*1000)
-    cal,status=calendar_status(key[0],key[2],now)
+    cal,status=calendar_status(key[0],key[2],now,binding=binding_for(ctx))
     _,_,session=calendar_gate(cal,now)
     next_session=next((s for s in cal.sessions if s.start_msc>now),None) if cal else None
-    template=market.read(slot,"calendar-template",{}) or {}
-    if (template.get("account_key")!=key[0] or template.get("symbol")!=key[2] or
-        template.get("stream_id")!=view.get("stream_id") or
-        not 0<=now-template.get("updated_at_msc",0)<=30000):template={}
+    template=(ctx or {}).get("template") or {}
+    from .broker_calendar.repository import CalendarRepository
+    head=CalendarRepository().head(ctx["scope"]) if ctx else None
+    head=head or {}
+    proposal=service.repo.proposal(head["proposal_id"]) if head.get("proposal_id") else None
+    if proposal and proposal.get("identity")!=(ctx or {}).get("identity"):proposal=None
+    approved,_=service.repo.approved(ctx["scope"]) if ctx else (None,None)
+    dated=approved[0] if approved and status in ("VERIFIED_DATED","MARKET_CLOSED",
+        "MAINTENANCE_RESTRICTED","COVERAGE_INCOMPLETE","EXPIRED") else None
+    next_start=next((s["start_msc"] for s in (dated or {}).get("sessions",[])
+                     if s["start_msc"]>now),None)
     return {"status":status,"session":session,"source":cal.source if cal else None,
             "verified_at_msc":cal.known_at_msc if cal else None,
-            "coverage_end_msc":cal.coverage_end_msc if cal else None,
-            "next_start_msc":next_session.start_msc if next_session else None,
-            "template":{k:v for k,v in template.items() if k not in ("account_key","stream_id")},
+            "coverage_end_msc":cal.coverage_end_msc if cal else
+                max((w[1] for w in dated["coverage"]),default=None) if dated else None,
+            "coverage":(dated or {}).get("coverage",[]),
+            "restrictions":(dated or {}).get("restrictions",[]),
+            "next_start_msc":next_session.start_msc if next_session else next_start,
+            "template":{k:template.get(k) for k in ("kind","sample_utc_ms","clock_verified",
+                         "observed_server_offset_ms")} if template else None,
+            "provider":(head.get("status") or {}).get("provider"),
+            "proposal_status":(head.get("status") or {}).get("state","WAIT_MT5_WEEKLY_TEMPLATE"),
+            "reason":(head.get("status") or {}).get("reason"),
+            "failed_url":(head.get("status") or {}).get("failed_url"),
+            "retry_after_msc":(head.get("status") or {}).get("retry_after_msc"),
+            "maintenance_conflict":(head.get("status") or {}).get("maintenance_conflict",False),
+            "sources":(head.get("status") or {}).get("sources",[]),
+            "source_urls":(head.get("status") or {}).get("source_urls",[]),
+            "notices":(head.get("status") or {}).get("notices",[]),
+            "proposal_id":head.get("proposal_id") if proposal else None,
+            "approved_revision":head.get("generation") if head.get("approved_id") else None,
             "real_read_only":real}
+
+@router.post("/api/demo/{slot}/calendar/refresh")
+def refresh_calendar(slot:str,request:Request):
+    local(request)
+    scope(slot)
+    from .broker_calendar.service import context_for,service
+    ctx=context_for(slot)
+    if not ctx:raise HTTPException(409,"CURRENT_INSTRUMENT_REQUIRED")
+    rid,queued=service.ensure(ctx,force=True)
+    return {"request_id":rid,"queued":queued,"state":"QUEUED" if queued else "RATE_LIMITED_OR_RUNNING"}
+
+@router.get("/api/demo/{slot}/calendar/proposal")
+def calendar_proposal(slot:str):
+    scope(slot)
+    from .broker_calendar.service import context_for,service
+    ctx=context_for(slot)
+    head=service.repo.head(ctx["scope"]) if ctx else None
+    pid=(head or {}).get("proposal_id")
+    p=service.repo.proposal(pid) if pid else None
+    if not p or p["identity"]!=ctx["identity"]:
+        raise HTTPException(409,"CALENDAR_PROPOSAL_UNAVAILABLE")
+    fields=("server","symbol","fingerprint","identity","created_at_msc","coverage","sessions",
+            "quote_sessions","restrictions","overrides","sources","timezone_rule",
+            "uncovered_transition_dates","published_offset_seconds","notices")
+    return {"proposal_id":pid,**{k:p[k] for k in fields}}
+
+@router.get("/api/demo/{slot}/calendar/source/{sha}")
+def calendar_source(slot:str,sha:str):
+    scope(slot)
+    from .broker_calendar.service import context_for,service
+    from .broker_calendar.providers.base import parse_html
+    ctx=context_for(slot)
+    head=service.repo.head(ctx["scope"]) if ctx else None
+    allowed=set()
+    if head:
+        allowed.update(d["sha256"] for d in (head.get("status") or {}).get("sources",[]))
+    for key in ("proposal_id","approved_id"):
+        p=service.repo.proposal(head[key]) if head and head.get(key) else None
+        if p:allowed.update(d["sha256"] for d in p["sources"])
+    if sha not in allowed:raise HTTPException(404,"SOURCE_NOT_FOUND")
+    raw=service.repo.document(sha)
+    if raw is None:raise HTTPException(404,"SOURCE_NOT_FOUND")
+    return {"sha256":sha,"text":" ".join(" ".join(parse_html(raw).text).split())[:100000]}
+
+class CalendarApproval(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    proposal_id:str=Field(min_length=64,max_length=64)
+    identity:dict
+    confirmation:str
+
+@router.post("/api/demo/{slot}/calendar/approve")
+def approve_calendar(slot:str,body:CalendarApproval,request:Request):
+    local(request)
+    key,view,real,store=scope(slot)
+    if real or not view.get("demo_verified") or view.get("account_mode")!="DEMO":
+        raise HTTPException(403,"VERIFIED_DEMO_REQUIRED")
+    if body.confirmation!="APPROVE BROKER CALENDAR":
+        raise HTTPException(422,"EXPLICIT_CALENDAR_APPROVAL_REQUIRED")
+    from .broker_calendar.service import context_for,service
+    ctx=context_for(slot)
+    if not ctx or ctx["identity"]!=body.identity:
+        raise HTTPException(409,"CALENDAR_PROPOSAL_CHANGED")
+    try:
+        # Stop any prior start command before changing the approved schedule.
+        state.command(slot,False)
+        command=store.command(*key)
+        if command:
+            store.control(*key,command["nonce"],"PAUSE",store.config(*key)["revision"])
+        generation=service.approve(ctx,body.proposal_id,body.identity)
+    except ValueError as exc:bad(exc)
+    return {"state":"REARM_REQUIRED","revision":generation}
 
 @router.post("/api/demo/{slot}/calendar/import")
 def import_calendar(slot:str,body:CalendarImport,request:Request):

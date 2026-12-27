@@ -125,6 +125,8 @@ def run(slot, base, armed):
     research_profile=None
     research_at=0
     research_request=None
+    calendar_published_at=0
+    calendar_identity=None
     last_deals=[]
     history_verified_at=0
     def write_market(kind, data):
@@ -499,12 +501,6 @@ def run(slot, base, armed):
                     history_at = now-25
 
             # Discovery never requires an existing binding or submits an order.
-            from .session_calendar import read_weekly_template
-            template=read_weekly_template(getattr(terminal,"data_path",""),base["login"],base["server"],
-                                          getattr(terminal,"build",None),symbol,int(now*1000))
-            if template and now-research_at>=30:
-                write_market("calendar-template",{**template,"account_key":account_key,"stream_id":stream,
-                                                  "updated_at_msc":int(now*1000)})
             check=(market.read(slot,"research-check",{}) or {}).get("id")
             research_updated=False
             if info and (now-research_at>=30 or check!=research_request or not research_profile or
@@ -525,6 +521,16 @@ def run(slot, base, armed):
                     research_at=now;research_request=check
                 except Exception as exc:
                     research_profile=None;diag.record(exc)
+            from .broker_calendar.native import publish_template
+            calendar_key=(account_key,symbol,stream,epoch,generation,(research_profile or {}).get("fingerprint"))
+            if calendar_key!=calendar_identity or now-calendar_published_at>=30:
+                try:
+                    publish_template(slot,account=account_key,server=base["server"],symbol=symbol,
+                        stream=stream,epoch=epoch,generation=generation,fingerprint=calendar_key[-1],
+                        data_path=getattr(terminal,"data_path",""),login=base["login"],
+                        build=getattr(terminal,"build",None),time_proof=bot_time,now=int(now*1000))
+                except (OSError,ValueError,TypeError) as exc:diag.record(exc)
+                calendar_identity=calendar_key;calendar_published_at=now
             if info and tick:
                 profile_monitor.observe_spread((account_key,slot,symbol),tick,getattr(info,"point",None),int(now*1000),False)
             cfg = market.risk_config(base, symbol)
@@ -618,6 +624,7 @@ def run(slot, base, armed):
                         mt.copy_rates_from_pos(symbol,getattr(mt,"TIMEFRAME_"+frame),start,count),offset),
                     info=info,tick=tick,account=account,ledger=ledger,
                     base={**base,"research_profile":research_profile,"research_risk":dynamic_cfg,
+                          "_calendar_time_proof":bot_time,
                           "_daily_evidence":daily_evidence,
                           "_intent_result":intent_result,
                           "_execution_state":{"account_flat":(not account_data.get("positions_data") and

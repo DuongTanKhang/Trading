@@ -234,12 +234,20 @@ class BotRuntime:
             setup_tfs=SETUP if auto else (cfg["setup_timeframe"],)
             entry_tfs=ENTRY_TFS
         from .session_calendar import calendar_status,calendar_gate
-        if self.calendar_key!=key or now-self.calendar_at>=5000:
-            self.calendar,self.calendar_status=calendar_status(account_key,symbol,now)
-            self.calendar_key=key;self.calendar_at=now
+        profile=base.get("research_profile") or {}
+        server=(profile.get("metadata") or {}).get("server") or base.get("server") or base.get("_calendar_server")
+        calendar_binding={"slot":slot,"server":server,"fingerprint":profile.get("fingerprint"),
+            "stream_id":stream,"stream_epoch":epoch,"generation":display_generation,
+            "time_proof":base.get("_calendar_time_proof") or {}} if server and profile.get("fingerprint") else None
+        calendar_key=(key,(calendar_binding or {}).get("fingerprint"),
+                      (base.get("_calendar_time_proof") or {}).get("status"))
+        if self.calendar_key!=calendar_key or now-self.calendar_at>=5000:
+            self.calendar,self.calendar_status=calendar_status(account_key,symbol,now,binding=calendar_binding)
+            self.calendar_key=calendar_key;self.calendar_at=now
         calendar=self.calendar
         calendar_ok,calendar_reason,_=calendar_gate(calendar,now)
-        self.execution_facts.update(calendar_ok=calendar_ok,calendar_reason=calendar_reason)
+        self.execution_facts.update(calendar_ok=calendar_ok,calendar_reason=calendar_reason,
+                                    calendar_detail=self.calendar_status)
         if cfg.get("compare_styles") and not self.research_style:
             read=self.compare_styles(dict(slot=slot,account_key=account_key,symbol=symbol,stream=stream,epoch=epoch,
                 display_generation=display_generation,read=read,info=info,tick=tick,account=account,ledger=ledger,
@@ -592,12 +600,13 @@ class BotRuntime:
                         command=self.store.command(*key)
                         from .session_calendar import load_calendar,calendar_gate
                         stamp=int(time.time()*1000)
-                        live_calendar=load_calendar(account_key,symbol,stamp)
+                        live_calendar=load_calendar(account_key,symbol,stamp,binding=calendar_binding)
                         calendar_valid,_,_=calendar_gate(live_calendar,stamp)
                         return (current["revision"]==cfg["revision"] and current["mode"]=="DEMO_AUTO" and
                                 command and command["nonce"]==self.nonce and command["revision"]==cfg["revision"] and
                                 command["action"]=="START" and
-                                self.running and self.armed and calendar_valid and rt.status in ("TRIGGERED","CONFIRMED")
+                                self.running and self.armed and calendar_valid and
+                                live_calendar.revision==calendar.revision and rt.status in ("TRIGGERED","CONFIRMED")
                                 and rt.zone.id==candidate.zone_id and int(time.time()*1000)<candidate.expires_at_msc
                                 and strategy_versions.demo_eligible(self.store,*key,cfg)
                                 and (not style or not daily_status()["DEMO"]["block_new_entries"]))

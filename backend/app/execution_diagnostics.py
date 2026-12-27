@@ -56,7 +56,8 @@ def execution_diagnostics(*, facts, cfg, data, armed, running, real):
     add("FEED_UNVERIFIED",facts.get("feed_verified"))
     add("VERSION_NOT_ELIGIBLE",facts.get("version_eligible"))
     add("PROFILE_BINDING_REQUIRED",facts.get("profile_bound"))
-    add("CALENDAR_UNVERIFIED",facts.get("calendar_ok"),reason=facts.get("calendar_reason"))
+    add("CALENDAR_UNVERIFIED",facts.get("calendar_ok"),reason=facts.get("calendar_reason"),
+        calendar_detail=facts.get("calendar_detail"))
     add("ENTRY_CONFIRMATION_REQUIRED",data.get("entry_confirmed"))
     add("SETUP_INVALIDATED",data.get("setup_active"))
     add("PLAN_NOT_READY",True if data.get("plan") else None)

@@ -42,6 +42,34 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(lc.read_json(p)["label"], "thử")
         self.assertEqual(len(list(self.root.iterdir())), 1)
 
+    def test_atomic_metadata_retries_windows_sharing_violation(self):
+        p = self.root / "runtime.json"
+        denied = PermissionError("temporarily locked")
+        denied.winerror = 32
+        replace = os.replace
+        calls = []
+        def flaky(src, dst):
+            calls.append(dst)
+            if len(calls) < 3:
+                raise denied
+            replace(src, dst)
+        with patch.object(lc.os, "replace", side_effect=flaky), patch.object(lc.time, "sleep"):
+            lc.atomic_json(p, {"phase": "READY"})
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(lc.read_json(p)["phase"], "READY")
+
+    def test_log_rotation_sharing_violation_keeps_logging(self):
+        handler = lc.WindowsRotatingFileHandler(self.root / "test.log", maxBytes=10, backupCount=2)
+        denied = PermissionError("temporarily locked")
+        denied.winerror = 32
+        try:
+            with patch.object(lc.RotatingFileHandler, "doRollover", side_effect=denied):
+                handler.doRollover()
+            self.assertGreater(handler.retry_rotation_at, lc.time.monotonic())
+            handler.stream.write("still writable")
+        finally:
+            handler.close()
+
     def test_database_url_validation(self):
         p = self.root / ".env.windows"
         p.write_text("DATABASE_URL=sqlite:///bad", encoding="utf-8")
