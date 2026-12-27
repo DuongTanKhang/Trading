@@ -29,10 +29,12 @@ def template(stamp):
 
 
 def context(stamp):
+    from app.broker_calendar.native import request_id
     return {"slot": "smc", "account": "account", "server": "HFMarketsGlobal-Demo4", "symbol": "#BTCUSD",
             "fingerprint": "fp", "scope": scope_id("account", "HFMarketsGlobal-Demo4", "#BTCUSD", "fp", "smc"),
             "identity": {"fingerprint": "fp", "stream_id": "s", "stream_epoch": 2, "generation": 3,
-                         "request_id": "request"}, "template": template(stamp), "real": False}
+                         "request_id": request_id("account","HFMarketsGlobal-Demo4","#BTCUSD","s",2,3)},
+            "template": template(stamp), "real": False}
 
 
 def documents(stamp):
@@ -208,10 +210,11 @@ def test_source_failure_reports_exact_url_and_retry(tmp_path):
                side_effect=SourceError("SOURCE_TLS_OR_NETWORK_TIMEOUT")) as fetch:
         svc._run(ctx, False)
         status = repo.head(ctx["scope"])["status"]
-        assert status["failed_url"] == hfm.SCHEDULE
+        assert status["failed_url"] == hfm.SCHEDULE_EN
         assert status["retry_after_msc"] > 0
+        count=fetch.call_count
         svc._run(ctx, True)
-        assert fetch.call_count == 1
+        assert fetch.call_count == count
     assert failure_delay("SOURCE_TLS_OR_NETWORK_TIMEOUT") == 60000
     assert failure_delay("HTTP_403") == 300000
     svc.pool.shutdown()

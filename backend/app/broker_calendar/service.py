@@ -4,6 +4,7 @@ from dataclasses import asdict
 from threading import Lock
 import time
 import uuid
+import random
 from . import compiler
 from .models import DatedCalendarProposal, digest
 from .native import request_id
@@ -18,7 +19,15 @@ TEMPLATE_TTL = 90000
 def failure_delay(reason):
     # Retry transient transport failures sooner. Respect access denials and challenges.
     return 60000 if reason in ("SOURCE_NETWORK_ERROR", "SOURCE_TLS_OR_NETWORK_TIMEOUT",
-                               "SOURCE_TLS_ERROR", "SOURCE_TIMEOUT") else 300000
+        "SOURCE_TLS_ERROR","SOURCE_TIMEOUT","SOURCE_DNS_ERROR","SOURCE_CONNECT_ERROR",
+        "SOURCE_CONNECT_TIMEOUT","SOURCE_READ_TIMEOUT") else 300000
+
+
+def transport_error(reason):
+    return reason.startswith("HTTP_") or reason in (
+        "SOURCE_NETWORK_ERROR","SOURCE_TLS_OR_NETWORK_TIMEOUT","SOURCE_TLS_ERROR","SOURCE_TIMEOUT",
+        "SOURCE_DNS_ERROR","SOURCE_CONNECT_ERROR","SOURCE_CONNECT_TIMEOUT","SOURCE_READ_TIMEOUT",
+        "SOURCE_ACCESS_CHALLENGE","FETCHING_OFFICIAL_SCHEDULE")
 
 
 def now_ms():
@@ -145,7 +154,7 @@ class CalendarService:
             if entry and now_ms()-entry[0] < (60000 if force else SOURCE_TTL):
                 return entry[1]
             failure = self.failures.get(url)
-            if failure and now_ms()-failure[0] < failure_delay(failure[1]):
+            if failure and now_ms() < failure[2]:
                 raise SourceError(failure[1])
             if url in self.fetching:
                 raise SourceError("FETCHING_OFFICIAL_SCHEDULE")
@@ -160,11 +169,52 @@ class CalendarService:
             return result
         except SourceError as exc:
             with self.lock:
-                self.failures[url] = (now_ms(), str(exc))
+                stamp=now_ms()
+                self.failures[url] = (stamp,str(exc),stamp+int(failure_delay(str(exc))*random.uniform(.8,1.2)))
             raise
         finally:
             with self.lock:
                 self.fetching.discard(url)
+
+    def source(self, role, ctx, group, force=False):
+        from .sources import enrich
+        urls=hfm.ROLE_URLS[role]
+        error=None
+        failed_url=urls[0]
+        for url in urls:
+            try:
+                doc,raw=self._fetch(url,hfm.URLS,force)
+                doc=enrich(doc,raw,role,group,ctx["symbol"])
+                self.repo.put_document(doc,raw)
+                return (doc,raw),{"role":role,"state":"DIRECT_HTTPS","url":doc.url,
+                    "origin":doc.origin,
+                    "retrieved_at_msc":doc.retrieved_at_msc,"expires_at_msc":doc.expires_at_msc,
+                    "last_modified":doc.last_modified,"checked_at_msc":now_ms()}
+            except SourceError as exc:
+                error=str(exc)
+                failed_url=url
+                # Do not try another locale to circumvent a denial or challenge.
+                if error not in ("SOURCE_TLS_OR_NETWORK_TIMEOUT","SOURCE_CONNECT_TIMEOUT",
+                                  "SOURCE_READ_TIMEOUT","SOURCE_TIMEOUT","SOURCE_CONNECT_ERROR","SOURCE_DNS_ERROR"):
+                    break
+        if error and transport_error(error):
+            cached=self.repo.cached_source(role,ctx["scope"],now_ms())
+            if cached:
+                doc,raw=cached
+                # A cache hit retains its original capture and expiry.
+                enrich(doc,raw,role,group,ctx["symbol"])
+                return cached,{"role":role,"state":"CACHE_VALID","url":doc.url,"reason":error,
+                    "origin":doc.origin,
+                    "retrieved_at_msc":doc.retrieved_at_msc,"expires_at_msc":doc.expires_at_msc,
+                    "last_modified":doc.last_modified,"failed_url":failed_url,"checked_at_msc":now_ms()}
+        expired=any(r.get("expires_at_msc",0)<=now_ms() and
+            (not r.get("verified_scope") or r["verified_scope"]==ctx["scope"])
+            for r in self.repo.source_events(role))
+        with self.lock:
+            failure=self.failures.get(failed_url)
+        return None,{"role":role,"state":("SOURCE_EXPIRED" if expired else "NEEDS_IMPORT")
+            if error and transport_error(error) else "SOURCE_CONFLICT","url":failed_url,
+            "reason":error,"checked_at_msc":now_ms(),"retry_after_msc":failure[2] if failure else None}
 
     def _run(self, ctx, force):
         scope = ctx["scope"]
@@ -174,6 +224,8 @@ class CalendarService:
         material = None
         fetched, attempted = [], []
         failed_url = None
+        role_states=[]
+        regular=[]
         try:
             group = hfm.asset_group(ctx["symbol"], ctx["metadata"])
             if not hfm.matches_server(ctx["server"]) or not group:
@@ -183,17 +235,56 @@ class CalendarService:
             elif not clock_matches(ctx["template"]):
                 status = {"state": "WAIT_NATIVE_CLOCK", "invalidates": True}
             else:
-                def fetch(url, allowed):
-                    nonlocal failed_url
-                    attempted.append(url)
-                    try:
-                        item = self._fetch(url, allowed, force)
-                    except SourceError:
-                        failed_url = url
-                        raise
-                    fetched.append(asdict(item[0]))
-                    return item
+                if self.collect is hfm.collect:
+                    by_url={}
+                    errors=[]
+                    for role in hfm.roles(group,ctx["symbol"]):
+                        item,detail=self.source(role,ctx,group,force)
+                        role_states.append(detail)
+                        attempted.append(detail["url"])
+                        if item:
+                            by_url[hfm.ROLE_URLS[role][0]]=item
+                            fetched.append(asdict(item[0]))
+                        else:
+                            errors.append(detail)
+                    if (group=="Cryptos" and hfm.CRYPTO in by_url and hfm.CONTACT in by_url
+                            and all(transport_error(e.get("reason") or "") for e in errors)):
+                        try:
+                            crypto,contact=by_url[hfm.CRYPTO][1],by_url[hfm.CONTACT][1]
+                            standing=hfm.standing_rule(crypto,contact)
+                            maintenance=hfm.maintenance(crypto,contact)
+                            offset,overrides=(hfm.parse_schedule(by_url[hfm.SCHEDULE][1],group,ctx["symbol"])
+                                if hfm.SCHEDULE in by_url else (None,[]))
+                            regular=compiler.regular_research(ctx["template"],overrides,offset,maintenance,
+                                now_ms(),[d["sha256"] for d in fetched],standing)
+                        except (SourceError,ValueError):
+                            regular=[]
+                    if errors:
+                        first=next((e for e in errors if not transport_error(e.get("reason") or "")),errors[0])
+                        failed_url=first["url"]
+                        raise SourceError(first.get("reason") or "SOURCE_MISSING")
+                    def fetch(url,allowed):
+                        return by_url[url]
+                else:
+                    def fetch(url, allowed):
+                        nonlocal failed_url
+                        attempted.append(url)
+                        try:
+                            item = self._fetch(url, allowed, force)
+                        except SourceError:
+                            failed_url = url
+                            raise
+                        fetched.append(asdict(item[0]))
+                        return item
                 documents, offset, overrides, maintenance, notices = self.collect(group, ctx["symbol"], fetch=fetch)
+                if group=="Cryptos" and not regular:
+                    raw={doc.role:body for doc,body in documents}
+                    try:
+                        standing=hfm.standing_rule(raw["CRYPTO_HOURS"],raw["CONTACT_HOURS"])
+                        regular=compiler.regular_research(ctx["template"],overrides,offset,maintenance,
+                            now_ms(),[doc.sha256 for doc,_ in documents],standing)
+                    except (SourceError,KeyError):
+                        notices.append("STANDING_RULE_UNSUPPORTED")
                 p = make_proposal(ctx, documents, offset, overrides, maintenance, now_ms(), notices)
                 if not any(end > now_ms() for _, end in p.payload["coverage"]):
                     raise ValueError("COVERAGE_INCOMPLETE")
@@ -215,18 +306,26 @@ class CalendarService:
                           "applicability": "OPERATOR_REVIEW_REQUIRED"}
         except SourceError as exc:
             reason = str(exc)
-            network = reason.startswith("HTTP_") or reason in (
-                "SOURCE_NETWORK_ERROR", "SOURCE_TLS_OR_NETWORK_TIMEOUT", "SOURCE_TLS_ERROR", "SOURCE_TIMEOUT",
-                "SOURCE_ACCESS_CHALLENGE", "FETCHING_OFFICIAL_SCHEDULE")
+            network = transport_error(reason)
             status = {"state": ("FETCHING_OFFICIAL_SCHEDULE" if reason == "FETCHING_OFFICIAL_SCHEDULE"
                       else "OFFICIAL_SOURCE_UNAVAILABLE" if network else "SOURCE_CONFLICT"), "reason": reason,
-                      "invalidates": not network or reason == "SOURCE_ACCESS_CHALLENGE"}
+                      "invalidates": not network}
+            if network and fetched:
+                prior,_=self.repo.approved(scope)
+                if prior:
+                    old=prior[0].get("sources",[])
+                    for doc in fetched:
+                        previous=next((d for d in old if
+                            (d.get("role") and d["role"]==doc.get("role")) or d.get("url")==doc["url"]),None)
+                        if previous and previous["sha256"]!=doc["sha256"]:
+                            status.update(invalidates=True,reason="SOURCE_CHANGED_REVIEW_REQUIRED")
+                            break
             if failed_url:
                 with self.lock:
                     failure = self.failures.get(failed_url)
                 status["failed_url"] = failed_url
                 if failure:
-                    status["retry_after_msc"] = failure[0] + failure_delay(failure[1])
+                    status["retry_after_msc"] = failure[2]
         except (ValueError, KeyError, TypeError, OverflowError) as exc:
             status = {"state": "COVERAGE_INCOMPLETE" if str(exc)=="COVERAGE_INCOMPLETE" else "SOURCE_CONFLICT",
                       "reason": str(exc), "invalidates": True}
@@ -237,6 +336,13 @@ class CalendarService:
             try:
                 if fetched:
                     status["sources"] = fetched
+                if role_states:
+                    status["source_roles"] = role_states
+                if regular:
+                    status["regular_research"] = regular
+                    status["regular_identity"] = ctx["identity"]
+                    status["regular_expires_msc"] = min(d.get("expires_at_msc") or
+                        d["retrieved_at_msc"]+SOURCE_TTL for d in fetched)
                 if attempted:
                     status["source_urls"] = attempted
                     status["provider"] = hfm.VERSION

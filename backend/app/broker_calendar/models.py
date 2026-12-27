@@ -35,6 +35,16 @@ class SourceDocument:
     retrieved_at_msc: int
     etag: str | None
     last_modified: str | None
+    role: str | None = None
+    origin: str = "DIRECT_HTTPS"
+    expires_at_msc: int | None = None
+    captured_at_msc: int | None = None
+    imported_at_msc: int | None = None
+    verified_scope: str | None = None
+    effective_start: str | None = None
+    effective_end: str | None = None
+    review_state: str | None = None
+    original_published_at: str | None = None
 
 
 @dataclass(frozen=True)

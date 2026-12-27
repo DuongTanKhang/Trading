@@ -119,30 +119,61 @@ class ProfileMonitor:
     def __init__(self, store=None):
         from .auto_cost_model import CostMonitor
         self.store=store or EvidenceStore()
-        self.costs=CostMonitor(self.store);self.cache={};self.spreads={};self.normalized_spreads={}
+        self.costs=CostMonitor(self.store);self.cache={};self.spreads={}
+        self.quote_buffers={}
 
-    def observe_normalized(self, key, tick, info, now, scope, fingerprint, session):
-        """Return the prior baseline before ingesting the current quote."""
+    def ingest_quote(self, key, tick, info, now, *, profile, stream, epoch, generation,
+                     clock, session=None, verified=False):
+        """Collect raw quotes independently. Only a verified segment can qualify them."""
         from collections import deque
         from .spread_policy import make_spread_quote
+        valid=bool(verified and profile and profile.get("fingerprint") and profile.get("scope")
+            and clock and clock.get("status")=="VERIFIED" and clock.get("binding")
+            and clock.get("mapping_verified") is True and type(clock.get("time_offset_ms")) is int
+            and type(clock.get("observed_server_offset_ms")) is int and stream)
+        identity=((key,profile["fingerprint"],profile["scope"],stream,epoch,generation,clock["binding"],
+                   clock["time_offset_ms"],clock["observed_server_offset_ms"]) if valid else None)
+        for old in list(self.quote_buffers):
+            if old[0]==key and old!=identity:
+                del self.quote_buffers[old]
+        if not valid:return None,None
         try:
             quote=make_spread_quote(tick,info,now,30000)
-            q=self.normalized_spreads.setdefault(key,deque(maxlen=10000))
-            if q and (quote.time_msc<q[-1][0] or quote.time_msc-q[-1][0]>30000):q.clear()
-            while q and (now-q[0][0]>900000 or q[0][0]<session.start_msc):q.popleft()
-            prior=[(t,v) for t,v in q if t<quote.time_msc]
-            values=sorted(v for _,v in prior)
-            result=None
-            if values:
-                result={"scope":scope,"fingerprint":fingerprint,"count":len(values),
-                    "p50_bps":str(values[(len(values)-1)//2]),
-                    "p95_bps":str(values[min(len(values)-1,(len(values)*95+99)//100-1)]),
-                    "session_start_msc":session.start_msc,"session_end_msc":session.end_msc,
-                    "observed_at_msc":now,"last_tick_msc":prior[-1][0],"source":"OBSERVED_BID_ASK",
-                    "coverage_ms":prior[-1][0]-prior[0][0]}
-            if not q or quote.time_msc>q[-1][0]:q.append((quote.time_msc,quote.bps))
-            return result
-        except (AttributeError,ValueError,ArithmeticError,TypeError):return None
+        except (AttributeError,ValueError,ArithmeticError,TypeError):
+            self.quote_buffers.pop(identity,None)
+            return None,None
+        # Bound inactive identities and never bridge a clock reversal or a feed gap.
+        for old,q in list(self.quote_buffers.items()):
+            if not q or now-q[-1][1]>900000:
+                del self.quote_buffers[old]
+        if identity not in self.quote_buffers and len(self.quote_buffers)>=32:
+            oldest=min(self.quote_buffers,key=lambda k:self.quote_buffers[k][-1][1])
+            del self.quote_buffers[oldest]
+        q=self.quote_buffers.setdefault(identity,deque(maxlen=10000))
+        if q and (quote.time_msc<q[-1][0].time_msc or quote.time_msc-q[-1][0].time_msc>30000):
+            q.clear()
+        while q and now-q[0][0].time_msc>900000:
+            q.popleft()
+        # The quote being evaluated is excluded even if it was seen on a prior poll.
+        prior=[(v,received) for v,received in q if v.time_msc<quote.time_msc]
+        def summary(samples):
+            if not samples:return None
+            values=sorted(v.bps for v,_ in samples)
+            return {"count":len(samples),"p50_bps":str(values[(len(values)-1)//2]),
+                "p95_bps":str(values[min(len(values)-1,(len(values)*95+99)//100-1)]),
+                "coverage_ms":samples[-1][0].time_msc-samples[0][0].time_msc,
+                "observed_at_msc":samples[-1][1],"last_tick_msc":samples[-1][0].time_msc,
+                "source":"OBSERVED_BID_ASK"}
+        qualified=None
+        if session and session.start_msc<=now<session.end_msc:
+            selected=[(v,r) for v,r in prior if session.start_msc<=v.time_msc<session.end_msc]
+            qualified=summary(selected)
+            if qualified:
+                qualified.update(scope=profile["scope"],fingerprint=profile["fingerprint"],
+                    session_start_msc=session.start_msc,session_end_msc=session.end_msc)
+        if not q or quote.time_msc>q[-1][0].time_msc:q.append((quote,now))
+        raw=summary(list(q))
+        return raw,qualified
 
     def observe_spread(self,key,tick,point,now_msc,summary=True,session_start_msc=None):
         from collections import deque
@@ -184,20 +215,22 @@ class ProfileMonitor:
         return profile
 
 
-def session_spread(monitor,bot,key,tick,point,now,*,info=None,profile=None,stream=None,epoch=None,
-                   verified=True,time_offset=None):
-    """Return observations only for the verified account's current trading segment."""
-    if not verified:
-        for identity in list(monitor.normalized_spreads):
-            if identity[0]==key:del monitor.normalized_spreads[identity]
-        return None
-    if bot.calendar_key!=key or not bot.calendar:return None
-    session=bot.calendar.session_at(now)
-    if not session:return None
-    normalized=None
-    if info is not None and profile and profile.get("fingerprint"):
-        identity=(key,profile["fingerprint"],stream,epoch,session.start_msc,time_offset)
-        normalized=monitor.observe_normalized(identity,tick,info,now,profile["scope"],profile["fingerprint"],session)
-    summary=monitor.observe_spread(key,tick,point,now,session_start_msc=session.start_msc)
-    if summary and normalized:summary.update(normalized)
-    return {**summary,"session_end_msc":session.end_msc} if summary else None
+def session_telemetry(monitor,bot,key,tick,info,now,*,profile,stream,epoch,generation,clock,verified):
+    """Qualify buffered quotes only against the current verified calendar binding."""
+    expected=(key,(profile or {}).get("fingerprint"),"VERIFIED",stream,epoch,generation,
+              (clock or {}).get("binding"),(clock or {}).get("time_offset_ms"))
+    session=None
+    if verified and bot.calendar and bot.calendar_key==expected:
+        session=bot.calendar.session_at(now)
+    raw,qualified=monitor.ingest_quote(key,tick,info,now,profile=profile,stream=stream,epoch=epoch,
+        generation=generation,clock=clock,session=session,verified=verified)
+    status=("TIME_BASIS_UNVERIFIED" if not verified or (clock or {}).get("status")!="VERIFIED"
+            else "CALENDAR_UNVERIFIED" if not session else "WAIT_SPREAD_WARMUP")
+    if qualified:
+        from .spread_policy import make_spread_quote,check_distribution
+        try:
+            quote=make_spread_quote(tick,info,now,30000)
+            decision=check_distribution(quote,qualified,now,profile["scope"],profile["fingerprint"])
+            status="READY" if decision.passed else decision.code
+        except (ValueError,TypeError,ArithmeticError):status="WAIT_SPREAD_WARMUP"
+    return {"raw":raw,"qualified":qualified,"status":status}

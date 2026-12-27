@@ -175,6 +175,12 @@ def calendar_status(scope, symbol, now, path=None, store=None, binding=None):
                 if not approved:
                     return None,"CALENDAR_REVALIDATION_REQUIRED"
                 p,h=approved
+                from .broker_calendar.native import request_id
+                expected={k:binding.get(k) for k in ("fingerprint","stream_id","stream_epoch","generation")}
+                expected["request_id"]=request_id(scope,server,symbol,expected["stream_id"],
+                                                   expected["stream_epoch"],expected["generation"])
+                if p.get("identity")!=expected:
+                    return None,"CALENDAR_REVALIDATION_REQUIRED"
                 if any(not 0 <= now-d["retrieved_at_msc"] <= SOURCE_TTL for d in p["sources"]):
                     return None,"REFRESH_REQUIRED"
                 t=market.read(binding["slot"],"calendar-template",{}) or {}
@@ -198,6 +204,30 @@ def calendar_status(scope, symbol, now, path=None, store=None, binding=None):
                        "MAINTENANCE_RESTRICTED" if any(a<=now<b for a,b,_ in cal.restrictions) else "MARKET_CLOSED")
                 return cal,state
             legacy,status=_legacy_calendar_status(scope,symbol,now,path,store)
+            if legacy:
+                # Reviewed documents for other brokers still need a current native
+                # binding. Never inherit an approval after a terminal/scope switch.
+                from .broker_calendar.native import request_id
+                t=market.read(binding["slot"],"calendar-template",{}) or {}
+                proof=binding.get("time_proof") or {}
+                rid=request_id(scope,server,symbol,binding.get("stream_id"),
+                               binding.get("stream_epoch"),binding.get("generation"))
+                expected={k:binding.get(k) for k in ("fingerprint","stream_id","stream_epoch","generation")}
+                expected.update(request_id=rid,clock_binding=proof.get("binding"))
+                if (t.get("account_key")!=scope or t.get("server")!=server or t.get("symbol")!=symbol
+                    or any(t.get(k)!=binding.get(k) for k in ("fingerprint","stream_id","stream_epoch","generation"))
+                    or t.get("request_id")!=rid or not 0<=now-t.get("sample_utc_ms",0)<=TEMPLATE_TTL
+                    or not t.get("clock_verified") or proof.get("status")!="VERIFIED"
+                    or not proof.get("binding") or proof["binding"]!=t.get("clock_binding")
+                    or proof.get("observed_server_offset_ms")!=t.get("observed_server_offset_ms")
+                    or abs(t.get("trade_server_ms",0)-t.get("sample_utc_ms",0)
+                           -t.get("observed_server_offset_ms",0))>2000):
+                    return None,"WAIT_NATIVE_CLOCK"
+                rows=json.loads(Path(path or state.ROOT/"broker-calendars.json").read_text(encoding="utf-8-sig"))
+                matches=[r for r in rows if r.get("account_key")==scope and r.get("symbol")==symbol]
+                matches.sort(key=lambda r:(r.get("verified_at_msc",0),r.get("known_at_msc",0)),reverse=True)
+                if not matches or matches[0].get("calendar_binding")!=expected:
+                    return None,"CALENDAR_REVALIDATION_REQUIRED"
             if legacy or not head:
                 return legacy,status
             return None,head.get("status",{}).get("state",status)

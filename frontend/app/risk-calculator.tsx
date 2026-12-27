@@ -63,8 +63,15 @@ export function RiskCalculator({config,setConfig,envelope,bot,slot,session,act}:
     <button onClick={()=>void demoCosts()}>{p.demo_assumption_enabled?"Tắt giả định chi phí DEMO":"Dùng chi phí giả định · chỉ DEMO"}</button>
     <small>Chế độ giả định dùng spread Bid/Ask, đặt commission, fee, swap và slippage bằng 0. Kết quả mô phỏng chưa tính các khoản này.</small>
    </>}
-   {p?.spread_observations&&<small>Spread quan sát · p50 {numberText(p.spread_observations.p50_points)} /
-    p95 {numberText(p.spread_observations.p95_points)} điểm · {p.spread_observations.count} tick</small>}
+   <small>Dữ liệu spread đã quan sát · {p?.spread_telemetry?.raw?.count??0} tick ·
+    {" "}{numberText((p?.spread_telemetry?.raw?.coverage_ms??0)/1000)} giây</small>
+   {p?.spread_telemetry?.raw&&<small>p50 {numberText(p.spread_telemetry.raw.p50_bps)} /
+    p95 {numberText(p.spread_telemetry.raw.p95_bps)} bps</small>}
+   <small>Dữ liệu theo phiên xác minh · {p?.spread_telemetry?.qualified?.count??0} tick</small>
+   <small>Trạng thái · {p?.spread_telemetry?.status==="CALENDAR_UNVERIFIED"?"Chờ xác minh lịch":
+    p?.spread_telemetry?.status==="WAIT_SPREAD_WARMUP"?"Đang làm nóng spread":
+    p?.spread_telemetry?.status==="TIME_BASIS_UNVERIFIED"?"Chờ xác minh thời gian":
+    p?.spread_telemetry?.status==="READY"?"Đủ dữ liệu spread":p?.spread_telemetry?.status||"Đang chờ dữ liệu"}</small>
    {p?.metadata?.missing?.length?<span>Thiếu · {p.metadata.missing.join(", ")}</span>:null}
    <button onClick={()=>void check()}>Kiểm tra nguồn dữ liệu / instrument</button>
    {!bot?.real_read_only&&!envelope?.real_read_only&&<button disabled={!p?.fingerprint||!p?.limits||p?.policy_approved}
@@ -74,6 +81,7 @@ export function RiskCalculator({config,setConfig,envelope,bot,slot,session,act}:
   </div>
   <details className="qt-bot-box"><summary>Spread theo broker</summary>
    <small>{spread?"Spread giá "+numberText(spread.price)+" · "+numberText(spread.points)+" points · "+numberText(spread.bps)+" bps":"Chưa xác minh báo giá"}</small>
+   {spread&&p?.spread_policy&&<small>Spread thực tế · {numberText(spread.bps)} bps / giới hạn {p.spread_policy.max_bps} bps</small>}
    <small>Chính sách · {p?.spread_policy?"NORMALIZED_V1 · "+p.spread_policy.max_bps+" bps":"LEGACY_POINTS_V1 · "+(p?.limits?.max_spread_points??"—")+" points"}</small>
    {spread&&<small>Trần legacy quy đổi tại giá hiện tại · {numberText(spread.legacy_equivalent_bps)} bps</small>}
    {!envelope?.real_read_only&&<><label>Trần cố định (bps) <input inputMode="decimal" value={capBps} onChange={e=>setCapBps(e.target.value)}/></label>

@@ -1,6 +1,7 @@
 """Atomic proposals and approvals, including the original source bytes."""
 import hashlib
 import json
+from dataclasses import asdict
 from ..research_evidence import EvidenceStore
 from .models import digest
 
@@ -20,6 +21,12 @@ class CalendarRepository:
         db.execute("CREATE TABLE IF NOT EXISTS calendar33_heads (scope TEXT PRIMARY KEY, payload TEXT NOT NULL)")
         db.execute("""CREATE TABLE IF NOT EXISTS calendar33_revisions
                    (scope TEXT, generation INTEGER, payload TEXT NOT NULL, PRIMARY KEY(scope,generation))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS calendar34_source_events
+                   (id TEXT PRIMARY KEY, provider TEXT NOT NULL, role TEXT NOT NULL, url TEXT NOT NULL,
+                    sha TEXT NOT NULL, origin TEXT NOT NULL, retrieved INTEGER NOT NULL,
+                    expires INTEGER NOT NULL, scope TEXT, payload TEXT NOT NULL)""")
+        db.execute("""CREATE INDEX IF NOT EXISTS calendar34_source_lookup
+                   ON calendar34_source_events(provider,role,retrieved)""")
 
     def put_document(self, doc, body):
         if hashlib.sha256(body).hexdigest() != doc.sha256:
@@ -27,6 +34,67 @@ class CalendarRepository:
         with self.store.db() as db:
             self.schema(db)
             db.execute("INSERT OR IGNORE INTO calendar33_documents VALUES(?,?)", (doc.sha256, body))
+            if doc.role:
+                from .providers.hfm import VERSION
+                payload=asdict(doc)
+                db.execute("INSERT OR IGNORE INTO calendar34_source_events VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (digest(payload),VERSION,doc.role,doc.url,doc.sha256,doc.origin,doc.retrieved_at_msc,
+                     doc.expires_at_msc or doc.retrieved_at_msc,doc.verified_scope,json.dumps(payload,sort_keys=True)))
+
+    def source_events(self, role):
+        from .providers.hfm import VERSION
+        with self.store.db() as db:
+            self.schema(db)
+            rows=db.execute("""SELECT payload FROM calendar34_source_events
+                WHERE provider=? AND role=? ORDER BY retrieved DESC""",(VERSION,role)).fetchall()
+            return [json.loads(row[0]) for row in rows]
+
+    def cached_source(self, role, scope, now):
+        from .models import SourceDocument
+        from .providers.hfm import ROLE_URLS
+        events=self.source_events(role)
+        first_capture={}
+        for row in events:
+            if row.get("origin")=="OPERATOR_REVIEWED_BROWSER_CAPTURE":
+                sha=row["sha256"]
+                first_capture[sha]=min(first_capture.get(sha,row["retrieved_at_msc"]),row["retrieved_at_msc"])
+        for row in events:
+            if row.get("origin")=="OPERATOR_REVIEWED_BROWSER_CAPTURE":
+                original=first_capture[row["sha256"]]
+                row={**row,"retrieved_at_msc":original,"captured_at_msc":original,
+                     "expires_at_msc":min(row.get("expires_at_msc") or 0,original+21600000)}
+            if (row.get("url") not in ROLE_URLS.get(role, ()) or
+                    row.get("origin") not in ("DIRECT_HTTPS","VERIFIED_HTTP_304","OPERATOR_REVIEWED_BROWSER_CAPTURE") or
+                    not row.get("retrieved_at_msc",0)<=now<min(row.get("expires_at_msc") or 0,
+                                                               row.get("retrieved_at_msc",0)+21600000)):
+                continue
+            if row["origin"]=="OPERATOR_REVIEWED_BROWSER_CAPTURE" and (
+                    row.get("review_state")!="OPERATOR_REVIEWED" or row.get("verified_scope")!=scope):
+                continue
+            raw=self.document(row["sha256"])
+            if raw is not None:
+                return SourceDocument(**row),raw
+        # V3.3 proposals contain the original URL and retrieval time. Recover only
+        # direct HFM evidence with its original expiry, never the import time.
+        from .providers.hfm import VERSION
+        with self.store.db() as db:
+            self.schema(db)
+            proposals=db.execute("SELECT payload FROM calendar33_proposals").fetchall()
+        candidates=[]
+        for (payload,) in proposals:
+            p=json.loads(payload)
+            if p.get("schema")!=3 or p.get("provider")!=VERSION:continue
+            for d in p.get("sources",[]):
+                stamp=d.get("retrieved_at_msc",0)
+                if (not d.get("role") and not d.get("origin") and d.get("url") in ROLE_URLS.get(role,())
+                        and 0<=now-stamp<21600000):
+                    candidates.append((stamp,d))
+        for stamp,d in sorted(candidates,key=lambda x:x[0],reverse=True):
+            raw=self.document(d["sha256"])
+            if raw is not None:
+                return SourceDocument(d["url"],d["sha256"],stamp,d.get("etag"),d.get("last_modified"),
+                                      role=role,expires_at_msc=stamp+21600000,review_state="DIRECT_SOURCE"),raw
+        return None
 
     @staticmethod
     def audit(db, scope, head, method):
@@ -77,13 +145,16 @@ class CalendarRepository:
                     prior = db.execute("SELECT payload FROM calendar33_proposals WHERE id=?",
                                        (head["approved_id"],)).fetchone()
                     old = json.loads(prior[0]) if prior else None
-                    if (old and old["clock_binding"] == proposal["clock_binding"] and
+                    if (old and old.get("identity")==proposal.get("identity") and
+                            old["clock_binding"] == proposal["clock_binding"] and
                             min(d["retrieved_at_msc"] for d in proposal["sources"]) >
                             min(d["retrieved_at_msc"] for d in old["sources"])):
                         head.update(generation=head["generation"]+1, approved_id=pid,
                                     approved_at_msc=proposal["created_at_msc"])
                         self.audit(db, scope, head, "SAME_MATERIAL_RENEWAL")
-            else:
+                    elif old and old.get("identity")!=proposal.get("identity"):
+                        head["blocked"]=True
+            elif status.get("state") not in ("OFFICIAL_SOURCE_UNAVAILABLE","FETCHING_OFFICIAL_SCHEDULE"):
                 head.pop("proposal_id", None)
             # A failed fetch alone does not revoke unexpired approved evidence.
             if material is not None and head.get("approved_material") != material:

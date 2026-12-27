@@ -80,6 +80,15 @@ class CalendarImport(BaseModel):
     document_base64:str=Field(max_length=2_666_672)
     confirmation:str
 
+class CalendarDocumentImport(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    scope:str=Field(min_length=64,max_length=64)
+    role:str=Field(max_length=40)
+    url:str=Field(max_length=300)
+    captured_at_msc:int=Field(gt=0)
+    html_base64:str=Field(max_length=2_666_672)
+    confirmation:str
+
 @router.get("/api/demo/{slot}/calendar")
 def get_calendar(slot:str):
     key,view,real,_=scope(slot)
@@ -95,6 +104,22 @@ def get_calendar(slot:str):
     from .broker_calendar.repository import CalendarRepository
     head=CalendarRepository().head(ctx["scope"]) if ctx else None
     head=head or {}
+    detail=head.get("status") or {}
+    from .broker_calendar.providers import hfm
+    group=hfm.asset_group(ctx["symbol"],ctx["metadata"]) if ctx else None
+    supported=bool(ctx and group and hfm.matches_server(ctx["server"]))
+    role_details={r["role"]:r for r in detail.get("source_roles",[])}
+    roles=[{**role_details.get(role,{"role":role,"state":"PENDING","url":hfm.ROLE_URLS[role][0]}),
+            "urls":list(hfm.ROLE_URLS[role])} for role in hfm.roles(group,ctx["symbol"])] if supported else []
+    from .broker_calendar.service import clock_matches
+    proof=(ctx or {}).get("time_proof") or {}
+    regular=detail.get("regular_research",[]) if (ctx and clock_matches(ctx.get("template"))
+        and proof.get("status")=="VERIFIED" and proof.get("binding")==ctx["template"].get("clock_binding")
+        and detail.get("regular_identity")==ctx["identity"] and now<detail.get("regular_expires_msc",0)) else []
+    from datetime import datetime,timezone
+    from .broker_calendar.compiler import server_offset
+    utc_day=datetime.fromtimestamp(now/1000,timezone.utc).date()
+    off=server_offset(utc_day) if supported and template.get("clock_verified") else None
     proposal=service.repo.proposal(head["proposal_id"]) if head.get("proposal_id") else None
     if proposal and proposal.get("identity")!=(ctx or {}).get("identity"):proposal=None
     approved,_=service.repo.approved(ctx["scope"]) if ctx else (None,None)
@@ -116,13 +141,43 @@ def get_calendar(slot:str):
             "reason":(head.get("status") or {}).get("reason"),
             "failed_url":(head.get("status") or {}).get("failed_url"),
             "retry_after_msc":(head.get("status") or {}).get("retry_after_msc"),
+            "source_roles":roles,"import_scope":ctx["scope"] if supported and not real else None,
+            "regular_research":regular,"utc_now_msc":now,
+            "broker_date":datetime.fromtimestamp(now/1000+off,timezone.utc).date().isoformat() if off is not None else None,
             "maintenance_conflict":(head.get("status") or {}).get("maintenance_conflict",False),
             "sources":(head.get("status") or {}).get("sources",[]),
             "source_urls":(head.get("status") or {}).get("source_urls",[]),
             "notices":(head.get("status") or {}).get("notices",[]),
-            "proposal_id":head.get("proposal_id") if proposal else None,
+            "proposal_id":head.get("proposal_id") if proposal and detail.get("state")=="PROPOSAL_READY" else None,
             "approved_revision":head.get("generation") if head.get("approved_id") else None,
             "real_read_only":real}
+
+@router.post("/api/demo/{slot}/calendar/documents/import")
+def import_calendar_document(slot:str,body:CalendarDocumentImport,request:Request):
+    import base64,binascii
+    local(request)
+    _,view,real,_=scope(slot)
+    from .broker_calendar.service import context_for,service,now_ms
+    from .broker_calendar.providers import hfm
+    from .broker_calendar.sources import browser_capture
+    ctx=context_for(slot)
+    if real or not view.get("demo_verified") or not ctx or ctx["scope"]!=body.scope:
+        raise HTTPException(409,"CURRENT_DEMO_SCOPE_REQUIRED")
+    group=hfm.asset_group(ctx["symbol"],ctx["metadata"])
+    if not hfm.matches_server(ctx["server"]) or not group or body.role not in hfm.roles(group,ctx["symbol"]):
+        raise HTTPException(422,"SOURCE_ROLE_UNSUPPORTED")
+    if body.confirmation!="REVIEWED OFFICIAL BROWSER CAPTURE":
+        raise HTTPException(422,"SOURCE_REVIEW_REQUIRED")
+    try:
+        raw=base64.b64decode(body.html_base64,validate=True)
+        doc=browser_capture(service.repo,role=body.role,url=body.url,raw=raw,captured=body.captured_at_msc,
+                            now=now_ms(),scope=ctx["scope"],group=group,symbol=ctx["symbol"])
+    except (ValueError,binascii.Error,UnicodeError) as exc:bad(exc)
+    with service.lock:
+        service.attempts.pop(ctx["scope"],None)
+    _,queued=service.ensure(ctx,force=True)
+    return {"state":"SOURCE_CAPTURE_RECORDED","sha256":doc.sha256,"queued":queued,
+            "expires_at_msc":doc.expires_at_msc}
 
 @router.post("/api/demo/{slot}/calendar/refresh")
 def refresh_calendar(slot:str,request:Request):
@@ -202,6 +257,14 @@ def import_calendar(slot:str,body:CalendarImport,request:Request):
     if real or not view.get("demo_verified"):raise HTTPException(403,"VERIFIED_DEMO_REQUIRED")
     p=research_profile(slot,key,view)
     if not p or p.get("fingerprint")!=body.fingerprint:raise HTTPException(409,"CURRENT_INSTRUMENT_REQUIRED")
+    from .broker_calendar.service import context_for
+    ctx=context_for(slot)
+    template=(ctx or {}).get("template") or {}
+    proof=(ctx or {}).get("time_proof") or {}
+    if (not ctx or not template.get("clock_verified") or proof.get("status")!="VERIFIED"
+        or not proof.get("binding") or proof["binding"]!=template.get("clock_binding")
+        or proof.get("observed_server_offset_ms")!=template.get("observed_server_offset_ms")):
+        raise HTTPException(409,"VERIFIED_NATIVE_CLOCK_REQUIRED")
     if body.confirmation!="APPROVE DATED CALENDAR":raise HTTPException(422,"EXPLICIT_CALENDAR_APPROVAL_REQUIRED")
     import base64,binascii
     from .session_calendar import install_reviewed_calendar
@@ -209,7 +272,8 @@ def import_calendar(slot:str,body:CalendarImport,request:Request):
         doc=base64.b64decode(body.document_base64,validate=True)
         if body.row.get("account_key",key[0])!=key[0] or body.row.get("symbol",key[2])!=key[2]:
             raise ValueError("CALENDAR_SCOPE_MISMATCH")
-        row={**body.row,"account_key":key[0],"symbol":key[2],"verified":True}
+        row={**body.row,"account_key":key[0],"symbol":key[2],"verified":True,
+             "calendar_binding":{**ctx["identity"],"clock_binding":proof["binding"]}}
         state.command(slot,False)
         digest=install_reviewed_calendar(row,doc,key[0],key[2],int(time.time()*1000))
     except (ValueError,binascii.Error) as exc:bad(exc)

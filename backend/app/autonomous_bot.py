@@ -240,7 +240,9 @@ class BotRuntime:
             "stream_id":stream,"stream_epoch":epoch,"generation":display_generation,
             "time_proof":base.get("_calendar_time_proof") or {}} if server and profile.get("fingerprint") else None
         calendar_key=(key,(calendar_binding or {}).get("fingerprint"),
-                      (base.get("_calendar_time_proof") or {}).get("status"))
+                      (base.get("_calendar_time_proof") or {}).get("status"),stream,epoch,display_generation,
+                      (base.get("_calendar_time_proof") or {}).get("binding"),
+                      (base.get("_calendar_time_proof") or {}).get("time_offset_ms"))
         if self.calendar_key!=calendar_key or now-self.calendar_at>=5000:
             self.calendar,self.calendar_status=calendar_status(account_key,symbol,now,binding=calendar_binding)
             self.calendar_key=calendar_key;self.calendar_at=now

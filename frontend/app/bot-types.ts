@@ -50,6 +50,8 @@ export type BotSnapshot={slot:string;symbol:string;stream_id:string;stream_epoch
 export type ExecutionCheck={code:string;passed:boolean|null;details:Record<string,unknown>;label_vi?:string;
  group?:string;status?:string;required_for_entry?:boolean;observed?:unknown;required_value?:unknown;source?:unknown};
 export type ResearchProfile={status:string;symbol:string;scope?:string;fingerprint?:string;binding?:string|null;
+ spread_telemetry?:{raw:{count:number;coverage_ms:number;p50_bps:string;p95_bps:string}|null;
+  qualified:{count:number;coverage_ms:number;p50_bps:string;p95_bps:string}|null;status:string}|null;
  spread_policy?:{id:string;mode:string;max_bps:string;max_price?:string|null}|null;
  policy_approved?:boolean;research_only?:boolean;demo_assumption_enabled?:boolean;cost_scope?:string;limits?:Record<string,string>|null;
  metadata?:{account_currency?:string;server?:string;missing?:string[];specifications?:Record<string,string>};

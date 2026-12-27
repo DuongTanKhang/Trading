@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from urllib.error import HTTPError, URLError
 import ssl
+import socket
 import time
 from ..models import SourceDocument
 
@@ -130,20 +131,25 @@ def fetch_public(url, allowed, opener=None):
             raw = response.read(MAX_BYTES + 1)
             if len(raw) > MAX_BYTES:
                 raise SourceError("SOURCE_TOO_LARGE")
-            if b"<title>Just a moment" in raw[:8192]:
+            if any(marker in raw[:16384].lower() for marker in
+                   (b"<title>just a moment",b"cf-chl-",b"attention required! | cloudflare")):
                 raise SourceError("SOURCE_ACCESS_CHALLENGE")
-            doc = SourceDocument(url, hashlib.sha256(raw).hexdigest(), int(time.time()*1000),
+            doc = SourceDocument(response.geturl(), hashlib.sha256(raw).hexdigest(), int(time.time()*1000),
                                  response.headers.get("ETag"), response.headers.get("Last-Modified"))
             return doc, raw
     except HTTPError as exc:
         raise SourceError("HTTP_" + str(exc.code)) from None
     except URLError as exc:
+        if isinstance(exc.reason, socket.gaierror):
+            raise SourceError("SOURCE_DNS_ERROR") from None
         if isinstance(exc.reason, TimeoutError):
-            raise SourceError("SOURCE_TLS_OR_NETWORK_TIMEOUT") from None
+            message=str(exc.reason).lower()
+            raise SourceError("SOURCE_TLS_OR_NETWORK_TIMEOUT" if "handshake" in message
+                              else "SOURCE_CONNECT_TIMEOUT") from None
         if isinstance(exc.reason, ssl.SSLError):
             raise SourceError("SOURCE_TLS_ERROR") from None
-        raise SourceError("SOURCE_NETWORK_ERROR") from None
+        raise SourceError("SOURCE_CONNECT_ERROR") from None
     except TimeoutError:
-        raise SourceError("SOURCE_TIMEOUT") from None
+        raise SourceError("SOURCE_READ_TIMEOUT") from None
     except OSError:
         raise SourceError("SOURCE_NETWORK_ERROR") from None

@@ -5,10 +5,13 @@ from .base import SourceError, fetch_public, parse_html
 from ..models import HolidayOverride
 
 SCHEDULE = "https://www.hfm.com/int/vn/trading-instruments/trading-hours"
+SCHEDULE_EN = "https://www.hfm.com/int/en/trading-instruments/trading-hours"
 CRYPTO = "https://www.hfm.com/int/en/trading-instruments/cryptocurrency"
 CONTACT = "https://www.hfm.com/int/en/contact-us"
 PRODUCT = "https://www.hfm.com/int/vn/trading-instruments/single-product?symbol=%23BTCUSD"
-URLS = frozenset((SCHEDULE, CRYPTO, CONTACT, PRODUCT))
+URLS = frozenset((SCHEDULE, SCHEDULE_EN, CRYPTO, CONTACT, PRODUCT))
+ROLE_URLS = {"HOLIDAY_SCHEDULE": (SCHEDULE, SCHEDULE_EN), "CRYPTO_HOURS": (CRYPTO,),
+             "CONTACT_HOURS": (CONTACT,), "PRODUCT_SPEC": (PRODUCT,)}
 VERSION = "hfm-public-v1"
 RULE = "HFM_LAST_SUNDAY_MAR_OCT_V1"
 DATE = re.compile(r"\b(\d{2}/\d{2}/\d{4})\b")
@@ -136,7 +139,7 @@ def collect(group, symbol, fetch=fetch_public):
     if symbol == "#BTCUSD":
         urls.append(PRODUCT)
     documents = [fetch(url, URLS) for url in urls]
-    raw = {doc.url: body for doc, body in documents}
+    raw = {url: body for url, (_, body) in zip(urls, documents)}
     if symbol == "#BTCUSD":
         product = " ".join(" ".join(parse_html(raw[PRODUCT]).text).split()).casefold()
         if "#btcusd" not in product or "bitcoin vs us dollar" not in product:
@@ -145,3 +148,39 @@ def collect(group, symbol, fetch=fetch_public):
     offset, overrides = parse_schedule(raw[SCHEDULE], group, symbol, notices)
     maintenance_windows = maintenance(raw[CRYPTO], raw[CONTACT]) if group == "Cryptos" else []
     return documents, offset, overrides, maintenance_windows, notices
+
+
+def roles(group, symbol):
+    return (["HOLIDAY_SCHEDULE"] + (["CRYPTO_HOURS", "CONTACT_HOURS"] if group == "Cryptos" else [])
+            + (["PRODUCT_SPEC"] if symbol == "#BTCUSD" else []))
+
+
+def standing_rule(crypto, contact):
+    """Corroborate the standing rule without asserting complete holiday coverage."""
+    texts=[" ".join(" ".join(parse_html(raw).text).split()) for raw in (crypto, contact)]
+    if (not re.search(r"Crypto trading remains available 24/7", texts[0], re.I)
+            or not re.search(r"Cryptocurrency pairs are tradable 24/7", texts[1], re.I)
+            or not all(re.search(r"GMT\+2", t, re.I) and re.search(r"GMT\+3", t, re.I) for t in texts)):
+        raise SourceError("STANDING_RULE_UNSUPPORTED")
+    return True
+
+
+def validate_role(role, raw, group, symbol):
+    if role == "HOLIDAY_SCHEDULE":
+        parse_schedule(raw, group, symbol)
+    elif role == "CRYPTO_HOURS":
+        text=" ".join(" ".join(parse_html(raw).text).split())
+        if not re.search(r"Crypto trading remains available 24/7", text, re.I) or not re.search(
+                r"maintenance.*?every Sunday between \d\d:\d\d and \d\d:\d\d", text, re.I):
+            raise SourceError("CRYPTO_SOURCE_UNSUPPORTED")
+    elif role == "CONTACT_HOURS":
+        text=" ".join(" ".join(parse_html(raw).text).split())
+        if not re.search(r"Cryptocurrency pairs are tradable 24/7", text, re.I) or not re.search(
+                r"break on Sundays from \d\d:\d\d to \d\d:\d\d", text, re.I):
+            raise SourceError("CONTACT_SOURCE_UNSUPPORTED")
+    elif role == "PRODUCT_SPEC":
+        text=" ".join(" ".join(parse_html(raw).text).split()).casefold()
+        if "#btcusd" not in text or "bitcoin vs us dollar" not in text:
+            raise SourceError("PRODUCT_MAPPING_UNSUPPORTED")
+    else:
+        raise SourceError("SOURCE_ROLE_UNSUPPORTED")

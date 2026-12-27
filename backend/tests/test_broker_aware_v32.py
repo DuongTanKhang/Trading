@@ -102,8 +102,10 @@ class BrokerAwareTests(unittest.TestCase):
     def test_baseline_precedes_current_tick_and_deduplicates(self):
         monitor=ProfileMonitor(self.evidence)
         session=NS(start_msc=10000,end_msc=200000)
-        read=lambda q:monitor.observe_normalized(("a","smc","X","fp","stream",1),q,spec(),q.time_msc,
-                                                "scope","fp",session)
+        read=lambda q:monitor.ingest_quote(("a","smc","X"),q,spec(),q.time_msc,
+            profile={"scope":"scope","fingerprint":"fp"},stream="stream",epoch=1,generation=1,
+            clock={"status":"VERIFIED","mapping_verified":True,"binding":"clock","time_offset_ms":0,
+                   "observed_server_offset_ms":7200000},session=session,verified=True)[1]
         self.assertIsNone(read(tick(stamp=99000)))
         self.assertIsNone(read(tick(stamp=99000)))
         baseline=read(tick(100,110,100000))

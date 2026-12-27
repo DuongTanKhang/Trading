@@ -156,3 +156,31 @@ def compile_calendar(template, overrides, published_offset, maintenance):
     return {"sessions": merge_adjacent(sessions), "quote_sessions": merge_adjacent(quotes), "coverage": coverage,
             "restrictions": restrictions, "uncovered_transition_dates": skipped,
             "timezone_rule": RULE, "native_bars": []}
+
+
+def regular_research(template, overrides, published_offset, maintenance, now, sources, standing):
+    """Provisional display only. Never returned as execution coverage."""
+    from .models import HolidayOverride
+    if not standing:
+        return []
+    utc_day=datetime.fromtimestamp(now/1000,timezone.utc).date()
+    offset=server_offset(utc_day)
+    if offset is None:return []
+    first=datetime.fromtimestamp(now/1000+offset,timezone.utc).date()
+    explicit={o.day:o for o in overrides}
+    result=[]
+    for delta in range(7):
+        day=first+timedelta(days=delta)
+        off=server_offset(day)
+        if off is None:continue
+        row=explicit.get(day.isoformat())
+        # Published overrides retain their published timezone and are compiled separately.
+        if row and off!=published_offset:continue
+        candidate=row or HolidayOverride(day.isoformat(),"NO_CHANGE")
+        compiled=compile_calendar(template,[candidate],off,maintenance)
+        result.append({"day":day.isoformat(),"grade":"DATED_OVERRIDE_EVIDENCE" if row else
+            "REGULAR_SESSION_PROPOSAL","execution_qualified":False,
+            "reason":None if row else "INCOMPLETE_EXCEPTION_COVERAGE",
+            "sessions":compiled["sessions"],"quote_sessions":compiled["quote_sessions"],
+            "restrictions":compiled["restrictions"],"source_hashes":list(sources)})
+    return result

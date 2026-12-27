@@ -10,6 +10,11 @@ type CalendarView={status:string;source:string|null;verified_at_msc:number|null;
  failed_url:string|null;retry_after_msc:number|null;
  sources:{url:string;sha256:string;retrieved_at_msc:number}[];
  source_urls:string[];
+ source_roles:{role:string;state:string;url:string;urls:string[];reason?:string;origin?:string;failed_url?:string;
+  retrieved_at_msc?:number;expires_at_msc?:number;last_modified?:string;checked_at_msc?:number;retry_after_msc?:number}[];
+ import_scope:string|null;broker_date:string|null;utc_now_msc:number;
+ regular_research:{day:string;grade:string;reason:string|null;execution_qualified:boolean;
+  sessions:{start_msc:number;end_msc:number}[];restrictions:[number,number,string][]}[];
  notices:string[];
  coverage:number[][];restrictions:[number,number,string][];
  proposal_id:string|null;approved_revision:number|null;real_read_only:boolean};
@@ -35,6 +40,16 @@ const labels:Record<string,string>={
  REFRESH_REQUIRED:"Cần cập nhật nguồn",
  CALENDAR_REVALIDATION_REQUIRED:"Cần đối chiếu và xác nhận lại"
 };
+const roleLabels:Record<string,string>={HOLIDAY_SCHEDULE:"Lịch ngoại lệ ngày lễ",
+ CRYPTO_HOURS:"Giờ crypto",CONTACT_HOURS:"Giờ giao dịch liên hệ",PRODUCT_SPEC:"Thông số sản phẩm"};
+const sourceLabels:Record<string,string>={DIRECT_HTTPS:"Đã tải trực tiếp",CACHE_VALID:"Cache còn hạn",
+ NEEDS_IMPORT:"Cần tải hoặc nhập HTML",SOURCE_EXPIRED:"Nguồn hết hạn",SOURCE_CONFLICT:"Nguồn mâu thuẫn",
+ PENDING:"Chờ đồng bộ"};
+const localDate=(ms:number)=>{const d=new Date(ms);return new Date(ms-d.getTimezoneOffset()*60000).toISOString().slice(0,16);};
+const fileBase64=(file:File)=>new Promise<string>((resolve,reject)=>{
+ const r=new FileReader();r.onerror=()=>reject(Error("Không đọc được tệp"));
+ r.onload=()=>resolve(String(r.result).split(",")[1]);r.readAsDataURL(file);
+});
 const sourceErrors:Record<string,string>={
  SOURCE_TLS_OR_NETWORK_TIMEOUT:"Kết nối HTTPS tới broker hết thời gian chờ.",
  SOURCE_TIMEOUT:"Nguồn broker phản hồi quá thời gian chờ.",
@@ -47,6 +62,9 @@ export function CalendarCenter({slot,session,profile,real}:{
  slot:string;session:string;profile?:ResearchProfile|null;real?:boolean;act:(p:string,b:unknown)=>Promise<void>}){
  const [data,setData]=useState<CalendarView|null>(null),[proposal,setProposal]=useState<Proposal|null>(null);
  const [source,setSource]=useState(""),[message,setMessage]=useState(""),[busy,setBusy]=useState(false);
+ const [importOpen,setImportOpen]=useState(false),[role,setRole]=useState(""),[url,setUrl]=useState("");
+ const [file,setFile]=useState<File|null>(null),[captured,setCaptured]=useState(""),[attested,setAttested]=useState(false);
+ const [legacyRow,setLegacyRow]=useState<File|null>(null),[legacyDoc,setLegacyDoc]=useState<File|null>(null);
  useEffect(()=>{
   let active=true,sequence=0;
   setData(null);setProposal(null);setSource("");setMessage("");
@@ -63,6 +81,8 @@ export function CalendarCenter({slot,session,profile,real}:{
   return()=>{active=false;clearInterval(timer);};
  },[slot,session,profile?.fingerprint]);
  useEffect(()=>{setSource("");},[data?.proposal_id,slot,session]);
+ useEffect(()=>{setImportOpen(false);setFile(null);setAttested(false);setRole("");setUrl("");
+  setLegacyRow(null);setLegacyDoc(null);},[slot,session,profile?.fingerprint]);
  async function refresh(){
   setBusy(true);
   try{const r=await botApi<{queued:boolean}>(botPath(slot,"/calendar/refresh"),{});
@@ -88,6 +108,30 @@ export function CalendarCenter({slot,session,profile,real}:{
   try{const r=await botApi<{text:string}>(botPath(slot,"/calendar/source/"+sha));setSource(r.text);}
   catch(e){setMessage((e as Error).message);}
  }
+ async function importDocument(){
+  if(!file||!attested||!data?.import_scope||!role||!url)return;
+  const stamp=new Date(captured).getTime();
+  if(file.size>2000000||!Number.isFinite(stamp)){setMessage("Chọn HTML tối đa 2 MB và thời điểm đã lưu.");return;}
+  setBusy(true);
+  try{
+   await botApi(botPath(slot,"/calendar/documents/import"),{scope:data.import_scope,role,url,
+    captured_at_msc:stamp,html_base64:await fileBase64(file),confirmation:"REVIEWED OFFICIAL BROWSER CAPTURE"});
+   setFile(null);setAttested(false);setMessage("Đã lưu nguồn để đối chiếu. Lịch vẫn cần xác nhận riêng.");
+  }catch(e){setMessage((e as Error).message);}finally{setBusy(false);}
+ }
+ async function importReviewedCalendar(){
+  if(!legacyRow||!legacyDoc||!profile?.fingerprint||real)return;
+  if(legacyRow.size>2000000||legacyDoc.size>2000000){setMessage("Tệp tối đa 2 MB.");return;}
+  if(!window.confirm("Xác nhận lịch có ngày và tài liệu gốc đã được đối chiếu cho đúng broker và mã?"))return;
+  setBusy(true);
+  try{
+   const row=JSON.parse(await legacyRow.text());
+   await botApi(botPath(slot,"/calendar/import"),{fingerprint:profile.fingerprint,row,
+    document_base64:await fileBase64(legacyDoc),confirmation:"APPROVE DATED CALENDAR"});
+   setLegacyRow(null);setLegacyDoc(null);setMessage("Đã lưu lịch đối chiếu. Cần Arm/Start riêng.");
+  }catch(e){setMessage((e as Error).message);}finally{setBusy(false);}
+ }
+ const selectedRole=data?.source_roles?.find(r=>r.role===role);
  return <section className="qt-bot-box">
   <strong>Calendar Center · {labels[data?.status||""]||data?.status||"Đang tải"}</strong>
   <small>Lịch tuần MT5 · {data?.template?"Đã nhận "+utc(data.template.sample_utc_ms):"Đang chờ indicator"}</small>
@@ -97,6 +141,51 @@ export function CalendarCenter({slot,session,profile,real}:{
   {data?.reason&&sourceErrors[data.reason]&&<small>{sourceErrors[data.reason]}</small>}
   {data?.failed_url&&<small>Nguồn gặp lỗi · <a href={data.failed_url} target="_blank" rel="noreferrer">{data.failed_url}</a></small>}
   {data?.retry_after_msc&&<small>Thử lại sau · {utc(data.retry_after_msc)}</small>}
+  <small>Ngày máy chủ · {data?.broker_date||"Chưa xác minh"} · UTC {utc(data?.utc_now_msc)}</small>
+  {!!data?.source_roles?.length&&<details open><summary>Nguồn lịch broker</summary>
+   {data.source_roles.map(r=><div key={r.role}><strong>{roleLabels[r.role]||r.role}</strong>
+    <small>{sourceLabels[r.state]||r.state} {r.reason&&" · "+r.reason}</small>
+    {r.origin==="OPERATOR_REVIEWED_BROWSER_CAPTURE"&&<small>HTML do người vận hành đối chiếu</small>}
+    <small>Lấy lúc {utc(r.retrieved_at_msc)} · Hết hạn {utc(r.expires_at_msc)}</small>
+    {r.last_modified&&<small>Máy chủ sửa lúc · {r.last_modified}</small>}
+    {r.checked_at_msc&&<small>Kiểm tra lúc · {utc(r.checked_at_msc)}</small>}
+    {r.retry_after_msc&&<small>Thử lại sau · {utc(r.retry_after_msc)}</small>}
+    {r.failed_url&&<small>Nguồn lỗi · <a href={r.failed_url} target="_blank" rel="noreferrer">{r.failed_url}</a></small>}
+    <a href={r.url} target="_blank" rel="noreferrer">Mở nguồn chính thức HFM</a>
+   </div>)}
+  </details>}
+  {!!data?.regular_research?.length&&<details><summary>Lịch nghiên cứu theo ngày</summary>
+   <small>Lịch thường là đề xuất nghiên cứu. Chưa đủ chứng cứ ngoại lệ để giao dịch Demo.</small>
+   {data.regular_research.map(d=><small key={d.day}>{d.day} · {d.grade==="REGULAR_SESSION_PROPOSAL"?
+    "Giờ thường dự kiến · INCOMPLETE_EXCEPTION_COVERAGE":"Có ngoại lệ công bố"} ·
+    {" "}{d.sessions.map(s=>utc(s.start_msc)+" – "+utc(s.end_msc)).join(", ")||"Không có phiên"}</small>)}
+  </details>}
+  {data?.import_scope&&!real&&<><button onClick={()=>setImportOpen(!importOpen)}>Import tài liệu nguồn</button>
+   {importOpen&&<div>
+    <small>Mở nguồn chính thức, dùng Save page as HTML trong trình duyệt. Chỉ chọn HTML gốc đã lưu.</small>
+    <label>Loại nguồn <select value={role} onChange={e=>{setRole(e.target.value);setUrl(
+     data.source_roles.find(r=>r.role===e.target.value)?.urls[0]||"");setAttested(false);}}>
+     <option value="">Chọn loại nguồn</option>
+     {data.source_roles.map(r=><option key={r.role} value={r.role}>{roleLabels[r.role]||r.role}</option>)}
+    </select></label>
+    {selectedRole&&<><label>URL nguồn <select value={url} onChange={e=>{setUrl(e.target.value);setAttested(false);}}>
+     {selectedRole.urls.map(u=><option key={u} value={u}>{u}</option>)}</select></label>
+     <a href={url} target="_blank" rel="noreferrer">Mở nguồn chính thức HFM</a></>}
+    <label>Tệp HTML <input type="file" accept=".html,.htm,text/html" onChange={e=>{
+     const f=e.target.files?.[0]||null;setFile(f);setCaptured(f?localDate(f.lastModified):"");setAttested(false);}}/></label>
+    <label>Thời điểm lưu tại máy <input type="datetime-local" value={captured} onChange={e=>{setCaptured(e.target.value);setAttested(false);}}/></label>
+    <label><input type="checkbox" checked={attested} onChange={e=>setAttested(e.target.checked)}/>
+     Tôi xác nhận HTML gốc được lưu từ URL đã chọn vào thời điểm trên.</label>
+    <button disabled={busy||!file||!role||!url||!attested} onClick={()=>void importDocument()}>Lưu nguồn đã đối chiếu</button>
+   </div>}</>}
+  {data?.proposal_status==="UNSUPPORTED_PROVIDER"&&!real&&profile?.fingerprint&&
+   <details><summary>Nhập lịch đã đối chiếu cho broker chưa có bộ hỗ trợ</summary>
+    <small>Dùng khi đã có lịch theo ngày và tài liệu gốc được xác minh cho đúng tài khoản. Nghiên cứu vẫn hoạt động khi chưa có lịch.</small>
+    <label>Lịch đã đối chiếu (JSON) <input type="file" accept=".json,application/json"
+     onChange={e=>setLegacyRow(e.target.files?.[0]||null)}/></label>
+    <label>Tài liệu nguồn <input type="file" onChange={e=>setLegacyDoc(e.target.files?.[0]||null)}/></label>
+    <button disabled={busy||!legacyRow||!legacyDoc} onClick={()=>void importReviewedCalendar()}>Xác nhận nhập lịch</button>
+   </details>}
   {data?.notices?.map(n=><small key={n}>{n==="CURRENT_DATE_NOT_COVERED"?
    "Ngày hiện tại chưa nằm trong các cột ngày được công bố. Lệnh mới vẫn bị chặn.":n}</small>)}
   {data?.sources?.map(d=><small key={d.sha256}><a href={d.url} target="_blank" rel="noreferrer">Nguồn HFM</a>

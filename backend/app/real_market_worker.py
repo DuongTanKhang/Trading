@@ -133,6 +133,7 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
     profile_monitor=ProfileMonitor()
     research_profile=None
     research_at=0
+    telemetry_at=0
     calendar_published_at=0
     calendar_identity=None
     research_request=None
@@ -371,13 +372,18 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
                                 build=getattr(terminal,"build",None),time_proof=bot_time,now=int(now*1000))
                         except (OSError,ValueError,TypeError) as exc:diag.record(exc)
                         calendar_identity=calendar_key;calendar_published_at=now
-                    if tick:profile_monitor.observe_spread((key,slot,symbol),tick,getattr(info,"point",None),int(now*1000),False)
+                    from .instrument_profile import session_telemetry
+                    telemetry=session_telemetry(profile_monitor,bot,(key,slot,symbol),tick,info,
+                        int(time.time()*1000),profile=research_profile,stream=stream,epoch=epoch,
+                        generation=generation,clock=bot_time,verified=bot_live)
                     research_risk=resolved_risk(research_limits(symbol),research_profile)
-                    if research_risk and tick:
-                        from .instrument_profile import session_spread
-                        research_risk["spread_observations"]=session_spread(profile_monitor,bot,(key,slot,symbol),
-                            tick,getattr(info,"point",None),int(now*1000),info=info,profile=research_profile,
-                            stream=stream,epoch=epoch,verified=bot_live,time_offset=bot_time.get("time_offset_ms"))
+                    if research_risk:research_risk["spread_observations"]=telemetry["qualified"]
+                    if research_profile and now-telemetry_at>=2:
+                        market.write(slot,"research-profile",{**research_profile,"spread_telemetry":telemetry,
+                            "spread_distribution":telemetry["qualified"],"account_key":key,"symbol":symbol,
+                            "stream_id":stream,"stream_epoch":epoch,"updated_at_msc":int(now*1000),
+                            "request_id":check})
+                        telemetry_at=now
                     day=int(now//86400)
                     if day!=research_day:
                         research_day,research_equity=day,float(getattr(account,"equity",0) or 0)
