@@ -55,6 +55,8 @@ class TradePlan:
     revision_reason: str = ""
     entry_evidence: dict = field(default_factory=dict)
     daily_target_state: dict = field(default_factory=dict)
+    risk_profile_binding: str = ""
+    spread_policy_id: str = ""
 
     def public(self):
         return {k:v for k,v in asdict(self).items() if k!="account_scope"}
@@ -65,7 +67,7 @@ def grid(price, tick, up):
     return (p/t).to_integral_value(rounding=ROUND_CEILING if up else ROUND_FLOOR)*t
 
 def build_plan(c, *, scope, slot, now, info, bid, ask, target_r=None, setup_active, zone=None, frames=None,
-               calendar=None,cost_model_id=""):
+               calendar=None,cost_model_id="",risk_profile_binding="",spread_policy_id=""):
     if not eligible_candidate(c,now,setup_active):raise ValueError("INVALID_CANDIDATE")
     d=1 if c.direction=="BUY" else -1
     tick=D(info.trade_tick_size)
@@ -109,7 +111,9 @@ def build_plan(c, *, scope, slot, now, info, bid, ask, target_r=None, setup_acti
             style_fields.update(scalp_variant=c.scalp_variant,entry_confirmation_id=c.entry_confirmation_id,
                                 confirmation_policy_version=c.confirmation_policy_version,
                                 original_entry=c.reference_price,entry_evidence=c.entry_evidence)
-    uid=stable_id("plan",scope,slot,c.id,str(entry),str(stop),str(tp),"dynamic-risk-1")
+    parts=("plan",scope,slot,c.id,str(entry),str(stop),str(tp),"dynamic-risk-1")
+    if spread_policy_id:parts+=("spread-policy",spread_policy_id,risk_profile_binding)
+    uid=stable_id(*parts)
     anchor=next((x for x in c.conditions if x.get("id")=="confirmed_entry_invalidation"),None)
     return TradePlan(uid,c.id,c.setup_id,scope,slot,c.symbol,c.direction,c.context_timeframe,
         c.entry_timeframe,c.strategy_version,"dynamic-risk-1",now,c.expires_at_msc,float(entry),
@@ -118,4 +122,5 @@ def build_plan(c, *, scope, slot, now, info, bid, ask, target_r=None, setup_acti
         exit_policy,exit_source,exit_ids,tuple(targets),
         "CONFIRMED_ENTRY_PIVOT_WITH_BUFFER" if anchor else "SETUP_STRUCTURE",
         (anchor["evidence_id"],) if anchor else c.source_evidence_ids,
-        "NEAREST_CAUSAL_STRUCTURAL_TARGET" if zone is not None else "LEGACY_R_POLICY",**style_fields)
+        "NEAREST_CAUSAL_STRUCTURAL_TARGET" if zone is not None else "LEGACY_R_POLICY",
+        risk_profile_binding=risk_profile_binding,spread_policy_id=spread_policy_id,**style_fields)

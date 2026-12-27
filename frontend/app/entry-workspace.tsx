@@ -8,7 +8,7 @@ export function EntryWorkspace({bot,focus}:{bot?:BotSnapshot;focus:(tf:string,ti
   {bot.scalp_variant&&<small>{bot.scalp_variant} · {bot.scalp_confirmation} · H1 tham khảo</small>}
   {bot.execution&&<section className="qt-bot-box"><strong>Execution · {bot.execution.reason}</strong>
    <details><summary>Chi tiết điều kiện mở lệnh</summary>
-    {bot.execution.checks.map(c=><small key={c.code}>{c.passed===true?"✓":c.passed===false?"○":"?"} {c.code}
+    {bot.execution.checks.map((c,i)=><small key={c.code+":"+i}>{c.status|| (c.passed===true?"PASS":c.passed===false?"FAIL":"UNKNOWN")} · {c.label_vi||c.code}
      {c.details.reason?" · "+String(c.details.reason):""}</small>)}
    </details>
    {bot.execution.broker_result?.status&&<small>Broker · {bot.execution.broker_result.status}

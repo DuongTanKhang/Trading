@@ -364,7 +364,8 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
                     if research_risk and tick:
                         from .instrument_profile import session_spread
                         research_risk["spread_observations"]=session_spread(profile_monitor,bot,(key,slot,symbol),
-                            tick,getattr(info,"point",None),int(now*1000))
+                            tick,getattr(info,"point",None),int(now*1000),info=info,profile=research_profile,
+                            stream=stream,epoch=epoch,verified=bot_live,time_offset=bot_time.get("time_offset_ms"))
                     day=int(now//86400)
                     if day!=research_day:
                         research_day,research_equity=day,float(getattr(account,"equity",0) or 0)

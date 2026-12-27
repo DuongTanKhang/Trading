@@ -16,7 +16,8 @@ export type SignalSnapshot = {slot:string;strategy:string;strategy_version:strin
  analysis_id:string|null;bar_time:string|null;signal:{id:string|null;direction:"BUY"|"SELL"|"WAIT";
  target:number;lifecycle:string;confirmed_bar_time:string|null;confirmed_at:string|null;
  reference_price:number|null;trigger:string|null;ended_bar_time?:string|null;invalidation_reason?:string|null};
- insight:Insight;market_bias?:string;freshness?:string;execution?:{mode:string;entry_allowed:boolean;blocked_reason?:string|null};
+ insight:Insight;market_bias?:string;freshness?:string;execution?:{mode:string;entry_allowed:boolean;blocked_reason?:string|null;
+  control_state?:string;entry_state?:string};
  stream_id?:string;stream_epoch?:number;generation?:number;unavailable?:boolean;origin?:string};
 export type Highlight = {barTime:string;levels:Level[]};
 export type Metric = {label:string;value:string;expected?:string};

@@ -1,10 +1,12 @@
 import {useEffect,useRef,useState} from "react";
 import type {BotConfig,BotEnvelope,BotSnapshot,ResearchEnvelope} from "./bot-types";
 import {numberText} from "./bot-client";
+import {CalendarCenter} from "./calendar-center";
 export function RiskCalculator({config,setConfig,envelope,bot,slot,session,act}:{config:BotConfig;setConfig:(c:BotConfig)=>void;
  envelope?:BotEnvelope;bot?:BotSnapshot;slot:string;session:string;act:(p:string,b:unknown)=>Promise<void>}){
  const [research,setResearch]=useState<ResearchEnvelope|null>(null);
  const [error,setError]=useState("");
+ const [capBps,setCapBps]=useState(""),[capPrice,setCapPrice]=useState("");
  const controller=useRef<AbortController|null>(null);
  const load=()=>{
   controller.current?.abort();const current=new AbortController();controller.current=current;
@@ -13,9 +15,18 @@ export function RiskCalculator({config,setConfig,envelope,bot,slot,session,act}:
   .then(v=>{if(!current.signal.aborted){setResearch(v);setError("");}})
   .catch(e=>{if(!current.signal.aborted){setResearch(null);setError(e.message);}});
  };
- useEffect(()=>{setResearch(null);void load();const timer=setInterval(()=>void load(),5000);
+ useEffect(()=>{setResearch(null);setCapBps("");setCapPrice("");void load();const timer=setInterval(()=>void load(),5000);
   return()=>{clearInterval(timer);controller.current?.abort();};},[slot,session]);
  const p=research?.profile, t=research?.time_verification;
+ const spread=research?.spread_snapshot;
+ const proposal=research?.spread_proposal;
+ async function approveSpread(){
+  if(!p?.scope||!p.fingerprint||!p.binding||!Number.isFinite(Number(capBps))||Number(capBps)<=0)return;
+  if(window.prompt("Duyệt trần cố định "+capBps+" bps cho "+p.symbol+". Bot cần lưu cấu hình và Arm lại. Nhập APPROVE SPREAD POLICY")!=="APPROVE SPREAD POLICY")return;
+  await act("/spread-policy/approve",{scope:p.scope,fingerprint:p.fingerprint,binding:p.binding,
+   previous_id:p.spread_policy?.id||null,max_bps:capBps,max_price:capPrice||null,confirmation:"APPROVE SPREAD POLICY"});
+  setTimeout(()=>void load(),1500);
+ }
  async function check(){await act("/research-check",{});setTimeout(()=>void load(),1000);}
  async function approve(){
   if(!p?.fingerprint||!p.limits)return;
@@ -61,6 +72,19 @@ export function RiskCalculator({config,setConfig,envelope,bot,slot,session,act}:
    <small>{p?.policy_approved?"Giới hạn đã được xác nhận":"Chờ giới hạn được xác nhận"}</small>
    {error&&<small role="status">{error}</small>}
   </div>
+  <details className="qt-bot-box"><summary>Spread theo broker</summary>
+   <small>{spread?"Spread giá "+numberText(spread.price)+" · "+numberText(spread.points)+" points · "+numberText(spread.bps)+" bps":"Chưa xác minh báo giá"}</small>
+   <small>Chính sách · {p?.spread_policy?"NORMALIZED_V1 · "+p.spread_policy.max_bps+" bps":"LEGACY_POINTS_V1 · "+(p?.limits?.max_spread_points??"—")+" points"}</small>
+   {spread&&<small>Trần legacy quy đổi tại giá hiện tại · {numberText(spread.legacy_equivalent_bps)} bps</small>}
+   {!envelope?.real_read_only&&<><label>Trần cố định (bps) <input inputMode="decimal" value={capBps} onChange={e=>setCapBps(e.target.value)}/></label>
+    <label>Trần giá tùy chọn <input inputMode="decimal" value={capPrice} onChange={e=>setCapPrice(e.target.value)}/></label>
+    {proposal?.status==="PENDING_APPROVAL"&&proposal.max_bps&&<><small>Đề xuất chờ duyệt · {proposal.max_bps} bps từ p95 {proposal.p95_bps} bps · {proposal.sample_count} tick · chi phí {proposal.cost_source||"đã xác minh"}. Trần sẽ cố định sau khi duyệt.</small>
+     <button onClick={()=>{setCapBps(proposal.max_bps||"");setCapPrice("");}}>Điền đề xuất để xem xét</button></>}
+    {proposal&&proposal.status!=="PENDING_APPROVAL"&&<small>Chưa có đề xuất spread · {proposal.status}</small>}
+    <button disabled={!p?.binding||!capBps} onClick={()=>void approveSpread()}>Xác nhận chính sách spread</button>
+    <small>Thay đổi cần Save / Apply và Arm lại. P95 chỉ dùng phát hiện bất thường.</small></>}
+  </details>
+  <CalendarCenter slot={slot} session={session} profile={p} real={envelope?.real_read_only} act={act}/>
   <details><summary>Chi tiết nguồn và giới hạn</summary>
    <pre style={{whiteSpace:"pre-wrap"}}>{JSON.stringify({limits:p?.limits,specifications:p?.metadata?.specifications,
     fingerprint:p?.fingerprint,currency:p?.metadata?.account_currency,

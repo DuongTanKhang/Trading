@@ -129,3 +129,5 @@ Xem `docs/TEST_RESULTS.md` cho kết quả thực tế và các mục chưa xác
 Command Center có bốn workspace độc lập, danh mục broker, biểu đồ MT5, lựa chọn runtime và đồng bộ. Xem [hướng dẫn Quad Terminal](docs/QUAD_TERMINAL.md) để cấu hình hồ sơ rủi ro theo mã, sử dụng countdown và kiểm tra SSE.
 
 Xem [Vùng dự báo và phản ứng giá](docs/PREDICTIVE_REACTIONS.md) để đọc quy tắc nghiên cứu, replay, kết quả đo và ảnh kiểm thử.
+
+Xem [Broker-aware Execution V3.2](docs/BROKER_AWARE_EXECUTION_V3_2.md) để kiểm tra spread, lịch phiên, KPI và trạng thái Bot Control.

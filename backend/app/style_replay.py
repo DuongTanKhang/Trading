@@ -230,14 +230,19 @@ def replay_styles(*, symbol, datasets, events, spec, costs, calendar_data, equit
                     gate_cfg={"cost_model":costs,"overnight_evidence":costs.get("overnight_evidence")}
                     if style==TradingStyle.SCALPING:
                         session=calendar.session_at(now)
-                        samples=[(t,(a-b)/info.point) for t,r,b,a in quotes[max(0,quote_index-2047):quote_index+1]
-                                 if session.start_msc<=t<=now and now-t<=900000 and r-t<=max_quote_age_msc]
-                        values=sorted(v for _,v in samples)
+                        samples={t:(a-b)/((a+b)/2)*10000 for t,r,b,a in
+                            quotes[max(0,quote_index-10000):quote_index]
+                            if session.start_msc<=t<now and now-t<=900000 and r-t<=max_quote_age_msc}
+                        values=sorted(samples.values())
+                        scope=stable_id("replay-spread",symbol)
+                        fp=stable_id("replay-spread-spec",symbol,str(info.point),str(info.trade_tick_size))
+                        gate_cfg["_replay_spread_binding"]={"spread_scope":scope,"fingerprint":fp}
                         if values:
-                            gate_cfg["spread_observations"]={"count":len(values),
-                                "p95_points":values[min(len(values)-1,(len(values)*95+99)//100-1)],
+                            gate_cfg["spread_observations"]={"count":len(values),"scope":scope,"fingerprint":fp,
+                                "source":"OBSERVED_BID_ASK","coverage_ms":max(samples)-min(samples),
+                                "p95_bps":values[min(len(values)-1,(len(values)*95+99)//100-1)],
                                 "session_start_msc":session.start_msc,"session_end_msc":session.end_msc,
-                                "observed_at_msc":now,"last_tick_msc":samples[-1][0]}
+                                "observed_at_msc":now,"last_tick_msc":max(samples)}
                     reason=size.reason if size.reason!="READY" else style_cost_gate(mt,plan,gate_cfg,
                         info,bid,ask,size.volume,now_msc=now)
                     if reason:skips[reason]=skips.get(reason,0)+1;continue

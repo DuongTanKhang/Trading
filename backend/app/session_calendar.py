@@ -4,6 +4,7 @@ from bisect import bisect_right
 from functools import cached_property
 from pathlib import Path
 import json
+import hashlib
 from . import demo_state as state
 
 
@@ -93,14 +94,95 @@ def parse_calendar(row, scope, symbol, now):
         return None
 
 
-def load_calendar(scope, symbol, now, path=None):
-    """Read a local verified, dated broker export. Missing/expired evidence blocks execution."""
+def calendar_digest(row):
+    """Digest the reviewed schedule, including its scope and source evidence."""
+    return hashlib.sha256(json.dumps(row,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
+
+
+def read_weekly_template(data_path, login, server, build, symbol, now):
+    """Read the MT5 companion's weekly proposal. It never authorizes a session."""
     try:
-        p = Path(path or state.ROOT / "broker-calendars.json")
-        if p.stat().st_size > 32_000_000:
-            return None
-        rows = json.loads(p.read_text(encoding="utf-8-sig"))
-        matches = [parse_calendar(r, scope, symbol, now) for r in rows]
-        return next((c for c in matches if c and c.covers(now)), None)
-    except (OSError, ValueError, TypeError):
-        return None
+        path=Path(data_path)/"MQL5"/"Files"/"trading-studio-session-template.json"
+        if not Path(data_path).is_absolute() or path.stat().st_size>32768:return None
+        row=json.loads(path.read_text(encoding="utf-8-sig"))
+        if (str(row["login"])!=str(login) or row["server"]!=server or
+            Path(row["data_path"]).resolve()!=Path(data_path).resolve() or int(row["build"])!=int(build)
+            or row["symbol"]!=symbol or row["kind"]!="WEEKLY_TEMPLATE_ONLY"
+            or not 0<=now-int(row["sample_utc_ms"])<=90000):return None
+        return {"kind":"WEEKLY_TEMPLATE_ONLY","symbol":symbol,"sample_utc_ms":row["sample_utc_ms"],
+                "trade":row["trade"],"quote":row["quote"],"time_basis":"MT5_SERVER_WEEKDAY"}
+    except (OSError,ValueError,TypeError,KeyError):return None
+
+
+def calendar_status(scope, symbol, now, path=None, store=None):
+    from .research_evidence import EvidenceStore
+    from urllib.parse import urlparse
+    store=store or EvidenceStore()
+    try:
+        p=Path(path or state.ROOT/"broker-calendars.json")
+        if p.stat().st_size>32_000_000:return None,"INVALID_SOURCE"
+        rows=json.loads(p.read_text(encoding="utf-8-sig"))
+        matches=[r for r in rows if r.get("account_key")==scope and r.get("symbol")==symbol]
+        if not matches:return None,"SCOPE_MISMATCH"
+        row=matches[0]
+        if row.get("kind")=="WEEKLY_TEMPLATE_ONLY":return None,"WEEKLY_TEMPLATE_ONLY"
+        source=urlparse(str(row.get("source","")))
+        approval=store.latest("calendar_approval",calendar_digest(row))
+        if (source.scheme!="https" or not source.hostname or not row.get("source_hash")
+            or not approval or approval.get("source_hash")!=row["source_hash"]
+            or approval.get("source")!="OPERATOR_REVIEWED_DOCUMENT"):
+            return None,"INVALID_SOURCE"
+        if now>=row["coverage_end_msc"]:return None,"EXPIRED"
+        cal=parse_calendar(row,scope,symbol,now)
+        if not cal or not cal.covers(now):return None,"COVERAGE_INCOMPLETE"
+        return cal,"VERIFIED_DATED" if cal.session_at(now) else "MARKET_CLOSED"
+    except FileNotFoundError:return None,"MISSING"
+    except (OSError,ValueError,TypeError,KeyError,AttributeError):return None,"INVALID_SOURCE"
+
+
+def calendar_gate(calendar, now_msc):
+    if calendar is None or not calendar.covers(now_msc):
+        return False,"CALENDAR_UNVERIFIED",None
+    session=calendar.session_at(now_msc)
+    if not session:return False,"MARKET_SESSION_CLOSED",None
+    cutoff=calendar.cutoff(now_msc)
+    if cutoff is None:return False,"CALENDAR_UNVERIFIED",None
+    return True,"VERIFIED_DATED",{"trading_day":session.trading_day,"start_msc":session.start_msc,
+        "end_msc":session.end_msc,"cutoff_msc":cutoff,"source":calendar.source}
+
+
+def install_reviewed_calendar(row, document, scope, symbol, now, path=None, store=None):
+    """Install one operator-reviewed source without replacing other account scopes."""
+    from urllib.parse import urlparse
+    from .process_lock import FileLock
+    from .research_evidence import EvidenceStore
+    import os, shutil, uuid
+    if not document or len(document)>2_000_000:
+        raise ValueError("INVALID_SOURCE_DOCUMENT")
+    source=urlparse(str(row.get("source","")))
+    if source.scheme!="https" or not source.hostname:
+        raise ValueError("INVALID_SOURCE")
+    if not parse_calendar(row,scope,symbol,now):
+        raise ValueError("INVALID_DATED_CALENDAR")
+    row={**row,"source_hash":hashlib.sha256(document).hexdigest(),"verified_at_msc":now,
+         "known_at_msc":max(row["known_at_msc"],now),"kind":"DATED"}
+    path=Path(path or state.ROOT/"broker-calendars.json")
+    lock=FileLock(path.with_suffix(".lock"))
+    if not lock.acquire():raise ValueError("CALENDAR_IMPORT_BUSY")
+    try:
+        prior=json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else []
+        merged=[r for r in prior if (r.get("account_key"),r.get("symbol"))!=(scope,symbol)]+[row]
+        if path.exists():shutil.copy2(path,path.with_name(path.name+"."+uuid.uuid4().hex+".bak"))
+        tmp=path.with_name(path.name+"."+uuid.uuid4().hex+".tmp")
+        try:
+            tmp.write_text(json.dumps(merged,allow_nan=False,indent=2),encoding="utf-8")
+            os.replace(tmp,path)
+        finally:tmp.unlink(missing_ok=True)
+        (store or EvidenceStore()).put("calendar_approval",calendar_digest(row),row["source_hash"],
+            {"source":"OPERATOR_REVIEWED_DOCUMENT","source_hash":row["source_hash"],"verified_at_msc":now})
+    finally:lock.release()
+    return row["source_hash"]
+
+
+def load_calendar(scope, symbol, now, path=None):
+    return calendar_status(scope,symbol,now,path)[0]

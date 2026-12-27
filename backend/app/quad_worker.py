@@ -145,6 +145,7 @@ def run(slot, base, armed):
     account_data, symbols = {}, {}
     sequence = failures = 0
     market_state, strategy_state = "WAITING_FOR_TICK", "READ_ONLY"
+    dynamic=True
     market_error = strategy_error = catalog_error = strategy_issue = None
     catalog_state = "loading"
     pending_signal = None
@@ -165,7 +166,7 @@ def run(slot, base, armed):
                 "market_state":market_state if connected else "WAITING_FOR_TICK",
                 "strategy_state":strategy_state if connected else "READ_ONLY",
                 "state":("RUNNING" if requested else "PAUSED" if armed else "READ_ONLY") if connected else "OFFLINE" if connection=="DISCONNECTED" else "BLOCKED",
-                "armed":armed, "stream_id":stream, "stream_epoch":epoch, "configured_key":account_key,
+                "armed":bot.armed if dynamic else armed, "stream_id":stream, "stream_epoch":epoch, "configured_key":account_key,
                 "catalog_state":catalog_state if connected else "connection_required", "reason":reason,
                 "diagnostic":diagnostic, "trade_ready":False,
                 "generation":status_extra.get("generation",0), "symbol":status_extra.get("symbol"),
@@ -498,7 +499,14 @@ def run(slot, base, armed):
                     history_at = now-25
 
             # Discovery never requires an existing binding or submits an order.
+            from .session_calendar import read_weekly_template
+            template=read_weekly_template(getattr(terminal,"data_path",""),base["login"],base["server"],
+                                          getattr(terminal,"build",None),symbol,int(now*1000))
+            if template and now-research_at>=30:
+                write_market("calendar-template",{**template,"account_key":account_key,"stream_id":stream,
+                                                  "updated_at_msc":int(now*1000)})
             check=(market.read(slot,"research-check",{}) or {}).get("id")
+            research_updated=False
             if info and (now-research_at>=30 or check!=research_request or not research_profile or
                          research_profile.get("symbol")!=symbol):
                 try:
@@ -513,8 +521,7 @@ def run(slot, base, armed):
                         deals=last_deals,fills=fills,now_msc=int(now*1000),allow_demo_assumption=True)
                     research_profile["spread_observations"]=profile_monitor.observe_spread(
                         (account_key,slot,symbol),tick,getattr(info,"point",None),int(now*1000))
-                    market.write(slot,"research-profile",{**research_profile,"account_key":account_key,"symbol":symbol,
-                        "stream_id":stream,"stream_epoch":epoch,"updated_at_msc":int(now*1000),"request_id":check})
+                    research_updated=True
                     research_at=now;research_request=check
                 except Exception as exc:
                     research_profile=None;diag.record(exc)
@@ -527,10 +534,17 @@ def run(slot, base, armed):
                 dynamic=True
                 cfg=None  # A failed policy read must never fall back to legacy execution.
             dynamic_cfg=resolved_risk(base,research_profile)
-            if dynamic_cfg and tick:
+            distribution=None
+            if research_profile and research_profile.get("fingerprint") and tick:
                 from .instrument_profile import session_spread
-                dynamic_cfg["spread_observations"]=session_spread(profile_monitor,bot,(account_key,slot,symbol),
-                    tick,getattr(info,"point",None),int(now*1000))
+                distribution=session_spread(profile_monitor,bot,(account_key,slot,symbol),
+                    tick,getattr(info,"point",None),int(now*1000),info=info,profile=research_profile,stream=stream,
+                    epoch=epoch,verified=bot_live,time_offset=bot_time.get("time_offset_ms"))
+            if dynamic_cfg:dynamic_cfg["spread_observations"]=distribution
+            if research_updated:
+                market.write(slot,"research-profile",{**research_profile,"spread_distribution":distribution,
+                    "account_key":account_key,"symbol":symbol,"stream_id":stream,"stream_epoch":epoch,
+                    "updated_at_msc":int(now*1000),"request_id":check})
             if dynamic:cfg=dynamic_cfg
             if cfg and not dynamic:
                 try:w.verify_config({**cfg, "timeframe":tf})
@@ -545,7 +559,6 @@ def run(slot, base, armed):
             elif (not bot_live if dynamic else market_state!="LIVE"):risk_reason = "Market feed or broker time basis unverified"
             elif not dynamic and (not bars or strategy_error or market_error):risk_reason = "Closed-bar strategy input unavailable"
             elif not info or not tick or not account_data:risk_reason = "Account or quote unavailable"
-            elif has_position:risk_reason = "Position or order open — no new entry"
             elif not dynamic and market.close_time(tf, forming, chart["closed_bars"] if chart else []) is None:risk_reason = "Bar interval or session close unverified"
             else:
                 try:
@@ -555,10 +568,17 @@ def run(slot, base, armed):
                     required=("fill_supported",) if dynamic else ("fill_supported","volume_valid","stops_valid")
                     if not all(instrument[k] for k in required):
                         risk_reason = "Broker instrument settings do not match profile"
+                    elif has_position:risk_reason = "Position or order open — no new entry"
                     else:ready = True
                 except RuntimeError as exc:risk_reason = str(exc)
-            if requested and not ready and not (has_position and risk_reason in ("Position or order open — no new entry", "Market feed or broker time basis unverified")):
-                state.command(slot, False); requested = False
+            if requested and not ready:
+                if dynamic:
+                    from .bot_control_state import classify,Action
+                    code="POSITION_OPEN" if risk_reason=="Position or order open — no new entry" else risk_reason
+                    if classify(code)!=Action.WAIT:
+                        state.command(slot,False);bot.pause(slot,code or "RISK_STATE_UNAVAILABLE");requested=False
+                elif not (has_position or risk_reason=="Market feed or broker time basis unverified"):
+                    state.command(slot,False);requested=False
             if pending_signal:
                 pending_signal = None
                 # Legacy signals remain visible for research. New orders must pass
@@ -629,7 +649,16 @@ def run(slot, base, armed):
             except Exception as exc:
                 bot.interrupt(slot)
                 diag.record(exc)  # Research failure must never authorize an order.
+            if dynamic:
+                requested=bot.running and bool((state.read_strict(slot,"control",{}) or {}).get("enabled"))
+                snap=bot.last_snapshot or {}
+                ready=bool(requested and bot.armed and snap.get("stream_id")==stream and
+                    snap.get("stream_epoch")==epoch and snap.get("generation")==generation and
+                    0<=int(time.time()*1000)-snap.get("updated_at_msc",0)<=10000 and
+                    (snap.get("execution") or {}).get("entry_allowed"))
             strategy_state = ("RECONCILIATION_REQUIRED" if outstanding else "POSITION_OPEN" if has_position
+                else "RUNNING_WAITING" if dynamic and requested and not ready
+                else "ARMED" if dynamic and bot.armed and not requested
                 else "ERROR" if strategy_error else "RUNNING" if requested and ready
                 else "RISK_BLOCKED" if armed and risk_reason and not ready
                 else "PAUSED" if armed else "READ_ONLY")

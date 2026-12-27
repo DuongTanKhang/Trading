@@ -32,7 +32,17 @@ def profile_binding(base,symbol,scope,info):
         if meta.get("status")!="METADATA_READY":return None
         fp=metadata_fingerprint(scope,meta)
         if fp!=b.get("fingerprint") or not policy_limits(base):return None
-        return stable_id("research-binding-v2",fp,policy_limits(base),b.get("cost_id"))
+        parts=("research-binding-v2",fp,policy_limits(base),b.get("cost_id"))
+        if b.get("spread_scope"):
+            from .spread_policy import approved_policy
+            from .research_evidence import EvidenceStore
+            scope=stable_id("instrument-scope-v2",scope,b.get("server"),symbol)
+            if scope!=b["spread_scope"]:return None
+            policy=approved_policy(EvidenceStore(),scope,fp)
+            if ((policy or {}).get("id")!=b.get("spread_policy_id") or
+                policy!=base.get("spread_policy")):return None
+            if policy:parts+=("spread-policy",policy["id"])
+        return stable_id(*parts)
     profile=(base.get("risk_profiles") or {}).get(symbol)
     if not isinstance(profile,dict) or profile.get("verified") is not True:return None
     fields=("point","trade_tick_size","volume_min","volume_max","volume_step","volume_limit",
@@ -51,6 +61,31 @@ def effective_budget(*, equity, user_amount, user_mode, hard_loss_pct,
     requested = amount if user_mode == "MONEY" else eq*amount/D(100)
     return max(D(0), min(requested, eq*cap/D(100), D(remaining_daily_budget), D(remaining_exposure_budget)))
 
+def account_risk_snapshot(cfg,account,ledger):
+    """Explain hard account limits even before a strategy has produced a plan."""
+    try:
+        equity,peak,start,draw_cap,day_cap=map(D,(account.equity,ledger["peak"],
+            ledger["day_start_equity"],cfg["max_drawdown_pct"],cfg["max_daily_loss_pct"]))
+        if min(equity,peak,start,draw_cap,day_cap)<=0:raise ValueError()
+        peak=max(peak,equity)
+        draw=100*(peak-equity)/peak
+        day=max(D(0),100*(start-equity)/start)
+        def check(value,limit):
+            return {"observed":str(value),"required_value":str(limit),"source":"ACCOUNT_RISK_LEDGER",
+                    "passed":value<limit}
+        result={"drawdown":check(draw,draw_cap),"daily_loss":check(day,day_cap)}
+        try:
+            free,minimum=map(D,(account.margin_free,cfg["min_free_margin"]))
+            if free<0 or minimum<0:raise ValueError()
+            result["free_margin"]={"observed":str(free),"required_value":str(minimum),
+                "passed":free>=minimum,"source":"ACCOUNT_MARGIN_FREE"}
+        except (AttributeError,KeyError,TypeError,ValueError,ArithmeticError):
+            result["free_margin"]=None
+        return result
+    except (AttributeError,KeyError,TypeError,ValueError,ArithmeticError):
+        return None
+
+
 def risk_gate(cfg,tick,info,account,ledger,now,*,real=False):
     """Read-only preflight shared by the preview and shadow paths."""
     try:
@@ -61,15 +96,19 @@ def risk_gate(cfg,tick,info,account,ledger,now,*,real=False):
             if not getattr(account,"trade_allowed",False) or not getattr(account,"trade_expert",False):
                 return "TRADING_DISABLED"
         if not 0<=D(now)-stamp/1000<=D(cfg["max_tick_age_sec"]):return "STALE_TICK"
-        if (ask-bid)/point>D(cfg["max_spread_points"]):return "SPREAD_LIMIT"
         if 100*(max(peak,eq)-eq)/max(peak,eq)>=D(cfg["max_drawdown_pct"]):return "DRAWDOWN_LIMIT"
         if 100*(start-eq)/start>=D(cfg.get("max_daily_loss_pct",2)):return "DAILY_LOSS_LIMIT"
+        if cfg.get("broker_day_equity_required") and cfg.get("broker_day_start_equity") is None:
+            return "BROKER_DAY_EQUITY_UNVERIFIED"
         if cfg.get("broker_day_start_equity") is not None:
             broker_start=D(cfg["broker_day_start_equity"])
             if broker_start<=0:return "RISK_STATE_UNAVAILABLE"
             if 100*(broker_start-eq)/broker_start>=D(cfg.get("max_daily_loss_pct",2)):
                 return "BROKER_DAY_LOSS_LIMIT"
         if free<D(cfg["min_free_margin"]):return "FREE_MARGIN_LIMIT"
+        from .spread_policy import evaluate_spread
+        spread=evaluate_spread(cfg,tick,info,int(now*1000),bool(cfg.get("spread_policy")))
+        if not spread.passed:return spread.code
     except (AttributeError,KeyError,ValueError,TypeError,ArithmeticError):return "RISK_STATE_UNAVAILABLE"
     return None
 
@@ -200,16 +239,13 @@ def style_cost_gate(mt, plan, cfg, info, bid, ask, volume, now_msc=None):
         if plan.trading_style=="SCALPING":
             import time
             now=now_msc if now_msc is not None else int(time.time()*1000)
-            spread=cfg.get("spread_observations") or {}
-            point=D(info.point)
-            if (point<=0 or int(spread.get("count",0))<20 or not
-                int(spread.get("session_start_msc",now+1))<=now<int(spread.get("session_end_msc",0))
-                or not 0<=now-int(spread.get("observed_at_msc",0))<=30000
-                or not 0<=now-int(spread.get("last_tick_msc",0))<=30000):
-                return "SPREAD_DISTRIBUTION_REQUIRED"
-            p95=D(spread["p95_points"])
-            if p95<0 or (D(ask)-D(bid))/point>p95*D("1.5"):
-                return "SPREAD_OUTLIER"
+            from types import SimpleNamespace
+            from .spread_policy import make_spread_quote,check_distribution
+            binding=cfg.get("research_binding") or cfg.get("_replay_spread_binding") or {}
+            quote=make_spread_quote(SimpleNamespace(bid=bid,ask=ask,time_msc=now),info,now,0)
+            dist=check_distribution(quote,cfg.get("spread_observations"),now,
+                                    binding.get("spread_scope"),binding.get("fingerprint"))
+            if not dist.passed:return dist.code
         slip=D(costs["slippage_ticks"])*tick
         fees=sum((D(costs[k]) for k in ("commission_per_lot","fee_per_lot","swap_reserve_per_lot")),D(0))*v
         if plan.trading_style=="SWING":fees+=D(cfg["overnight_evidence"]["gap_reserve_per_lot"])*v

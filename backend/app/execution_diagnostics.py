@@ -1,10 +1,54 @@
-"""Explanatory checks from worker observations. The broker executor retains its own guards."""
+"""Explain the same execution gates without granting execution authority."""
+
+LABELS={
+    "DEMO_ACCOUNT_REQUIRED":"Tài khoản Demo", "BOT_MODE_NOT_DEMO_AUTO":"Chế độ Demo tự động",
+    "NOT_ARMED":"Arm Demo", "NOT_RUNNING":"Start", "FEED_UNVERIFIED":"Dữ liệu thị trường",
+    "VERSION_NOT_ELIGIBLE":"Phiên bản chiến lược", "PROFILE_BINDING_REQUIRED":"Hồ sơ broker",
+    "ENTRY_CONFIRMATION_REQUIRED":"Xác nhận entry", "SETUP_INVALIDATED":"Setup còn hiệu lực",
+    "PLAN_NOT_READY":"Kế hoạch giao dịch", "RISK_NOT_READY":"Rủi ro và khối lượng",
+    "QUOTE_FRESHNESS":"Độ mới báo giá", "SPREAD_LIMIT":"Spread",
+    "COST_MODEL":"Chi phí", "STOP_FREEZE_AND_MARGIN":"SL/TP và margin",
+    "DAILY_ENTRY_LIMIT":"Giới hạn số lệnh", "POSITION_OR_ORDER_OPEN":"Vị thế và lệnh chờ",
+    "RECONCILIATION_REQUIRED":"Đối soát", "CALENDAR_UNVERIFIED":"Lịch phiên",
+    "DAILY_TARGET":"Mục tiêu ngày",
+    "QUOTE_FRESHNESS":"Độ mới báo giá",
+    "DRAWDOWN_LIMIT":"Giới hạn sụt giảm vốn", "DAILY_LOSS_LIMIT":"Giới hạn lỗ ngày",
+    "FREE_MARGIN_LIMIT":"Mức margin tự do tối thiểu",
+}
+
+GROUPS={
+    **dict.fromkeys(("DEMO_ACCOUNT_REQUIRED","BOT_MODE_NOT_DEMO_AUTO","NOT_ARMED","NOT_RUNNING"),"CONTROL"),
+    **dict.fromkeys(("FEED_UNVERIFIED","QUOTE_FRESHNESS"),"FEED"),
+    "CALENDAR_UNVERIFIED":"CALENDAR",
+    **dict.fromkeys(("ENTRY_CONFIRMATION_REQUIRED","SETUP_INVALIDATED","VERSION_NOT_ELIGIBLE"),"SIGNAL"),
+    "PLAN_NOT_READY":"PLAN", "SPREAD_LIMIT":"SPREAD", "COST_MODEL":"COST",
+    "RISK_NOT_READY":"LOT", "STOP_FREEZE_AND_MARGIN":"MARGIN", "DAILY_TARGET":"KPI",
+    "RECONCILIATION_REQUIRED":"RECONCILIATION", "POSITION_OR_ORDER_OPEN":"BROKER",
+    "PROFILE_BINDING_REQUIRED":"BROKER", "DAILY_ENTRY_LIMIT":"BROKER",
+    "DRAWDOWN_LIMIT":"LOT", "DAILY_LOSS_LIMIT":"LOT",
+    "FREE_MARGIN_LIMIT":"MARGIN",
+}
+
+def check_group(code):
+    if code in GROUPS:return GROUPS[code]
+    if "MARGIN" in code:return "MARGIN"
+    if "LOT" in code or "VOLUME" in code or "RISK" in code:return "LOT"
+    if "SPREAD" in code:return "SPREAD"
+    if "COST" in code:return "COST"
+    return "BROKER"
 
 
 def execution_diagnostics(*, facts, cfg, data, armed, running, real):
     checks=[]
-    def add(code,passed,*,required=True,**details):
-        checks.append({"code":code,"passed":passed,"required":required,"details":details})
+    def add(code,passed,*,required=True,applicable=True,**details):
+        status=("NOT_APPLICABLE" if not applicable else "PASS" if passed is True else
+                "UNKNOWN" if passed is None else "WAIT" if code in (
+                    "ENTRY_CONFIRMATION_REQUIRED","SETUP_INVALIDATED","PLAN_NOT_READY") else "FAIL")
+        checks.append({"code":code,"group":check_group(code),"label_vi":LABELS.get(code,code),"passed":passed,
+            "status":status,"required":required and applicable,"required_for_entry":required and applicable,
+            "observed":details.get("observed"),"required_value":details.get("required_value"),
+            "source":details.get("source"),"observed_at_msc":data.get("updated_at_msc"),
+            "scope":data.get("symbol"),"details":details})
     add("DEMO_ACCOUNT_REQUIRED",False if real else facts.get("demo_verified"))
     add("BOT_MODE_NOT_DEMO_AUTO",cfg.get("mode")=="DEMO_AUTO")
     add("NOT_ARMED",armed)
@@ -12,23 +56,36 @@ def execution_diagnostics(*, facts, cfg, data, armed, running, real):
     add("FEED_UNVERIFIED",facts.get("feed_verified"))
     add("VERSION_NOT_ELIGIBLE",facts.get("version_eligible"))
     add("PROFILE_BINDING_REQUIRED",facts.get("profile_bound"))
+    add("CALENDAR_UNVERIFIED",facts.get("calendar_ok"),reason=facts.get("calendar_reason"))
     add("ENTRY_CONFIRMATION_REQUIRED",data.get("entry_confirmed"))
     add("SETUP_INVALIDATED",data.get("setup_active"))
-    add("PLAN_NOT_READY",bool(data.get("plan")))
+    add("PLAN_NOT_READY",True if data.get("plan") else None)
     risk=(data.get("risk") or {}).get("reason")
-    add(risk if risk and risk!="READY" else "RISK_NOT_READY",risk=="READY",reason=risk)
-    add("QUOTE_FRESHNESS",facts.get("quote_fresh"),required=False,**facts.get("quote_details",{}))
-    add("SPREAD_LIMIT",facts.get("spread_ok"),required=False,**facts.get("spread_details",{}))
-    add("COST_MODEL",facts.get("cost_available"),required=False,source=facts.get("cost_source"))
-    add("STOP_FREEZE_AND_MARGIN",True if risk=="READY" else None,required=False,reason=risk)
-    add("DAILY_ENTRY_LIMIT",False if risk=="DAILY_ENTRY_CAP" else None,required=False)
+    add(risk if risk and risk!="READY" else "RISK_NOT_READY",True if risk=="READY" else None,reason=risk)
+    add("QUOTE_FRESHNESS",facts.get("quote_fresh"),**facts.get("quote_details",{}))
+    spread=facts.get("spread_details") or {}
+    spread={**spread,"observed":spread.get("points") if "cap_points" in spread else spread.get("bps"),
+            "required_value":spread.get("cap_points") or spread.get("cap_bps"),"source":"MT5_BID_ASK"}
+    add("SPREAD_LIMIT",facts.get("spread_ok"),**spread)
+    add("COST_MODEL",facts.get("cost_available"),source=facts.get("cost_source"))
+    account_risk=facts.get("account_risk") or {}
+    for code,name in (("DRAWDOWN_LIMIT","drawdown"),("DAILY_LOSS_LIMIT","daily_loss"),
+                      ("FREE_MARGIN_LIMIT","free_margin")):
+        check=account_risk.get(name) or {}
+        add(code,check.get("passed"),observed=check.get("observed"),
+            required_value=check.get("required_value"),source=check.get("source"))
+    add("STOP_FREEZE_AND_MARGIN",True if risk=="READY" else None)
+    add("DAILY_ENTRY_LIMIT",False if risk=="DAILY_ENTRY_CAP" else True if risk=="READY" else None)
     add("POSITION_OR_ORDER_OPEN",facts.get("account_flat"))
     add("RECONCILIATION_REQUIRED",facts.get("reconciled"))
     daily=(data.get("daily_target") or {}).get("DEMO") or {}
-    add(daily.get("state") if daily.get("block_new_entries") else "DAILY_TARGET_REACHED",
-        not daily.get("block_new_entries",False))
+    enabled=cfg.get("daily_target_mode","OFF")!="OFF" or daily.get("state")=="TARGET_REACHED"
+    add("DAILY_TARGET",not daily["block_new_entries"] if "block_new_entries" in daily else None,
+        applicable=enabled,reason=daily.get("reason") or daily.get("state"))
+    blockers=[c for c in checks if c["required_for_entry"] and c["passed"] is not True]
+    reason=blockers[0]["code"] if blockers else "READY"
     result=data.get("broker_result") or {}
-    reason=next((c["code"] for c in checks if c["required"] and c["passed"] is not True),"READY")
     if result.get("status") in ("CHECK_REJECTED","UNKNOWN","SENDING"):
         reason=result["status"]
-    return {"reason":reason,"checks":checks,"broker_result":result}
+    return {"reason":reason,"checks":checks,"active_blockers":blockers,
+            "entry_allowed":not blockers and not real,"broker_result":result}

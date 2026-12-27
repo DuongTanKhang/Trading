@@ -9,6 +9,8 @@ import type {BotSnapshot,BotEnvelope} from "./bot-types";
 import {botApi,botPath} from "./bot-client";
 import {BotControlPanel,BOT_TABS,type BotTab} from "./bot-control-panel";
 import {BotChartOverlay,BotChartToggles} from "./bot-chart-overlay";
+import {BotStatus} from "./bot-status";
+import {matchesBotSession} from "./bot-status-text";
 import type {SessionFence} from "./quad-time";
 import {applyReactionDelta,type ReactionSnapshot,type ReactionDelta,sameReactionScope} from "./reaction-types";
 import {ReactionOverlay} from "./reaction-overlay";
@@ -618,8 +620,7 @@ function Terminal({slot,panel,chart,health,insight,reaction,bot,pending,expanded
  const [highlight,setHighlight]=useState<Highlight|undefined>();
  useEffect(()=>{setHighlight(undefined);},[panel?.stream_id,panel?.generation]);
  const pendingFocus=useRef<{tf:string;time:number;symbol:string}|null>(null);
- const visibleBot=bot&&accountCurrent&&bot.stream_id===panel?.stream_id&&bot.stream_epoch===panel?.stream_epoch&&
-  bot.generation===panel?.generation&&bot.symbol===panel?.symbol?bot:undefined;
+  const visibleBot=accountCurrent&&matchesBotSession(bot,panel)?bot:undefined;
  const focusEntry=(tf:string,time:number)=>{
   if(!panel?.symbol)return;
   pendingFocus.current={tf,time,symbol:panel.symbol};
@@ -651,6 +652,7 @@ function Terminal({slot,panel,chart,health,insight,reaction,bot,pending,expanded
    {real&&<span>{panel?.account_alias} · {panel?.masked_login} · {panel?.broker_server}</span>}
    <span>Feed {panel?.market_state||"Waiting"}</span><span>Strategy {panel?.strategy_state||"Read-only"}</span>
    {!panel?.connected&&<button onClick={()=>void reconnect()}>Retry connection</button>}</div>
+   {!real&&<BotStatus bot={visibleBot} compact/>}
   {(panel?.reason||retry)&&<p className="qt-muted" role="status">{retry||panel?.reason}</p>}
   <div className="qt-market"><div className="qt-actions">
    <SymbolPicker slot={slot} current={panel?.symbol||visibleChart?.symbol} epoch={panel?.stream_epoch} connected={!!panel?.connected} onPick={s=>onSelect(slot,s,panel?.timeframe||visibleChart?.timeframe||"M15")}/>

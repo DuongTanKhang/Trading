@@ -25,11 +25,24 @@ def scope(slot):
     else:key=view.get("_configured_key")
     return key,view
 
-def execution(view):
+def execution(view,slot=None):
     if view.get("account_mode")=="REAL_READ_ONLY":
         return {"mode":"READ_ONLY","entry_allowed":False,"blocked_reason":"Market-data analysis only"}
     risk=view.get("risk") or {}
     reason=risk.get("blocked_reason")
+    bot=market.read(slot,"bot",{}) if slot else None
+    import time
+    if (bot and bot.get("account_key")==view.get("_account_key") and
+        all(bot.get(k)==view.get(k) for k in ("stream_id","stream_epoch","generation")) and
+        0<=int(time.time()*1000)-bot.get("updated_at_msc",0)<=10000):
+        reason=(bot.get("execution") or {}).get("reason")
+        mode=("POSITION_OPEN" if view.get("positions_data") else
+              "ELIGIBLE" if (bot.get("execution") or {}).get("entry_allowed") else
+              "GUARD_BLOCKED" if bot.get("running") else
+              "PAUSED" if bot.get("armed") else "READ_ONLY")
+        return {"mode":mode,"entry_allowed":mode=="ELIGIBLE","blocked_reason":reason,
+                "control_state":bot.get("control_state"),"entry_state":bot.get("entry_state"),
+                "active_blockers":bot.get("active_blockers",[])}
     if view.get("positions") or view.get("positions_data"):
         mode="POSITION_OPEN"
     elif view.get("orders_data"):
@@ -58,7 +71,7 @@ def current(slot,view=None,key=None):
     out=public_record(raw)
     fresh=bool(view.get("connected") and view.get("tick_fresh") and view.get("market_state")=="LIVE")
     out["freshness"]="LIVE" if fresh else "LAST_KNOWN"
-    out["execution"]=execution(view)
+    out["execution"]=execution(view,slot)
     if not fresh:
         out["signal"]={**out["signal"]}
         if out["signal"]["lifecycle"]=="NEW":out["signal"]["lifecycle"]="ACTIVE"

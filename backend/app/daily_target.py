@@ -11,25 +11,27 @@ class DailyTargetResult:
     realized: Decimal | None
     progress_percent: Decimal | None
     block_new_entries: bool
+    reason: str | None = None
 
     def public(self):
         return {k:str(v) if isinstance(v,Decimal) else v for k,v in asdict(self).items()}
 
 
-def broker_day_equity(store,key,calendar,now,equity=None):
+def broker_day_equity(store,key,calendar,now,equity=None,currency=None):
     """Shared broker-day risk baseline across styles. Never infer it from a later tick."""
     session=calendar.session_at(now) if calendar else None
     if not session:return None
     first=min(s.start_msc for s in calendar.sessions if s.trading_day==session.trading_day)
-    uid=stable_id("broker-day-equity",*key,session.trading_day)
-    row=store.get(*key,"broker-day-equity",uid)
+    account_key=(key[0],"ACCOUNT",currency) if currency else key
+    uid=stable_id("broker-day-equity",*account_key,session.trading_day)
+    row=store.get(*account_key,"broker-day-equity",uid)
     if not row and equity is not None and first<=now<first+1000:
         try:
             value=Decimal(str(equity))
             if value.is_finite() and value>0:
-                store.append(*key,"broker-day-equity",uid,{"equity":str(value),"observed_at_msc":now,
-                             "source":"WORKER_BOUNDARY_OBSERVATION"})
-                row=store.get(*key,"broker-day-equity",uid)
+                store.append(*account_key,"broker-day-equity",uid,{"equity":str(value),"observed_at_msc":now,
+                             "currency":currency,"source":"WORKER_BOUNDARY_OBSERVATION"})
+                row=store.get(*account_key,"broker-day-equity",uid)
         except (ValueError,InvalidOperation):pass
     return (row or {}).get("equity")
 
@@ -38,11 +40,12 @@ def daily_target(*,mode,value,opening_equity,realized_net,evidence_complete,alre
     if already_latched:return DailyTargetResult("TARGET_REACHED",None,None,None,True)
     if mode=="OFF":return DailyTargetResult("DISABLED",None,None,None,False)
     if not evidence_complete or realized_net is None:
-        return DailyTargetResult("TARGET_UNVERIFIED",None,None,None,True)
+        return DailyTargetResult("TARGET_UNVERIFIED",None,None,None,True,"HISTORY_INCOMPLETE")
     try:
         amount,realized=Decimal(str(value)),Decimal(str(realized_net))
         if mode=="MONEY":target=amount
         elif mode=="EQUITY_PERCENT":
+            if opening_equity is None:return DailyTargetResult("TARGET_UNVERIFIED",None,None,None,True,"OPENING_EQUITY_MISSING")
             equity=Decimal(str(opening_equity))
             if not equity.is_finite() or equity<=0:raise ValueError()
             target=equity*amount/100
@@ -60,8 +63,14 @@ def evaluate(store, key, cfg, calendar, now, mode, evidence, equity=None):
     day=calendar.session_at(now).trading_day if calendar and calendar.session_at(now) else None
     target_mode=cfg.get("daily_target_mode","OFF")
     if not day:
-        return {**daily_target(mode=target_mode,value=cfg.get("daily_target_value"),opening_equity=None,
-                realized_net=None,evidence_complete=False,already_latched=False).public(),
+        prior=store.page(*key,"daily-target-latch",200)["rows"]
+        latched=any(r.get("scope",mode)==mode and r.get("style",cfg.get("active_style") or "LEGACY")==
+                    (cfg.get("active_style") or "LEGACY") and
+                    r.get("variant",cfg.get("scalp_variant") or "")== (cfg.get("scalp_variant") or "") for r in prior)
+        result=daily_target(mode=target_mode,value=cfg.get("daily_target_value"),opening_equity=None,
+                realized_net=None,evidence_complete=False,already_latched=latched).public()
+        if not latched and target_mode!="OFF":result["reason"]="MISSING_CALENDAR"
+        return {**result,
                 "trading_day":None,"count":0,"scope":mode}
     identity=(*key,cfg.get("active_style") or "LEGACY",cfg.get("scalp_variant") or "",mode,day)
     latch_id=stable_id("daily-target-latch",identity)
@@ -70,7 +79,7 @@ def evaluate(store, key, cfg, calendar, now, mode, evidence, equity=None):
     baseline=store.get(*key,"daily-target-equity",baseline_id) if mode!="DEMO" else None
     first=min(s.start_msc for s in calendar.sessions if s.trading_day==day)
     if mode=="DEMO":
-        shared=broker_day_equity(store,key,calendar,now,equity)
+        shared=broker_day_equity(store,key,calendar,now,equity,cfg.get("_account_currency"))
         baseline={"equity":shared} if shared else None
     # Only an observation at the verified day boundary can establish opening equity.
     if mode!="DEMO" and not baseline and equity is not None and first<=now<first+1000:
@@ -86,7 +95,8 @@ def evaluate(store, key, cfg, calendar, now, mode, evidence, equity=None):
     if result.state=="DISABLED" and evidence.get("complete") and evidence.get("net") is not None:
         result=DailyTargetResult("DISABLED",None,Decimal(str(evidence["net"])),None,False)
     if result.state=="TARGET_REACHED" and not latch:
-        store.append(*key,"daily-target-latch",latch_id,{"day":day,"at":now,**result.public()})
+        store.append(*key,"daily-target-latch",latch_id,{"day":day,"at":now,"scope":mode,
+            "style":cfg.get("active_style") or "LEGACY","variant":cfg.get("scalp_variant") or "",**result.public()})
     if latch:
         target=Decimal(latch["target"]) if latch.get("target") else None
         realized=Decimal(str(evidence["net"])) if evidence.get("complete") and evidence.get("net") is not None else None
@@ -94,7 +104,10 @@ def evaluate(store, key, cfg, calendar, now, mode, evidence, equity=None):
                                  realized*100/target if realized is not None and target else None,True)
     return {**result.public(),"trading_day":day,"count":evidence.get("count",0),"scope":mode,
             "opening_equity":(baseline or {}).get("equity"),"evidence_complete":evidence.get("complete") is True,
-            "cost_basis":evidence.get("cost_basis")}
+            "cost_basis":evidence.get("cost_basis"),
+            "reason":("OPENING_EQUITY_MISSING" if result.state=="TARGET_UNVERIFIED" and
+                target_mode=="EQUITY_PERCENT" and not baseline else
+                evidence.get("reason") or result.reason)}
 
 
 def shadow_evidence(store,key,cfg,calendar,now,style_binding):

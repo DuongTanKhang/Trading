@@ -75,10 +75,14 @@ def discover(account_key, symbol, server, info, currency, base, cost, store=None
         (demo_assumption and not research_only and cost.get("status")=="DEMO_ASSUMED" and cost.get("model")==MODEL)))
     status=("UNSUPPORTED_ORDER_MODE" if not supported else "INVALIDATED_BINDING" if approval and not approved else "COST_MODEL_REQUIRED" if not cost_ready
             else "RISK_POLICY_REQUIRED" if not approved else "DEMO_ASSUMED_BINDING" if cost["status"]=="DEMO_ASSUMED" else "BINDING_VERIFIED")
-    binding=stable_id("research-binding-v2",fingerprint,limits,cost.get("id")) if supported and approved and cost_ready else None
+    from .spread_policy import approved_policy
+    spread=approved_policy(store,scope,fingerprint)
+    parts=("research-binding-v2",fingerprint,limits,(cost or {}).get("id"))
+    if spread:parts+=("spread-policy",spread["id"])
+    binding=stable_id(*parts) if supported and approved and cost_ready else None
     return {"status":status,"symbol":symbol,"scope":scope,"fingerprint":fingerprint,"metadata":metadata,"cost":cost,
             "research_only":research_only,
-            "limits":limits,"policy_approved":approved,"binding":binding}
+            "limits":limits,"policy_approved":approved,"binding":binding,"spread_policy":spread}
 
 
 def approve_policy(profile, expected_fingerprint, store=None):
@@ -99,12 +103,15 @@ def resolved_risk(base, profile):
     flags=int(D(spec["filling_mode"]));execution=int(D(spec["trade_exemode"]))
     fill="FOK" if flags&1 else "IOC" if flags&2 else "RETURN" if execution!=2 else None
     if not fill:return None
+    spread=profile.get("spread_policy")
     return {**base,**{k:float(v) for k,v in limits.items()},"max_daily_entries":int(D(limits["max_daily_entries"])),
+            "spread_policy":spread,
             "demo_assumption_allowed":assumed,
             "fill_mode":fill,"profile_binding":profile["binding"],"cost_model":profile["cost"]["model"],
             "overnight_evidence":profile["cost"].get("overnight_evidence"),
             "research_binding":{"fingerprint":profile["fingerprint"],"server":profile["metadata"]["server"],
              "currency":profile["metadata"]["account_currency"],"cost_id":profile["cost"]["id"],
+             "spread_scope":profile["scope"],"spread_policy_id":spread["id"] if spread else None,
              "demo_cost_scope":profile.get("cost_scope") if assumed else None}}
 
 
@@ -112,7 +119,30 @@ class ProfileMonitor:
     def __init__(self, store=None):
         from .auto_cost_model import CostMonitor
         self.store=store or EvidenceStore()
-        self.costs=CostMonitor(self.store);self.cache={};self.spreads={}
+        self.costs=CostMonitor(self.store);self.cache={};self.spreads={};self.normalized_spreads={}
+
+    def observe_normalized(self, key, tick, info, now, scope, fingerprint, session):
+        """Return the prior baseline before ingesting the current quote."""
+        from collections import deque
+        from .spread_policy import make_spread_quote
+        try:
+            quote=make_spread_quote(tick,info,now,30000)
+            q=self.normalized_spreads.setdefault(key,deque(maxlen=10000))
+            if q and (quote.time_msc<q[-1][0] or quote.time_msc-q[-1][0]>30000):q.clear()
+            while q and (now-q[0][0]>900000 or q[0][0]<session.start_msc):q.popleft()
+            prior=[(t,v) for t,v in q if t<quote.time_msc]
+            values=sorted(v for _,v in prior)
+            result=None
+            if values:
+                result={"scope":scope,"fingerprint":fingerprint,"count":len(values),
+                    "p50_bps":str(values[(len(values)-1)//2]),
+                    "p95_bps":str(values[min(len(values)-1,(len(values)*95+99)//100-1)]),
+                    "session_start_msc":session.start_msc,"session_end_msc":session.end_msc,
+                    "observed_at_msc":now,"last_tick_msc":prior[-1][0],"source":"OBSERVED_BID_ASK",
+                    "coverage_ms":prior[-1][0]-prior[0][0]}
+            if not q or quote.time_msc>q[-1][0]:q.append((quote.time_msc,quote.bps))
+            return result
+        except (AttributeError,ValueError,ArithmeticError,TypeError):return None
 
     def observe_spread(self,key,tick,point,now_msc,summary=True,session_start_msc=None):
         from collections import deque
@@ -154,10 +184,20 @@ class ProfileMonitor:
         return profile
 
 
-def session_spread(monitor,bot,key,tick,point,now):
+def session_spread(monitor,bot,key,tick,point,now,*,info=None,profile=None,stream=None,epoch=None,
+                   verified=True,time_offset=None):
     """Return observations only for the verified account's current trading segment."""
+    if not verified:
+        for identity in list(monitor.normalized_spreads):
+            if identity[0]==key:del monitor.normalized_spreads[identity]
+        return None
     if bot.calendar_key!=key or not bot.calendar:return None
     session=bot.calendar.session_at(now)
     if not session:return None
+    normalized=None
+    if info is not None and profile and profile.get("fingerprint"):
+        identity=(key,profile["fingerprint"],stream,epoch,session.start_msc,time_offset)
+        normalized=monitor.observe_normalized(identity,tick,info,now,profile["scope"],profile["fingerprint"],session)
     summary=monitor.observe_spread(key,tick,point,now,session_start_msc=session.start_msc)
+    if summary and normalized:summary.update(normalized)
     return {**summary,"session_end_msc":session.end_msc} if summary else None

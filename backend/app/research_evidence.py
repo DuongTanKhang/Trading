@@ -33,7 +33,7 @@ class EvidenceStore:
 
     def latest(self, kind, scope):
         with self.db() as c:
-            row = c.execute("SELECT payload FROM evidence WHERE kind=? AND scope=? ORDER BY updated DESC LIMIT 1",
+            row = c.execute("SELECT payload FROM evidence WHERE kind=? AND scope=? ORDER BY updated DESC, rowid DESC LIMIT 1",
                             (kind, scope)).fetchone()
         return json.loads(row[0]) if row else None
 

@@ -140,8 +140,10 @@ class StyleTests(unittest.TestCase):
         mt=NS(ORDER_TYPE_BUY=0,ORDER_TYPE_SELL=1,order_calc_profit=lambda t,s,v,a,b:(b-a)*v)
         info=NS(trade_tick_size=1,point=1)
         costs={"verified":True,"commission_per_lot":0,"fee_per_lot":0,"swap_reserve_per_lot":0,"slippage_ticks":0}
-        cfg={"cost_model":costs,"spread_observations":{"count":20,"p95_points":1,"session_start_msc":1000,
-            "session_end_msc":50000,"observed_at_msc":20000,"last_tick_msc":20000}}
+        cfg={"cost_model":costs,"research_binding":{"spread_scope":"s","fingerprint":"f"},
+             "spread_observations":{"count":20,"p95_bps":110,"source":"OBSERVED_BID_ASK","scope":"s",
+             "fingerprint":"f","coverage_ms":10000,"session_start_msc":1000,
+             "session_end_msc":50000,"observed_at_msc":20000,"last_tick_msc":19900}}
         self.assertIsNone(style_cost_gate(mt,p,cfg,info,99,100,1,now_msc=20000))
         self.assertEqual(style_cost_gate(mt,p,cfg,info,99,102,1,now_msc=20000),"SPREAD_OUTLIER")
         self.assertEqual(style_cost_gate(mt,p,cfg,info,99,100,1,now_msc=51000),"SPREAD_DISTRIBUTION_REQUIRED")

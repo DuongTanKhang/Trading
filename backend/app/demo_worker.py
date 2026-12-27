@@ -29,13 +29,17 @@ def require_demo(mt, cfg, account=None):
 def guard(mt,cfg,tick,info,account,ledger,now):
     if not all(math.isfinite(float(v)) for v in [tick.bid,tick.ask,account.equity,account.margin_free]):raise RuntimeError("Invalid market/account value")
     if not 0<tick.bid<=tick.ask or not 0<=now-tick.time_msc/1000<=cfg["max_tick_age_sec"]:raise RuntimeError("Stale or invalid tick")
-    if not math.isfinite(info.point) or info.point<=0 or (tick.ask-tick.bid)/info.point>cfg["max_spread_points"]:raise RuntimeError("Spread limit")
-    if not account.trade_allowed or not account.trade_expert:raise RuntimeError("Trading disabled at terminal/account")
+    if not account.trade_allowed or not account.trade_expert:raise RuntimeError("TRADING_DISABLED")
     peak=max(float(ledger.get("peak",0)),float(account.equity))
-    if peak<=0 or account.equity<=0 or 100*(peak-account.equity)/peak>=cfg["max_drawdown_pct"]:raise RuntimeError("Drawdown limit")
-    if account.margin_free<cfg["min_free_margin"]:raise RuntimeError("Free margin limit")
+    if peak<=0 or account.equity<=0 or 100*(peak-account.equity)/peak>=cfg["max_drawdown_pct"]:raise RuntimeError("DRAWDOWN_LIMIT")
+    if account.margin_free<cfg["min_free_margin"]:raise RuntimeError("FREE_MARGIN_LIMIT")
+    if cfg.get("broker_day_equity_required") and cfg.get("broker_day_start_equity") is None:
+        raise RuntimeError("BROKER_DAY_EQUITY_UNVERIFIED")
     start_eq=max(float(ledger.get("day_start_equity",account.equity)),float(cfg.get("broker_day_start_equity") or 0))
-    if start_eq<=0 or (start_eq-account.equity)*100/start_eq>=cfg.get("max_daily_loss_pct",2):raise RuntimeError("Daily loss limit")
+    if start_eq<=0 or (start_eq-account.equity)*100/start_eq>=cfg.get("max_daily_loss_pct",2):raise RuntimeError("DAILY_LOSS_LIMIT")
+    from .spread_policy import evaluate_spread
+    spread=evaluate_spread(cfg,tick,info,int(now*1000),bool(cfg.get("spread_policy")))
+    if not spread.passed:raise RuntimeError(spread.code)
     return peak
 
 def bars_from_mt(mt,symbol,tf,count,info):
@@ -108,6 +112,10 @@ def _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,*,plan=None,s
     if plan:
         from .demo_cost_assumption import valid_execution
         if not valid_execution(cfg):raise RuntimeError("Demo cost assumption changed")
+        policy_id=(cfg.get("spread_policy") or {}).get("id") or ""
+        if policy_id and (getattr(plan,"spread_policy_id","")!=policy_id or
+                           getattr(plan,"risk_profile_binding","")!=cfg.get("profile_binding")):
+            raise RuntimeError("SPREAD_POLICY_SCOPE_CHANGED")
     if plan:
         from .position_sizing import profile_binding
         info=mt.symbol_info(cfg["symbol"]);tick=mt.symbol_info_tick(cfg["symbol"])

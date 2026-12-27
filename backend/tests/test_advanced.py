@@ -39,7 +39,7 @@ class TestAdvanced(unittest.TestCase):
         now=time.time()
         c={"max_tick_age_sec":5,"max_spread_points":20,"max_drawdown_pct":3,"min_free_margin":100}
         t=NS(bid=1.1,ask=1.1001,time_msc=now*1000)
-        i=NS(point=.00001)
+        i=NS(point=.00001,trade_tick_size=.00001)
         a=NS(equity=1000,margin_free=500,trade_allowed=True,trade_expert=True)
         self.assertEqual(guard(None,c,t,i,a,{},now),1000)
         with self.assertRaises(RuntimeError):guard(None,c,t,i,a,{},now+10)

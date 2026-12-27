@@ -7,6 +7,7 @@ import {RiskCalculator} from "./risk-calculator";
 import {TradeReview} from "./trade-review";
 import {LearningStudio} from "./learning-studio";
 import {StyleReplay} from "./style-replay";
+import {BotStatus} from "./bot-status";
 import type {Row} from "./learning-types";
 
 export const BOT_TABS=["Entry Scanner","Bot Control","Compare Styles","Risk","Bot Journal","Learning"] as const;
@@ -96,6 +97,7 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
   {message&&<p role="status" className="qt-muted">{message}</p>}
   {tab==="Entry Scanner"&&<EntryWorkspace bot={bot} focus={focus}/>}
   {tab==="Bot Control"&&<div className="qt-bot-section">
+   <BotStatus bot={bot}/>
    <strong>{real?"REAL_READ_ONLY":bot?.mode||"OBSERVE"} · {bot?.state||"WAIT"}</strong>
    <span>{bot?.reason||"Đang chờ worker"} · {bot?.version||"—"}</span>
    {config?.cost_model?.demo_assumption&&<small>DEMO · chi phí giả định theo spread, chưa xác minh phí thực.</small>}

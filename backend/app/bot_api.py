@@ -63,6 +63,86 @@ class DemoCostApproval(BaseModel):
     enabled:bool
     confirmation:str
 
+class SpreadApproval(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    scope:str
+    fingerprint:str
+    binding:str
+    previous_id:str|None=None
+    max_bps:str
+    max_price:str|None=None
+    confirmation:str
+
+class CalendarImport(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    fingerprint:str
+    row:dict
+    document_base64:str=Field(max_length=2_666_672)
+    confirmation:str
+
+@router.get("/api/demo/{slot}/calendar")
+def get_calendar(slot:str):
+    key,view,real,_=scope(slot)
+    from .session_calendar import calendar_status,calendar_gate
+    now=int(time.time()*1000)
+    cal,status=calendar_status(key[0],key[2],now)
+    _,_,session=calendar_gate(cal,now)
+    next_session=next((s for s in cal.sessions if s.start_msc>now),None) if cal else None
+    template=market.read(slot,"calendar-template",{}) or {}
+    if (template.get("account_key")!=key[0] or template.get("symbol")!=key[2] or
+        template.get("stream_id")!=view.get("stream_id") or
+        not 0<=now-template.get("updated_at_msc",0)<=30000):template={}
+    return {"status":status,"session":session,"source":cal.source if cal else None,
+            "verified_at_msc":cal.known_at_msc if cal else None,
+            "coverage_end_msc":cal.coverage_end_msc if cal else None,
+            "next_start_msc":next_session.start_msc if next_session else None,
+            "template":{k:v for k,v in template.items() if k not in ("account_key","stream_id")},
+            "real_read_only":real}
+
+@router.post("/api/demo/{slot}/calendar/import")
+def import_calendar(slot:str,body:CalendarImport,request:Request):
+    local(request)
+    key,view,real,_=scope(slot)
+    if real or not view.get("demo_verified"):raise HTTPException(403,"VERIFIED_DEMO_REQUIRED")
+    p=research_profile(slot,key,view)
+    if not p or p.get("fingerprint")!=body.fingerprint:raise HTTPException(409,"CURRENT_INSTRUMENT_REQUIRED")
+    if body.confirmation!="APPROVE DATED CALENDAR":raise HTTPException(422,"EXPLICIT_CALENDAR_APPROVAL_REQUIRED")
+    import base64,binascii
+    from .session_calendar import install_reviewed_calendar
+    try:
+        doc=base64.b64decode(body.document_base64,validate=True)
+        if body.row.get("account_key",key[0])!=key[0] or body.row.get("symbol",key[2])!=key[2]:
+            raise ValueError("CALENDAR_SCOPE_MISMATCH")
+        row={**body.row,"account_key":key[0],"symbol":key[2],"verified":True}
+        state.command(slot,False)
+        digest=install_reviewed_calendar(row,doc,key[0],key[2],int(time.time()*1000))
+    except (ValueError,binascii.Error) as exc:bad(exc)
+    return {"state":"REARM_REQUIRED","source_hash":digest}
+
+@router.post("/api/demo/{slot}/spread-policy/approve")
+def approve_spread_policy(slot:str,body:SpreadApproval,request:Request):
+    local(request)
+    key,view,real,_=scope(slot)
+    if real or not view.get("demo_verified") or view.get("account_mode")!="DEMO":
+        raise HTTPException(403,"VERIFIED_DEMO_REQUIRED")
+    if body.confirmation!="APPROVE SPREAD POLICY":
+        raise HTTPException(422,"EXPLICIT_SPREAD_APPROVAL_REQUIRED")
+    p=research_profile(slot,key,view)
+    if (not p or not p.get("policy_approved") or not p.get("binding") or
+        (p.get("scope"),p.get("fingerprint"),p.get("binding"))!=(body.scope,body.fingerprint,body.binding)):
+        raise HTTPException(409,"CURRENT_INSTRUMENT_REQUIRED")
+    from .research_evidence import EvidenceStore
+    from .spread_policy import approved_policy,approve_normalized
+    store=EvidenceStore()
+    current=approved_policy(store,body.scope,body.fingerprint)
+    if (current or {}).get("id")!=body.previous_id:
+        raise HTTPException(409,"SPREAD_POLICY_SCOPE_CHANGED")
+    try:policy=approve_normalized(store,body.scope,body.fingerprint,body.max_bps,body.max_price)
+    except ValueError as exc:bad(exc)
+    state.command(slot,False)
+    market.write(slot,"research-check",{"id":uuid.uuid4().hex,"account_key":key[0],"symbol":key[2]})
+    return {"policy":policy,"state":"REARM_REQUIRED"}
+
 def research_profile(slot,key,view):
     p=market.read(slot,"research-profile",{}) or {}
     if (p.get("account_key")!=key[0] or p.get("symbol")!=key[2] or
@@ -74,9 +154,29 @@ def research_profile(slot,key,view):
 def get_research_profile(slot:str):
     key,view,real,_=scope(slot)
     p=research_profile(slot,key,view)
+    spread=None
+    quote=None
+    if p:
+        try:
+            from types import SimpleNamespace
+            from .spread_policy import make_spread_quote
+            spec=p["metadata"]["specifications"]
+            proof=view.get("bot_time_verification") or {}
+            if proof.get("status")=="VERIFIED":
+                tick=SimpleNamespace(bid=view.get("bid"),ask=view.get("ask"),
+                    time_msc=proof.get("normalized_tick_time_msc"))
+                info=SimpleNamespace(point=spec["point"],trade_tick_size=spec["trade_tick_size"])
+                quote=make_spread_quote(tick,info,int(time.time()*1000),int(p["limits"]["max_tick_age_sec"])*1000)
+                legacy_bps=(__import__("decimal").Decimal(p["limits"]["max_spread_points"])*quote.point/
+                            ((quote.bid+quote.ask)/2)*10000)
+                spread={**quote.public(),"legacy_equivalent_bps":str(legacy_bps)}
+        except (KeyError,ValueError,TypeError,ArithmeticError):pass
+    from .spread_policy import spread_proposal
+    proposal=spread_proposal(quote,p.get("spread_distribution") if p else None,p,int(time.time()*1000))
     return {"profile":{k:v for k,v in p.items() if k!="account_key"} if p else None,
             "time_verification":view.get("bot_time_verification") or
-                (market.read(slot,"market",{}) or {}).get("time_verification"),"real_read_only":real}
+                (market.read(slot,"market",{}) or {}).get("time_verification"),"real_read_only":real,
+            "spread_snapshot":spread,"spread_proposal":proposal}
 
 @router.post("/api/demo/{slot}/research-check")
 def research_check(slot:str,request:Request):

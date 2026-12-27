@@ -83,9 +83,9 @@ class V2Tests(unittest.TestCase):
         tick=NS(bid=100,ask=100.02,time_msc=100000)
         account=NS(equity=20,margin_free=20)
         ledger={"peak":20,"day_start_equity":20}
-        self.assertIsNone(risk_gate(cfg,tick,NS(point=.01),account,ledger,100,real=True))
-        self.assertEqual(risk_gate(cfg,tick,NS(point=.001),account,ledger,100,real=True),"SPREAD_LIMIT")
-        self.assertEqual(risk_gate(cfg,tick,NS(point=.01),account,ledger,111,real=True),"STALE_TICK")
+        self.assertIsNone(risk_gate(cfg,tick,NS(point=.01,trade_tick_size=.01),account,ledger,100,real=True))
+        self.assertEqual(risk_gate(cfg,tick,NS(point=.001,trade_tick_size=.01),account,ledger,100,real=True),"SPREAD_LIMIT")
+        self.assertEqual(risk_gate(cfg,tick,NS(point=.01,trade_tick_size=.01),account,ledger,111,real=True),"STALE_TICK")
 
     def test_legacy_control_cannot_start_execution(self):
         from fastapi.testclient import TestClient

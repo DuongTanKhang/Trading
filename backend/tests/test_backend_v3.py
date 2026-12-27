@@ -112,7 +112,7 @@ class TestIntents(unittest.TestCase):
         cfg={"login":1,"server":"demo","symbol":"EURUSD","volume":.01,"max_tick_age_sec":10,"max_spread_points":30,"max_drawdown_pct":10,"min_free_margin":10,"stop_points":30,"take_points":50,"max_loss_pct":1,"magic":44,"fill_mode":"IOC"}
         acct=NS(trade_mode=0,login=1,server="demo",equity=10000.,margin_free=1000.,trade_allowed=True,trade_expert=True)
         tick=NS(bid=1.,ask=1.0001,time_msc=now*1000)
-        info=NS(point=.00001,digits=5,volume_min=.01,volume_max=1.,volume_step=.01,trade_stops_level=1)
+        info=NS(point=.00001,trade_tick_size=.00001,digits=5,volume_min=.01,volume_max=1.,volume_step=.01,trade_stops_level=1)
         mt=NS(ACCOUNT_TRADE_MODE_DEMO=0,ORDER_TYPE_BUY=0,ORDER_TYPE_SELL=1,TRADE_ACTION_DEAL=1,ORDER_TIME_GTC=0,ORDER_FILLING_IOC=1,TRADE_RETCODE_DONE=10009,
               account_info=lambda:acct,positions_get=lambda:[],orders_get=lambda:[],order_calc_margin=lambda *a:10.,order_calc_profit=lambda *a:-1.,order_check=lambda req:NS(retcode=0),
               symbol_info_tick=lambda s:tick,order_send=lambda req:(calls.append(req) or NS(retcode=10009,deal=77,order=88,price=req["price"])))

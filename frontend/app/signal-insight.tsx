@@ -120,7 +120,9 @@ function Report({data,digits,available,show,historical}:{data:SignalSnapshot;dig
    {i.current_conditions.map((c,n)=><ConditionCard key={n} c={c} decision={{...i,conditions:i.current_conditions!,evidence:[]}}
     digits={digits} available={available} show={show}/>)}</details>}
   {!historical&&<section><h4>Trạng thái thực thi</h4><p>{data.execution?.mode==="READ_ONLY"&&data.execution.blocked_reason==="Market-data analysis only"?
-   "Chỉ phân tích dữ liệu thị trường":EXECUTION[data.execution?.mode||"READ_ONLY"]||"Chưa xác định"}</p></section>}
+   "Chỉ phân tích dữ liệu thị trường":EXECUTION[data.execution?.mode||"READ_ONLY"]||"Chưa xác định"}</p>
+   {data.execution?.blocked_reason&&<small>{data.execution.blocked_reason}</small>}
+   {data.execution?.entry_state&&<small>Entry · {data.execution.entry_state}</small>}</section>}
   <section><h4>Phương pháp và giới hạn</h4><p>{METHOD_TEXT[data.slot]||"Chưa có mô tả phương pháp."}</p>
    <p className="si-muted">{LIMITS[data.slot]||"Tín hiệu phục vụ nghiên cứu."}</p></section>
   <details className="si-technical"><summary>Dữ liệu kỹ thuật</summary>
