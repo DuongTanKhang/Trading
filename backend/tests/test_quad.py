@@ -155,7 +155,9 @@ class QuadTests(unittest.TestCase):
             self.assertEqual(api.post(url+"/selection",json=body,headers=headers).status_code,200)
             self.assertEqual(api.post(url+"/selection",json=body,headers=headers).status_code,409)
             self.assertEqual(api.post(url+"/control",json={"enabled":True},headers=headers).status_code,409)
-            self.assertEqual(len(api.get("/api/demo/timeframes").json()),7)
+            frames={r["name"]:r["seconds"] for r in api.get("/api/demo/timeframes").json()}
+            self.assertEqual(frames["M3"],180)
+            self.assertIsNone(frames["D1"])
 
     def test_switch_blocked_for_positions_and_unknown(self):
         from app import main

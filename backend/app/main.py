@@ -2,6 +2,7 @@ from contextlib import asynccontextmanager
 import asyncio
 import os
 import re
+import sqlite3
 import time
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -238,6 +239,10 @@ def control(slot:str,body:Control,request:Request):
                 if not lock.acquire():raise HTTPException(409,"Selection busy")
                 locks.append(lock)
             views=[managed_status(s,include_private=True) for s in slots]
+            from .bot_store import BotStore
+            for s,v in zip(slots,views):
+                if v.get("_account_key") and v.get("symbol") and BotStore().config(v["_account_key"],s,v["symbol"])["policy"]!="LEGACY_FIXED":
+                    raise HTTPException(409,"Use the autonomous bot controls for dynamic policy")
             if not all(can_start(v) for v in views):
                 raise HTTPException(409,"Workers must be connected, matched, armed, fresh, paused and reconciled")
             if slot=="all":
@@ -477,9 +482,13 @@ def set_selection(slot:str,body:Selection,request:Request):
     if view.get("account_mode")=="REAL_READ_ONLY":
         if not (view.get("market_data_verified") and view.get("market_connected")):
             raise HTTPException(409,"Verified market-data session required")
-    elif view.get("positions_data")!=[] or view.get("orders_data")!=[] or view.get("reconciliation_required") is not False:
+    from .bot_store import BotStore
+    display_only=bool(view.get("_account_key") and body.symbol==view.get("symbol") and
+        (view.get("account_mode")=="REAL_READ_ONLY" or
+         BotStore().config(view["_account_key"],slot,body.symbol)["policy"]=="DYNAMIC_RISK_V1"))
+    if not display_only and view.get("account_mode")!="REAL_READ_ONLY" and (view.get("positions_data")!=[] or view.get("orders_data")!=[] or view.get("reconciliation_required") is not False):
         raise HTTPException(409,"Positions, orders or reconciliation prevent switching")
-    try:return qm.request_selection(slot,body.symbol,body.timeframe,body.expected_generation,view.get("_account_key"),view.get("stream_id"))
+    try:return qm.request_selection(slot,body.symbol,body.timeframe,body.expected_generation,view.get("_account_key"),view.get("stream_id"),display_only)
     except (RuntimeError,OSError):raise HTTPException(409,"Selection changed or busy; refresh and retry") from None
 
 
@@ -516,6 +525,8 @@ async def demo_stream(request:Request):
         telemetry={}
         reaction_views={}
         reaction_keys={}
+        bot_views={}
+        bot_parts={}
         from .quad_diagnostics import Diagnostics, StageError
         diagnostics={s:Diagnostics(s) for s in IDS}
         def encode(message):
@@ -532,6 +543,35 @@ async def demo_stream(request:Request):
                 yield encode({"type":"summary","synchronized":aligned(list(views.values())),
                               "start_all_ready":all(ready) and aligned(list(views.values())) and independent(list(views.values()))})
             for slot in IDS:
+                from .bot_api import snapshot as bot_snapshot
+                view=views.get(slot,{})
+                key=reaction_keys.get(slot)
+                bot=bot_snapshot(slot,(key,slot,view.get("symbol")),view) if key and view.get("connected") else None
+                comparable={k:v for k,v in bot.items() if k!="updated_at_msc"} if bot else None
+                if bot_views.get(slot,False)!=comparable:
+                    bot_views[slot]=comparable
+                    context={k:view.get(k) for k in ("symbol","timeframe","stream_id","stream_epoch","generation")}
+                    yield encode({"type":"bot_status","slot":slot,**context,"data":bot})
+                    for kind,part in (("entry_update","scanner"),("risk_preview","risk")):
+                        value=bot.get(part) if bot else None
+                        if bot_parts.get((slot,kind),False)!=value:
+                            bot_parts[(slot,kind)]=value
+                            yield encode({"type":kind,"slot":slot,**context,"data":value})
+                if heartbeat and key and view.get("connected") and view.get("symbol"):
+                    from .bot_store import BotStore
+                    from .demo_state import ROOT
+                    path=ROOT/("bots-real.sqlite" if view.get("account_mode")=="REAL_READ_ONLY" else "bots.sqlite")
+                    if path.exists():
+                        store=BotStore(path)
+                        for kind,record in (("trade_update","review"),("learning_update","evaluation")):
+                            try:rows=store.page(key,slot,view["symbol"],record,1)["rows"]
+                            except (OSError,RuntimeError,ValueError,sqlite3.Error):
+                                continue  # A research journal failure must not interrupt market SSE.
+                            value=rows[0] if rows else None
+                            if bot_parts.get((slot,kind),False)!=value:
+                                bot_parts[(slot,kind)]=value
+                                yield encode({"type":kind,"slot":slot,"data":value,
+                                    **{k:view.get(k) for k in ("symbol","timeframe","stream_id","stream_epoch","generation")}})
                 from .reaction_api import current as current_reaction, update as reaction_update
                 reaction=current_reaction(slot, views.get(slot, {}), reaction_keys.get(slot))
                 change=reaction_update(reaction_views.get(slot), reaction)
@@ -620,3 +660,5 @@ from .signal_api import router as signal_router
 app.include_router(signal_router)
 from .reaction_api import router as reaction_router
 app.include_router(reaction_router)
+from .bot_api import router as bot_router
+app.include_router(bot_router)

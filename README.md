@@ -13,6 +13,8 @@ Xem [hướng dẫn launcher](docs/WINDOWS_LAUNCHER.md) để xử lý lỗi và
 
 Command Center gồm bốn biểu đồ Wyckoff, SMC, Elliott Wave và Hybrid. Dự án hỗ trợ nghiên cứu, backtest, walk-forward và MT5 trên Windows với DEMO và REAL_READ_ONLY. Tài khoản REAL chỉ cung cấp dữ liệu thị trường. Mọi lệnh thật đều bị chặn. Các chiến lược là mô hình quy tắc định lượng để nghiên cứu, chưa xác nhận lợi nhuận. Không đưa API ra Internet.
 
+Xem [Autonomous Bot Lab V1](docs/AUTONOMOUS_BOT_LAB.md) để sử dụng Entry Scanner, Risk, Shadow, Bot Journal và Learning Studio, cùng kết quả nghiệm thu.
+
 ## Strategy Signals và Insight
 
 Mỗi terminal hiển thị BUY, SELL hoặc WAIT từ engine tương ứng trên nến đã đóng. Chọn **Insight** để xem điều kiện, bằng chứng, mức giá, tham số và trạng thái thực thi riêng. Tín hiệu có thể là Last known khi feed cũ. Insight không bật giao dịch. Xem [hướng dẫn và quy tắc](docs/SIGNAL_INSIGHT.md).

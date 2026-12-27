@@ -2,10 +2,14 @@
 from __future__ import annotations
 import hashlib
 import json
+import os
 import sqlite3
 import time
-from contextlib import contextmanager
+import uuid
+from pathlib import Path
+from contextlib import contextmanager, closing
 from . import demo_state as state
+from .process_lock import FileLock
 
 TERMINAL = {"FILLED","CHECK_REJECTED","CANCELLED","RECONCILED"}
 UNRESOLVED = "('SENDING','UNKNOWN','RESERVED')"
@@ -16,7 +20,36 @@ def account_key(server, login):
 
 class IntentLedger:
     def __init__(self, db_path=None):
-        self.path = db_path or state.ROOT / "intents.sqlite"
+        self.path = Path(db_path or state.ROOT / "intents.sqlite")
+        lock=FileLock(self.path.with_name(self.path.name+".schema.lock"))
+        deadline=time.monotonic()+15
+        while not lock.acquire():
+            if time.monotonic()>=deadline:raise RuntimeError("INTENT_MIGRATION_BUSY")
+            time.sleep(.05)
+        try:
+            self.backup_before_links()
+            self.initialize()
+        finally:lock.release()
+
+    def backup_before_links(self):
+        """Create a consistent SQLite backup before extending an existing ledger."""
+        if not self.path.exists() or not self.path.stat().st_size:return
+        with closing(sqlite3.connect(self.path,timeout=10)) as source:
+            tables={r[0] for r in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "intents" not in tables or "intent_links" in tables:return
+            dest=self.path.with_name(self.path.name+".pre-bot-v1.bak")
+            if dest.exists():
+                dest=self.path.with_name(self.path.name+".pre-bot-v1."+uuid.uuid4().hex+".bak")
+            temp=dest.with_name(dest.name+"."+uuid.uuid4().hex+".tmp")
+            try:
+                with closing(sqlite3.connect(temp)) as backup:
+                    source.backup(backup)
+                    if backup.execute("PRAGMA integrity_check").fetchone()[0]!="ok":
+                        raise RuntimeError("INTENT_BACKUP_INVALID")
+                os.replace(temp,dest)
+            finally:temp.unlink(missing_ok=True)
+
+    def initialize(self):
         with self.db() as c:
             c.execute("PRAGMA journal_mode=WAL")
             c.execute("""CREATE TABLE IF NOT EXISTS intents(
@@ -31,6 +64,10 @@ class IntentLedger:
             c.execute("""CREATE TABLE IF NOT EXISTS strategy_events (
                 id TEXT PRIMARY KEY, slot TEXT NOT NULL, account_key TEXT NOT NULL,
                 symbol TEXT, created REAL NOT NULL, payload TEXT NOT NULL)""")
+            c.execute("""CREATE TABLE IF NOT EXISTS intent_links (
+                intent_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, slot TEXT NOT NULL,
+                symbol TEXT NOT NULL, setup_id TEXT NOT NULL, payload TEXT NOT NULL,
+                UNIQUE(account_key,slot,symbol,setup_id))""")
 
     @contextmanager
     def db(self):
@@ -140,7 +177,7 @@ class IntentLedger:
             r=c.execute("SELECT updated,payload FROM account_history WHERE account_key=?",(key,)).fetchone()
             return {"updated_at":r[0],"rows":json.loads(r[1])} if r else None
 
-    def reserve(self,slot,key,bar,symbol,direction,request):
+    def reserve(self,slot,key,bar,symbol,direction,request,link=None):
         uid=hashlib.sha256(f"{slot}|{key}|{symbol}|{bar}".encode()).hexdigest()[:24]
         now=time.time(); request={**request,"comment":"D"+uid[:22]}
         with self.db() as c:
@@ -149,10 +186,16 @@ class IntentLedger:
                 raise RuntimeError("Unreconciled intent")
             if c.execute("SELECT id FROM intents WHERE account_key=? AND symbol=? AND bar=?",(key,symbol,bar)).fetchone():
                 return None
+            if link and c.execute("SELECT intent_id FROM intent_links WHERE account_key=? AND slot=? AND symbol=? AND setup_id=?",
+                                  (key,slot,symbol,link["setup_id"])).fetchone():
+                return None
             try:
                 c.execute("INSERT INTO intents VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                           (uid,slot,key,bar,symbol,direction,"RESERVED",now,now,json.dumps(request,allow_nan=False),None))
             except sqlite3.IntegrityError: return None
+            if link:
+                c.execute("INSERT INTO intent_links VALUES (?,?,?,?,?,?)",
+                          (uid,key,slot,symbol,link["setup_id"],json.dumps(link,allow_nan=False)))
         return uid
 
     def transition(self,uid,old,new,result=None):

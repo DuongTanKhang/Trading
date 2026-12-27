@@ -9,9 +9,9 @@ from . import demo_state as state
 from .advanced import IDS
 from .process_lock import FileLock
 
-TIMEFRAMES = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800,
+TIMEFRAMES = {"M1": 60, "M3": 180, "M5": 300, "M15": 900, "M30": 1800,
               "H1": 3600, "H4": 14400, "D1": None}
-KINDS = ("real-verification", "market", "chart", "catalog", "selection", "selection-ack", "catalog-refresh", "active", "history", "session", "reconnect", "insight", "reactions")
+KINDS = ("real-verification", "market", "chart", "catalog", "selection", "selection-ack", "catalog-refresh", "active", "history", "session", "reconnect", "insight", "reactions", "bot")
 FIAT = set("USD EUR GBP JPY CHF CAD AUD NZD NOK SEK DKK SGD HKD CNY CNH MXN ZAR TRY PLN HUF CZK".split())
 
 
@@ -166,7 +166,7 @@ def selection(slot):
             "reason": ack.get("reason") if ack.get("generation") == req.get("generation") else None}
 
 
-def request_selection(slot, symbol, timeframe, expected, account_key=None, stream_id=None):
+def request_selection(slot, symbol, timeframe, expected, account_key=None, stream_id=None, display_only=False):
     lock = FileLock(state.ROOT / f"{slot}.selection.guard")
     if not lock.acquire():raise RuntimeError("Selection busy")
     try:
@@ -175,8 +175,8 @@ def request_selection(slot, symbol, timeframe, expected, account_key=None, strea
         if expected != generation:raise RuntimeError("Selection generation changed")
         req = {"slot": slot, "symbol": symbol, "timeframe": timeframe, "generation": generation+1,
                "request_id": uuid.uuid4().hex, "requested_at": time.time(),
-               "account_key": account_key, "stream_id": stream_id}
-        state.command(slot, False)
+               "account_key": account_key, "stream_id": stream_id, "display_only":bool(display_only)}
+        if not display_only:state.command(slot, False)
         write(slot, "selection", req, durable=True)
         return selection(slot)
     finally:lock.release()

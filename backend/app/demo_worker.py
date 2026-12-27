@@ -89,23 +89,30 @@ def append_log(slot,event,key=None,symbol=None):
     current=state.read(slot,"journal",[]) or []
     state.write(slot,"journal",(current+[event])[-500:])
 
-def attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger):
+def attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,*,plan=None,size=None,valid=None):
     from .account_manager import AccountStore
     store=AccountStore()
     if store.path.exists():
         with store.locked():
             if store.pending(slot):return
-            return _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger)
-    return _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger)
+            return _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,plan=plan,size=size,valid=valid)
+    return _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,plan=plan,size=size,valid=valid)
 
-def _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger):
+def _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,*,plan=None,size=None,valid=None):
     # A single account is dedicated to its strategy. Never alter another position/order.
     if not target or stop_requested():return
     account=require_demo(mt,cfg)
+    if plan:
+        from .position_sizing import profile_binding
+        info=mt.symbol_info(cfg["symbol"]);tick=mt.symbol_info_tick(cfg["symbol"])
+        if (not info or not tick or not cfg.get("profile_binding") or
+            profile_binding(cfg,cfg["symbol"],plan.account_scope,info)!=cfg["profile_binding"]):
+            raise RuntimeError("Broker risk profile changed")
     guard(mt,cfg,tick,info,account,ledger,time.time())
     if not (state.read_strict(slot,"control",{}) or {}).get("enabled"):return
     if ledger.get("blocked"):raise RuntimeError("Previous order outcome needs manual reconciliation")
-    if ledger.get("last_bar")==bars[-1].time:return
+    intent_bar=str(plan.entry_bar_msc) if plan else bars[-1].time
+    if ledger.get("last_bar")==intent_bar:return "SKIPPED_DUPLICATE"
     intents=IntentLedger()
     key=intents.account_key(cfg["server"],cfg["login"])
     day_start=datetime.now(timezone.utc).replace(hour=0,minute=0,second=0,microsecond=0).timestamp()
@@ -113,33 +120,73 @@ def _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger):
     if intents.count_today(slot,key,day_start)>=cfg.get("max_daily_entries",5):raise RuntimeError("Daily order cap")
     positions=mt.positions_get();orders=mt.orders_get()
     if positions is None or orders is None:raise RuntimeError("Unable to reconcile positions/orders")
-    if positions or orders:return
-    volume=float(cfg["volume"])
+    if positions or orders:return "POSITION_OPEN"
+    if plan:
+        from .position_sizing import broker_size
+        if (not valid or not valid() or not size or size.reason!="READY" or
+            plan.account_scope!=IntentLedger.account_key(cfg["server"],cfg["login"]) or
+            plan.slot!=slot or plan.symbol!=cfg["symbol"] or
+            plan.direction!=("BUY" if target>0 else "SELL") or
+            not plan.created_at_msc<=int(time.time()*1000)<plan.valid_until_msc):
+            raise RuntimeError("Dynamic plan is no longer eligible")
+        checked=broker_size(mt,plan,{**cfg,"volume":float(size.volume)},info,account,ledger)
+        if checked.reason!="READY" or checked.volume!=size.volume:
+            raise RuntimeError("Dynamic risk changed")
+    volume=float(size.volume if plan else cfg["volume"])
     if volume<info.volume_min or volume>info.volume_max or abs(volume/info.volume_step-round(volume/info.volume_step))>1e-7:raise RuntimeError("Unsupported lot step")
-    if min(cfg["stop_points"],cfg["take_points"])<max(info.trade_stops_level,1):raise RuntimeError("Stops below broker minimum")
+    if not plan and min(cfg["stop_points"],cfg["take_points"])<max(info.trade_stops_level,1):raise RuntimeError("Stops below broker minimum")
     price=tick.ask if target>0 else tick.bid
     typ=mt.ORDER_TYPE_BUY if target>0 else mt.ORDER_TYPE_SELL
     margin=mt.order_calc_margin(typ,cfg["symbol"],volume,price)
     if margin is None or margin<0 or margin>account.margin_free-cfg["min_free_margin"]:raise RuntimeError("Margin insufficient")
-    sl=round(price-target*cfg["stop_points"]*info.point,info.digits)
-    tp=round(price+target*cfg["take_points"]*info.point,info.digits)
+    if plan:
+        if price!=plan.expected_entry:raise RuntimeError("Quote changed since plan")
+        sl,tp=plan.stop_loss,plan.take_profit
+        if min((price-sl)*target,(tp-price)*target)<max(info.trade_stops_level,1)*info.point:
+            raise RuntimeError("Stops below broker minimum")
+    else:
+        sl=round(price-target*cfg["stop_points"]*info.point,info.digits)
+        tp=round(price+target*cfg["take_points"]*info.point,info.digits)
     projected=mt.order_calc_profit(typ,cfg["symbol"],volume,price,sl)
     if projected is None or not math.isfinite(projected) or projected>=0 or -projected>account.equity*cfg["max_loss_pct"]/100:raise RuntimeError("Estimated stop loss exceeds demo risk cap")
     req={"action":mt.TRADE_ACTION_DEAL,"symbol":cfg["symbol"],"volume":volume,"type":typ,"price":price,"sl":sl,"tp":tp,"deviation":10,
          "magic":int(cfg["magic"]),"comment":f"DEMO-{slot}","type_time":mt.ORDER_TIME_GTC,"type_filling":getattr(mt,"ORDER_FILLING_"+cfg["fill_mode"])}
     # Unique journal intent is committed before check or send, never blindly retry.
-    uid=intents.reserve(slot,key,bars[-1].time,cfg["symbol"],target,req)
-    if not uid:return
+    link=None
+    if plan:
+        from dataclasses import asdict
+        link={**asdict(plan),"size":{k:str(v) for k,v in asdict(size).items()},
+              "tick_size":float(info.trade_tick_size),"entry_spread":float(tick.ask-tick.bid)}
+    uid=intents.reserve(slot,key,intent_bar,cfg["symbol"],target,req,link=link)
+    if not uid:return "SKIPPED_DUPLICATE"
     req["comment"]="D"+uid[:22]
-    ledger["last_bar"]=bars[-1].time
+    ledger["last_bar"]=intent_bar
     if cfg.get("_allow_saved_login"):intents.save_risk(slot,key,ledger)
     else:state.write(slot,"ledger",ledger)
     try:
+        if plan:
+            # Revalidate immediately before the broker check as well as before sending.
+            a=require_demo(mt,cfg)
+            q=mt.symbol_info_tick(cfg["symbol"])
+            spec=mt.symbol_info(cfg["symbol"])
+            if (not q or not spec or not valid() or stop_requested() or
+                not (state.read_strict(slot,"control",{}) or {}).get("enabled") or
+                (q.ask if target>0 else q.bid)!=plan.expected_entry or
+                int(time.time()*1000)>=plan.valid_until_msc or
+                profile_binding(cfg,cfg["symbol"],plan.account_scope,spec)!=cfg["profile_binding"]):
+                raise RuntimeError("Dynamic plan changed before check")
+            guard(mt,cfg,q,spec,a,ledger,time.time())
+            positions,orders=mt.positions_get(),mt.orders_get()
+            if positions is None or orders is None or positions or orders:
+                raise RuntimeError("Position state changed before check")
+            current=broker_size(mt,plan,{**cfg,"volume":volume},spec,a,ledger)
+            if current.reason!="READY" or current.volume!=size.volume:
+                raise RuntimeError("Dynamic risk changed before check")
         check=mt.order_check(req)
         if check is None or check.retcode!=0:
             intents.transition(uid,"RESERVED","CHECK_REJECTED",{"retcode":getattr(check,"retcode",None)})
             append_log(slot,{"time":utc(time.time()),"event":"REJECTED_CHECK","retcode":getattr(check,"retcode",None),"intent":uid},key,cfg["symbol"])
-            return
+            return "CHECK_REJECTED"
         a=require_demo(mt,cfg);latest=mt.symbol_info_tick(cfg["symbol"])
         if not latest:raise RuntimeError("No tick")
         guard(mt,cfg,latest,info,a,ledger,time.time())
@@ -147,7 +194,17 @@ def _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger):
         positions=mt.positions_get();orders=mt.orders_get()
         if positions is None or orders is None or positions or orders:raise RuntimeError("Position state changed; reconcile")
         live_price=latest.ask if target>0 else latest.bid
-        if abs(live_price-price)/info.point>10:raise RuntimeError("Quote moved since order_check")
+        if plan:
+            latest_info=mt.symbol_info(cfg["symbol"])
+            if not latest_info or profile_binding(cfg,cfg["symbol"],plan.account_scope,latest_info)!=cfg["profile_binding"]:
+                raise RuntimeError("Broker risk profile changed before send")
+            guard(mt,cfg,latest,latest_info,a,ledger,time.time())
+            if not valid() or int(time.time()*1000)>=plan.valid_until_msc or live_price!=plan.expected_entry:
+                raise RuntimeError("Dynamic plan changed before send")
+            refreshed=broker_size(mt,plan,{**cfg,"volume":volume},latest_info,a,ledger)
+            if refreshed.reason!="READY" or refreshed.volume!=size.volume:
+                raise RuntimeError("Dynamic risk changed before send")
+        elif abs(live_price-price)/info.point>10:raise RuntimeError("Quote moved since order_check")
         # Reread account immediately before request, then make only one demo send.
         require_demo(mt,cfg)
     except Exception:
@@ -161,10 +218,11 @@ def _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger):
         raise RuntimeError("Demo request outcome unknown; reconcile") from None
     elapsed=round((time.monotonic()-begin)*1000,1)
     accepted=result is not None and result.retcode==mt.TRADE_RETCODE_DONE and bool(getattr(result,"deal",0))
-    ev={"time":utc(time.time()),"bar":bars[-1].time,"event":"DEMO_FILLED" if accepted else "DEMO_RESULT_RECONCILE","retcode":getattr(result,"retcode",None),"order":getattr(result,"order",None),"deal":getattr(result,"deal",None),"volume":volume,"requested_price":price,"fill_price":getattr(result,"price",None),"latency_ms":elapsed,"side":"BUY" if target==1 else "SELL","sl":sl,"tp":tp,"intent":uid}
+    ev={"time":utc(time.time()),"bar":intent_bar,"event":"DEMO_FILLED" if accepted else "DEMO_RESULT_RECONCILE","retcode":getattr(result,"retcode",None),"order":getattr(result,"order",None),"deal":getattr(result,"deal",None),"volume":volume,"requested_price":price,"fill_price":getattr(result,"price",None),"latency_ms":elapsed,"side":"BUY" if target==1 else "SELL","sl":sl,"tp":tp,"intent":uid}
     intents.transition(uid,"SENDING","FILLED" if accepted else "UNKNOWN",ev)
     append_log(slot,ev,key,cfg["symbol"])
     if not accepted:raise RuntimeError("Demo request outcome uncertain; reconcile")
+    return "FILLED"
 
 def reconcile(mt,slot,cfg,intents):
     """Read-only evidence. Never unlock negative/ambiguous results or issue a retry."""

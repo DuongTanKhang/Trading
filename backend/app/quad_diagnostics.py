@@ -17,6 +17,8 @@ REASONS = {
     "POSITIONS_READ": "Positions unavailable",
     "ORDERS_READ": "Pending orders unavailable",
     "HISTORY_READ": "Broker history unavailable",
+    "RESEARCH_PROFIT_CALC": "Research profit estimate unavailable",
+    "RESEARCH_MARGIN_CALC": "Research margin estimate unavailable",
     "STATE_WRITE": "Local state write failed",
     "SSE_PUBLISH": "Stream publication failed",
 }

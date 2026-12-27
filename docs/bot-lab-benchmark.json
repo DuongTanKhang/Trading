@@ -1,0 +1,72 @@
+{
+  "source": "synthetic OBSERVE; no MT5 or execution",
+  "platform": "win32",
+  "iterations_per_worker": 80,
+  "workers": [
+    {
+      "slot": "elliott",
+      "pid": 9632,
+      "bootstrap_ms": 133.058,
+      "step_ms": {
+        "p50": 8.555,
+        "p95": 28.951,
+        "max": 45.261
+      },
+      "cpu_seconds": 0.375,
+      "peak_working_set_mib": 26.63,
+      "sampled_queue_max": 15,
+      "queue_capacity": 512,
+      "dropped": 0,
+      "queue_flushed": true
+    },
+    {
+      "slot": "hybrid",
+      "pid": 16560,
+      "bootstrap_ms": 374.798,
+      "step_ms": {
+        "p50": 7.602,
+        "p95": 32.199,
+        "max": 54.652
+      },
+      "cpu_seconds": 0.578,
+      "peak_working_set_mib": 32.73,
+      "sampled_queue_max": 13,
+      "queue_capacity": 512,
+      "dropped": 0,
+      "queue_flushed": true
+    },
+    {
+      "slot": "smc",
+      "pid": 19160,
+      "bootstrap_ms": 158.879,
+      "step_ms": {
+        "p50": 7.822,
+        "p95": 36.178,
+        "max": 59.188
+      },
+      "cpu_seconds": 0.266,
+      "peak_working_set_mib": 28.73,
+      "sampled_queue_max": 21,
+      "queue_capacity": 512,
+      "dropped": 0,
+      "queue_flushed": true
+    },
+    {
+      "slot": "wyckoff",
+      "pid": 4816,
+      "bootstrap_ms": 235.427,
+      "step_ms": {
+        "p50": 6.894,
+        "p95": 30.381,
+        "max": 64.315
+      },
+      "cpu_seconds": 0.312,
+      "peak_working_set_mib": 27.64,
+      "sampled_queue_max": 63,
+      "queue_capacity": 512,
+      "dropped": 0,
+      "queue_flushed": true
+    }
+  ],
+  "measurement": "step wall time; CPU process time; peak process working set; sampled queue depth"
+}

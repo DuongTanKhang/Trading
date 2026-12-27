@@ -98,6 +98,14 @@ class RealMarketReader:
         return sdk(self._mt,"CLOSED_BAR_LOAD" if start else "FORMING_BAR_LOAD",
                    self._mt.copy_rates_from_pos,symbol,tf,start,count)
 
+    def calculate_profit(self,*args):
+        self.verify_session()
+        return sdk(self._mt,"RESEARCH_PROFIT_CALC",self._mt.order_calc_profit,*args)
+
+    def calculate_margin(self,*args):
+        self.verify_session()
+        return sdk(self._mt,"RESEARCH_MARGIN_CALC",self._mt.order_calc_margin,*args)
+
     def close(self):
         self._mt.shutdown()
 
@@ -113,9 +121,13 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
     diag=Diagnostics(slot)
     from .reaction_adapter import AsyncReactionAdapter
     from .strategy_zones import ReactionScope
+    from .autonomous_bot import BotRuntime
+    from .real_research import ReadOnlyEstimator, research_limits, research_account
     reactions=AsyncReactionAdapter(real=True)
+    bot=BotRuntime(real=True)
     epoch=stream=None
     connected=False
+    research_day=research_equity=research_peak=None
     selected=chart=forming_time=last_tick=None
     catalog_at=status_at=history_retry=0
     symbols={}
@@ -170,6 +182,7 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
             token=(market.read(slot,"reconnect",{}) or {}).get("id")
             if token!=reconnect_seen:
                 reconnect_seen=token
+                bot.interrupt(slot)
                 reactions.disconnect(int(time.time()*1000))
                 connected=False
                 publish("RECONNECTING")
@@ -289,6 +302,23 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
                 last_tick=fingerprint
                 sequence+=1
                 reader.verify_session()
+                try:
+                    account=reader._verified_account
+                    day=int(now//86400)
+                    if day!=research_day:
+                        research_day,research_equity=day,float(getattr(account,"equity",0) or 0)
+                    equity=float(getattr(account,"equity",0) or 0)
+                    research_peak=max(research_peak or equity,equity)
+                    bot.step(slot=slot,account_key=key,symbol=symbol,stream=stream,epoch=epoch,
+                        display_generation=generation,read=lambda frame,start,count:
+                            reader.read_bars(symbol,getattr(mt,"TIMEFRAME_"+frame),start,count),
+                        info=info,tick=tick,account=research_account(account),
+                        ledger={"day_start_equity":research_equity,"peak":research_peak},
+                        base={**research_limits(symbol),"params":params},live=fresh,
+                        mt=ReadOnlyEstimator(reader))
+                except Exception as exc:
+                    bot.interrupt(slot)
+                    diag.record(exc)
                 reactions.safe_update({"slot":slot,"symbol":symbol,"timeframe":tf,"generation":generation,
                     "stream_id":stream,"stream_epoch":epoch,"chart_revision":chart["chart_revision"],
                     "sequence":sequence,"price_basis":{0:"bid",1:"last"}.get(getattr(info,"chart_mode",None),"unknown"),
@@ -313,6 +343,7 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
                 failures=0
                 wait(.5)
             except Exception as exc:
+                bot.interrupt(slot)
                 reactions.disconnect(int(time.time()*1000))
                 connected=False
                 reason=exc.code if isinstance(exc,ReadOnlySessionError) else "MARKET_DATA_UNAVAILABLE"
@@ -331,6 +362,7 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
                 # During a manual handoff, recheck promptly without ever logging in.
                 wait(2 if request_id else (2,5,10,30)[min(failures-1,3)])
     finally:
+        bot.close(slot)
         reactions.close()
         connected=False
         publish("DISCONNECTED","Market-data worker stopped")

@@ -126,3 +126,11 @@ main{min-width:0;min-height:100vh;display:flex;flex-direction:column}.topbar{hei
 .qt-reaction-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
 .qt-reaction-metrics>div{background:#111a24;padding:9px;border-radius:5px;overflow-wrap:anywhere}
 @media(max-width:540px){.qt-reaction-metrics{grid-template-columns:1fr}}
+.qt-bot-lab,.qt-bot-section{display:grid;gap:10px;min-width:0}
+.qt-bot-lab{padding:12px;border:1px solid #2c3b4a;border-radius:8px;background:#15202c;color:#dce7f1}
+.qt-bot-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px}
+.qt-bot-box{display:grid;gap:5px;min-width:0;padding:10px;border:1px solid #2c3b4a;border-radius:6px;background:#111a24;overflow-wrap:anywhere}
+.qt-bot-section label{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.qt-bot-section input:not([type=checkbox]),.qt-bot-section select{max-width:100%;min-width:0;background:#111a24;color:inherit;border:1px solid #405266;border-radius:5px;padding:5px}
+.qt-bot-section details>*{margin:6px 0}
+@media(max-width:540px){.qt-bot-grid{grid-template-columns:1fr}}

@@ -5,6 +5,10 @@ import {advanceFence,countdown,freshFeed} from "./quad-time";
 import AccountManager from "./account-manager";
 import SignalCard from "./signal-insight";
 import type {SignalSnapshot,Highlight} from "./signal-insight";
+import type {BotSnapshot,BotEnvelope} from "./bot-types";
+import {botApi,botPath} from "./bot-client";
+import {BotControlPanel,BOT_TABS,type BotTab} from "./bot-control-panel";
+import {BotChartOverlay,BotChartToggles} from "./bot-chart-overlay";
 import type {SessionFence} from "./quad-time";
 import {applyReactionDelta,type ReactionSnapshot,type ReactionDelta,sameReactionScope} from "./reaction-types";
 import {ReactionOverlay} from "./reaction-overlay";
@@ -46,6 +50,7 @@ function useMarketStream(onPanel:(p:Panel)=>void,onSummary:(s:boolean,r:boolean)
  const [health,setHealth]=useState<Health>({});
  const [insights,setInsights]=useState<Partial<Record<Slot,SignalSnapshot>>>({});
  const [reactions,setReactions]=useState<Partial<Record<Slot,ReactionSnapshot>>>({});
+ const [bots,setBots]=useState<Partial<Record<Slot,BotSnapshot>>>({});
  const reactionLatest=useRef<Partial<Record<Slot,ReactionSnapshot>>>({});
  const [transport,setTransport]=useState("Connecting");
  const latest=useRef<StreamState>({});
@@ -64,10 +69,12 @@ function useMarketStream(onPanel:(p:Panel)=>void,onSummary:(s:boolean,r:boolean)
     fences[slot]=next;requests[slot]?.abort();delete requests[slot];
     reactionRequests[slot]?.abort();delete reactionRequests[slot];
     clearReaction(slot);
+    clearBot(slot);
    }
    return true;
   };
   const clearInsight=(slot:Slot)=>setInsights(v=>{if(!v[slot])return v;const next={...v};delete next[slot];return next;});
+  function clearBot(slot:Slot){setBots(v=>{if(!v[slot])return v;const n={...v};delete n[slot];return n;});}
   function putReaction(slot:Slot,value?:ReactionSnapshot){
    const old=reactionLatest.current[slot];
    if(value&&old&&sameReactionScope(old,value)&&
@@ -87,6 +94,7 @@ function useMarketStream(onPanel:(p:Panel)=>void,onSummary:(s:boolean,r:boolean)
    }catch{}finally{if(reactionRequests[slot]===ctl)delete reactionRequests[slot];}
   };
   const clearSlot=(slot:Slot)=>{
+   clearBot(slot);
    clearInsight(slot);
    clearReaction(slot);reactionRequests[slot]?.abort();delete reactionRequests[slot];
    if(latest.current[slot]){const next={...latest.current};delete next[slot];latest.current=next;setCharts(next);}
@@ -126,6 +134,11 @@ function useMarketStream(onPanel:(p:Panel)=>void,onSummary:(s:boolean,r:boolean)
       if(switching.has(slot))return;
       await recover(slot);
       await recoverReaction(slot);
+      try{const b=await botApi<BotEnvelope>(botPath(slot,"/bot"));
+       if(!ctl.signal.aborted&&!switching.has(slot)&&b.snapshot&&fence(slot,b.snapshot.stream_epoch,b.snapshot.stream_id,b.snapshot.generation))
+        setBots(v=>({...v,[slot]:b.snapshot!}));
+       else if(!b.snapshot)clearBot(slot);
+      }catch{clearBot(slot);}
       try{const v=await api<SignalSnapshot|null>("/api/demo/"+slot+"/signal",undefined,ctl.signal);
        if(!ctl.signal.aborted&&!switching.has(slot)){if(v&&fence(slot,v.stream_epoch||0,v.stream_id,v.generation||0))
         setInsights(old=>({...old,[slot]:v}));else if(!v)clearInsight(slot);}
@@ -172,6 +185,16 @@ function useMarketStream(onPanel:(p:Panel)=>void,onSummary:(s:boolean,r:boolean)
     if(!isSlot(d.slot))return;
     const slot=d.slot as Slot;
     if(switching.has(slot))return;
+    if(d.type==="bot_status"){
+     if(!fence(slot,d.stream_epoch||0,d.stream_id,d.generation||0))return;
+     if(!d.data){clearBot(slot);return;}
+     setBots(v=>({...v,[slot]:d.data as BotSnapshot}));return;
+    }
+    if(d.type==="trade_update"||d.type==="learning_update"){
+     if(fence(slot,d.stream_epoch||0,d.stream_id,d.generation||0))
+      window.dispatchEvent(new CustomEvent("studio-bot-journal",{detail:{slot,type:d.type}}));
+     return;
+    }
     if(d.type==="reaction_update"){
      if(!d.data){clearReaction(slot);return;}
      const v=d.data as ReactionSnapshot|ReactionDelta;
@@ -197,7 +220,7 @@ function useMarketStream(onPanel:(p:Panel)=>void,onSummary:(s:boolean,r:boolean)
     if(d.type==="heartbeat"||d.type==="account"){
      if(d.type==="account"&&(d.data?.state==="SWITCH_PENDING"||d.data?.state==="PROFILE_MISMATCH")){clearSlot(slot);onPanel(d.data as Panel);return;}
      if(!fence(slot,d.stream_epoch||0,d.stream_id,d.generation||0))return;
-     if(d.type==="account"){onPanel(d.data as Panel);return;}
+     if(d.type==="account"){if(!d.data.connected)clearBot(slot);onPanel(d.data as Panel);return;}
      const h=d as Heartbeat & {stream_epoch:number;stream_id?:string;generation:number;api_published_at_ms:number};
      setHealth(v=>({...v,[slot]:{connected:!!h.connected,tick_fresh:!!h.tick_fresh,at:perf,
       selection:h.selection,server:h.api_published_at_ms,perf,stream_epoch:h.stream_epoch,
@@ -231,7 +254,7 @@ function useMarketStream(onPanel:(p:Panel)=>void,onSummary:(s:boolean,r:boolean)
    SLOTS.forEach(s=>{if(switchTimers[s])clearTimeout(switchTimers[s]);});
    SLOTS.forEach(s=>{requests[s]?.abort();reactionRequests[s]?.abort();});window.removeEventListener("focus",resync);document.removeEventListener("visibilitychange",resync);};
  },[onPanel,onSummary]);
- return {charts,health,insights,reactions,transport};
+ return {charts,health,insights,reactions,bots,transport};
 }
 
 const timeFormats=new Map<string,Intl.DateTimeFormat>();
@@ -261,11 +284,12 @@ function CountdownText({data,svg=false,x=0,y=0}:{data?:ChartData;svg?:boolean;x?
   ?countdown(data.expected_bar_close_time_msc,data.api_published_at_ms,data.client_received_perf,now,data.timeframe):"—";
  return svg?<text x={x} y={y} fill="#a9f5dd" fontSize="10">{text==="Awaiting next bar"?"Awaiting":text}</text>:<b>{text}</b>;
 }
-const Chart=memo(function Chart({data,live,expanded,onExpand,highlight,positions,currency,reaction,onReaction}:{data?:ChartData;live:boolean;expanded:boolean;onExpand:()=>void;highlight?:Highlight;positions?:Row[]|null;currency?:string;reaction?:ReactionSnapshot;onReaction:(id:string)=>void}){
+const Chart=memo(function Chart({data,live,expanded,onExpand,highlight,positions,currency,reaction,onReaction,bot}:{data?:ChartData;live:boolean;expanded:boolean;onExpand:()=>void;highlight?:Highlight;positions?:Row[]|null;currency?:string;reaction?:ReactionSnapshot;onReaction:(id:string)=>void;bot?:BotSnapshot}){
  const [count,setCount]=useState(70),[offset,setOffset]=useState(0),[hover,setHover]=useState<{x:number;y:number}|null>(null);
  const [kind,setKind]=useState("Candles"),[overlay,setOverlay]=useState(true),[quotes,setQuotes]=useState(false),[showPositions,setShowPositions]=useState(true),[zone,setZone]=useState("UTC"),[auto,setAuto]=useState(true);
  const [showZones,setShowZones]=useState(true),[showEarly,setShowEarly]=useState(true),
   [showConfirmed,setShowConfirmed]=useState(true),[showEnded,setShowEnded]=useState(false);
+ const [botZones,setBotZones]=useState(true),[botCandidates,setBotCandidates]=useState(true),[botPlans,setBotPlans]=useState(true);
  const svg=useRef<SVGSVGElement>(null), drag=useRef<{x:number;offset:number}|null>(null);
  const lastBar=useRef<number|undefined>(undefined);
  useEffect(()=>{
@@ -343,6 +367,8 @@ const Chart=memo(function Chart({data,live,expanded,onExpand,highlight,positions
    <label><input type="checkbox" checked={showEnded} onChange={e=>setShowEnded(e.target.checked)}/> Vùng đã kết thúc</label>
    <label><input type="checkbox" checked={quotes} onChange={e=>setQuotes(e.target.checked)}/> Bid/Ask</label>
    <label><input type="checkbox" checked={showPositions} onChange={e=>setShowPositions(e.target.checked)}/> Positions</label>
+   {bot&&<BotChartToggles zones={botZones} setZones={setBotZones} candidates={botCandidates} setCandidates={setBotCandidates}
+    plans={botPlans} setPlans={setBotPlans}/>}
    <label><input type="checkbox" checked={auto} onChange={e=>{setAuto(e.target.checked);if(e.target.checked)setOffset(0);}}/> Auto-scroll</label>
    <select aria-label="Time axis" disabled={data?.time_basis!=="verified"} value={zone} onChange={e=>setZone(e.target.value)}><option value="UTC">{data?.time_basis==="verified"?"UTC":"Epoch display"}</option><option value="Asia/Ho_Chi_Minh">Vietnam</option></select>
    <button onClick={onExpand}>{expanded?"Collapse":"Expand"}</button>
@@ -356,6 +382,9 @@ const Chart=memo(function Chart({data,live,expanded,onExpand,highlight,positions
    {[0,1,2,3,4].map(i=>{const v=hi+pad-i*(hi-lo+2*pad)/4;return <g key={i}><line x1={L} x2={P} y1={y(v)} y2={y(v)} className="qt-gridline"/><text x={P+6} y={y(v)+4} className="qt-axis">{fmt(v,digits)}</text></g>;})}
    <g clipPath={"url(#plot-"+data?.slot+")"}>
    <ReactionOverlay {...reactionLayer} layer="zones"/>
+   <BotChartOverlay bot={bot} symbol={data?.symbol} timeframe={data?.timeframe} times={bars.map(b=>b.time)}
+    left={L} right={P} step={step} y={y} top={T} bottom={H-B} low={lo-pad} high={hi+pad}
+    zones={botZones} candidates={botCandidates} plans={botPlans}/>
    {highlight&&bars.map((b,i)=>b.time===Date.parse(highlight.barTime)&&<rect key="highlight" x={x(i)-step/2} y={T}
      width={step} height={H-T-B} fill="#f5c76c" opacity=".18"/>)}
    {highlight&&highlight.levels.map((l,i)=>{
@@ -497,9 +526,9 @@ function RealPositions({panel,current}:{panel?:Panel;current:boolean}){
  </section>;
 }
 
-function WorkspaceTabs({slot,panel,chart}:{slot:Slot;panel?:Panel;chart?:ChartData}){
+function WorkspaceTabs({slot,panel,chart,bot,focus}:{slot:Slot;panel?:Panel;chart?:ChartData;bot?:BotSnapshot;focus:(tf:string,time:number)=>void}){
  const real=panel?.account_mode==="REAL_READ_ONLY";
- const tabs=real?["Positions","Pending Orders"]:["Positions","Pending Orders","History","Signals","Journal","Risk & Settings"];
+ const tabs=real?["Positions","Pending Orders",...BOT_TABS]:["Positions","Pending Orders","History","Signals","Journal","Risk & Settings",...BOT_TABS];
  const [tab,setTab]=useState("Positions"),[filter,setFilter]=useState("All instruments"),[scope,setScope]=useState("Account"),[journal,setJournal]=useState<Row[]|null>(null);
  useEffect(()=>{
   if(tab!=="Journal")return;
@@ -526,6 +555,9 @@ function WorkspaceTabs({slot,panel,chart}:{slot:Slot;panel?:Panel;chart?:ChartDa
  return <div className="qt-workspace">
   <div className="qt-tabs">{tabs.map(t=><button key={t} className={t===tab?"active":""} onClick={()=>setTab(t)}>{t}</button>)}</div>
   <div className="qt-tabbody">
+   {BOT_TABS.includes(tab as BotTab)&&panel?.connected&&<BotControlPanel key={slot+":"+panel.stream_id+":"+panel.symbol}
+    slot={slot} tab={tab as BotTab} bot={bot} real={real} focus={focus} session={String(panel.stream_id)}/>}
+   {BOT_TABS.includes(tab as BotTab)&&!panel?.connected&&<p className="qt-muted">Cần phiên MT5 đã xác minh.</p>}
    {tab==="Positions"&&<DataTable rows={panel?.positions_data} columns={["ticket","symbol","side","volume","price_open","price_current","sl","tp","profit","swap","time_utc"]}/>}
    {tab==="Pending Orders"&&<DataTable rows={panel?.orders_data} columns={["ticket","symbol","side","volume_current","price_open","sl","tp","time_utc"]}/>}
    {tab==="History"&&<><label className="qt-filter">History · 30 days <select aria-label="History scope" value={scope} onChange={e=>setScope(e.target.value)}><option>Account</option><option>Strategy Only</option></select> <select value={filter} onChange={e=>setFilter(e.target.value)}><option>All instruments</option><option>Selected instrument</option></select></label>
@@ -565,7 +597,7 @@ function FeedMetrics({chart,health}:{chart?:ChartData;health?:Health[Slot]}){
   <span>Basis {chart?.price_basis||"—"} · Time {chart?.time_basis||"unverified"}</span></div>;
 }
 
-function Terminal({slot,panel,chart,health,insight,reaction,pending,expanded,onExpand,onSelect,onControl,frames}:{frames:Frame[];slot:Slot;panel?:Panel;chart?:ChartData;insight?:SignalSnapshot;reaction?:ReactionSnapshot;
+function Terminal({slot,panel,chart,health,insight,reaction,bot,pending,expanded,onExpand,onSelect,onControl,frames}:{frames:Frame[];slot:Slot;panel?:Panel;chart?:ChartData;insight?:SignalSnapshot;reaction?:ReactionSnapshot;bot?:BotSnapshot;
  health?:Health[Slot];pending?:number;expanded:boolean;onExpand:(slot:Slot)=>void;onSelect:(slot:Slot,s:string,t:string)=>void;onControl:(slot:Slot,v:boolean)=>void}){
  const expand=useCallback(()=>onExpand(slot),[onExpand,slot]);
  const matching=!!chart&&!!health&&chart.stream_epoch===health.stream_epoch&&chart.stream_id===health.stream_id&&chart.generation===health.generation;
@@ -585,6 +617,24 @@ function Terminal({slot,panel,chart,health,insight,reaction,pending,expanded,onE
  useEffect(()=>{setSelectedReaction(null);},[panel?.stream_id,panel?.generation,panel?.symbol,panel?.timeframe]);
  const [highlight,setHighlight]=useState<Highlight|undefined>();
  useEffect(()=>{setHighlight(undefined);},[panel?.stream_id,panel?.generation]);
+ const pendingFocus=useRef<{tf:string;time:number;symbol:string}|null>(null);
+ const visibleBot=bot&&accountCurrent&&bot.stream_id===panel?.stream_id&&bot.stream_epoch===panel?.stream_epoch&&
+  bot.generation===panel?.generation&&bot.symbol===panel?.symbol?bot:undefined;
+ const focusEntry=(tf:string,time:number)=>{
+  if(!panel?.symbol)return;
+  pendingFocus.current={tf,time,symbol:panel.symbol};
+  if(visibleChart?.timeframe===tf){
+   setHighlight({barTime:new Date(time).toISOString(),levels:[]});pendingFocus.current=null;
+   document.getElementById("qt-chart-"+slot)?.scrollIntoView({behavior:"smooth",block:"center"});
+  }else onSelect(slot,panel.symbol,tf);
+ };
+ useEffect(()=>{
+  const f=pendingFocus.current;
+  if(f&&visibleChart?.symbol===f.symbol&&visibleChart.timeframe===f.tf){
+   setHighlight({barTime:new Date(f.time).toISOString(),levels:[]});pendingFocus.current=null;
+   document.getElementById("qt-chart-"+slot)?.scrollIntoView({behavior:"smooth",block:"center"});
+  }
+ },[visibleChart?.symbol,visibleChart?.timeframe,visibleChart?.generation,slot]);
  const digits=visibleChart?.digits??2;
  const real=panel?.account_mode==="REAL_READ_ONLY";
  const [retry,setRetry]=useState("");
@@ -594,7 +644,7 @@ function Terminal({slot,panel,chart,health,insight,reaction,pending,expanded,onE
   <header className="qt-head"><div><span className="qt-number">TERMINAL {String(SLOTS.indexOf(slot)+1).padStart(2,"0")}</span>
    <h3>{NAMES[slot]}</h3><small>{real?"Real feed":"Demo "+String(SLOTS.indexOf(slot)+1).padStart(2,"0")} · {panel?.strategy_state==="POSITION_OPEN"?"POSITION OPEN · NO NEW ENTRY":panel?.strategy_state||panel?.state||"OFFLINE"}</small></div>
    <div className="qt-actions"><AccountManager slot={slot}/><span className={"qt-state "+(live?"live":"")}>{loading?"Selecting":live?"MT5 LIVE":panel?.connected?"Connected · "+(panel.market_state||"Stale"):"Offline"}</span>
-    {!real&&<><button disabled={!panel?.start_ready||!health?.connected||!matching||loading} title={panel?.risk?.blocked_reason as string||"Start demo strategy"} onClick={()=>onControl(slot,true)}>Start Demo Strategy</button>
+    {!real&&<><button disabled={visibleBot?.policy==="DYNAMIC_RISK_V1"||!panel?.start_ready||!health?.connected||!matching||loading} title={panel?.risk?.blocked_reason as string||"Start demo strategy"} onClick={()=>onControl(slot,true)}>Start Demo Strategy</button>
     <button onClick={()=>onControl(slot,false)}>Pause</button></>}{real&&<span className="cc-badge">ANALYSIS ONLY</span>}<button onClick={expand}>{expanded?"Collapse terminal":"Maximize"}</button></div>
   </header>
   <div className="qt-feed"><span>MT5 {panel?.terminal_process||"Unknown"}</span>
@@ -615,7 +665,7 @@ function Terminal({slot,panel,chart,health,insight,reaction,pending,expanded,onE
   <ReactionPanel data={visibleReaction} current={visibleChart?.price_basis==="last"?visibleChart.tick?.last:visibleChart?.tick?.bid}
    close={visibleChart?.expected_bar_close_time_msc} digits={digits} selected={selectedReaction} onSelect={setSelectedReaction}/>
   {loading?<div className="qt-empty">Loading verified selection…</div>:
-   <>{visibleChart&&!matching&&<p className="qt-muted">Cached chart · {visibleChart.symbol} {visibleChart.timeframe}</p>}<div id={"qt-chart-"+slot}><Chart data={visibleChart} live={live} expanded={expanded} onExpand={expand} highlight={highlight} reaction={visibleReaction} onReaction={openReaction}
+   <>{visibleChart&&!matching&&<p className="qt-muted">Cached chart · {visibleChart.symbol} {visibleChart.timeframe}</p>}<div id={"qt-chart-"+slot}><Chart data={visibleChart} live={live} expanded={expanded} onExpand={expand} highlight={highlight} reaction={visibleReaction} onReaction={openReaction} bot={visibleBot}
     positions={accountCurrent&&(!real||panel?.portfolio_state==="READY")?panel?.positions_data:undefined} currency={panel?.currency}/></div></>}
   <FeedMetrics chart={visibleChart} health={health}/>
   {real&&<RealPositions panel={panel} current={accountCurrent}/>}
@@ -626,14 +676,14 @@ function Terminal({slot,panel,chart,health,insight,reaction,pending,expanded,onE
   </div>
   {real&&<p className="qt-muted">Account and positions · Read only · Trading disabled
    {panel?.portfolio_state==="READY"&&accountCurrent?" · Updated "+new Date((panel.portfolio_updated_at||0)*1000).toLocaleTimeString():" · Broker account data unavailable"}</p>}
-  <WorkspaceTabs key={real?"real":"demo"} slot={slot} panel={accountCurrent?panel:undefined} chart={visibleChart}/></>
+  <WorkspaceTabs key={real?"real":"demo"} slot={slot} panel={accountCurrent?panel:undefined} chart={visibleChart} bot={visibleBot} focus={focusEntry}/></>
  </section>;
 }
 function performanceNow(){return typeof performance==="undefined"?0:performance.now();}
 
 export default function QuadTerminal({panels,synchronized,launcher,onControl,onPanel,onSummary}:{panels:Panel[];synchronized:boolean;
  launcher:string;onControl:(slot:string,v:boolean)=>void;onPanel:(p:Panel)=>void;onSummary:(s:boolean,r:boolean)=>void}){
- const {charts,health,insights,reactions,transport}=useMarketStream(onPanel,onSummary);
+ const {charts,health,insights,reactions,bots,transport}=useMarketStream(onPanel,onSummary);
  const [frames,setFrames]=useState<Frame[]>([]);
  useEffect(()=>{let alive=true;api<Frame[]>("/api/demo/timeframes").then(v=>{if(alive)setFrames(v);}).catch(()=>{});
   return()=>{alive=false;};},[]);
@@ -706,6 +756,6 @@ export default function QuadTerminal({panels,synchronized,launcher,onControl,onP
   </div>
   {message&&<div className="alert" role="status">{message}</div>}
   <div className="qt-grid">{SLOTS.map(slot=><Terminal key={slot} slot={slot} frames={frames} panel={panels.find(p=>p.slot===slot)} chart={charts[slot]} health={health[slot]}
-   insight={insights[slot]} reaction={reactions[slot]} pending={pending[slot]} expanded={expanded===slot} onExpand={expand} onSelect={choose} onControl={onControl}/>)}</div>
+   insight={insights[slot]} reaction={reactions[slot]} bot={bots[slot]} pending={pending[slot]} expanded={expanded===slot} onExpand={expand} onSelect={choose} onControl={onControl}/>)}</div>
  </>;
 }

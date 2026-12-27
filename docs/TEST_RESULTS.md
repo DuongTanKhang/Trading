@@ -206,3 +206,9 @@ Feed không phát tick mới trong thời gian đo. Chưa xác minh đối chi�
 - frontend/app/quad-terminal.tsx, quad-time.ts và command-center.tsx xử lý picker, session fence, workspace, countdown và telemetry.
 - backend/tests, frontend/tests và scripts/benchmark-quad.py, benchmark-runtime.ps1, acceptance-browser.mjs bổ sung kiểm thử và đo đạc.
 - scripts/launcher_core.py và trading_launcher.py hỗ trợ chạy cùng supervisor ở chế độ headless cho nghiệm thu. Giao diện launcher Windows vẫn là điểm vào mặc định.
+
+## Autonomous Bot Lab V1
+
+Backend 166/166 và frontend 15/15 đạt. Typecheck, production build và Chrome acceptance với API giả lập đạt. Bốn process OBSERVE chạy đồng thời, queue không rơi bản ghi trong mẫu đo.
+
+Xem [báo cáo Bot Lab](AUTONOMOUS_BOT_LAB.md) và [số đo](bot-lab-benchmark.json). Nghiệm thu MT5 demo với broker vẫn đang chờ.

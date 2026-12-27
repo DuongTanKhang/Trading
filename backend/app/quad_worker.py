@@ -40,7 +40,7 @@ def history(mt):
     rows = sdk(mt, "HISTORY_READ", mt.history_deals_get, end-timedelta(days=30), end)
     result = []
     for item in rows:
-        row = fields(item, "ticket order time time_msc type entry magic position_id reason volume price commission swap profit fee symbol")
+        row = fields(item, "ticket order time time_msc type entry magic position_id reason volume price commission swap profit fee symbol comment")
         stamp = row.get("time_msc") or (row["time"]*1000 if row.get("time") else None)
         row["time_utc"] = datetime.fromtimestamp(stamp/1000, timezone.utc).isoformat() if stamp else None
         result.append(row)
@@ -113,7 +113,9 @@ def run(slot, base, armed):
     diag = Diagnostics(slot)
     from .reaction_adapter import AsyncReactionAdapter
     from .strategy_zones import ReactionScope
+    from .autonomous_bot import BotRuntime
     reactions = AsyncReactionAdapter()
+    bot = BotRuntime()
     def write_market(kind, data):
         try:market.write(slot, kind, data)
         except OSError as exc:raise StageError("STATE_WRITE", kind=type(exc).__name__) from None
@@ -170,6 +172,7 @@ def run(slot, base, armed):
             token = (market.read(slot, "reconnect", {}) or {}).get("id")
             if token != reconnect_seen:
                 reconnect_seen = token
+                bot.interrupt(slot)
                 reactions.disconnect(int(time.time()*1000))
                 state.command(slot, False)
                 publish_status("RECONNECTING", reason="Reconnect requested")
@@ -202,6 +205,7 @@ def run(slot, base, armed):
                 failures = 0
             except Exception as exc:
                 detail = diag.record(exc)
+                bot.interrupt(slot)
                 reactions.disconnect(int(time.time()*1000))
                 state.command(slot, False)
                 if initialized:mt.shutdown()
@@ -258,17 +262,21 @@ def run(slot, base, armed):
             req = market.read(slot, "selection", {}) or {}
             ack = market.read(slot, "selection-ack", {}) or {}
             if req and req.get("account_key")==account_key and (ack.get("generation"), ack.get("request_id")) != (req.get("generation"), req.get("request_id")):
-                state.command(slot, False)
                 try:
                     # A pending request may survive a reconnect. Revalidate it against
                     # this session's account, catalog and positions before acknowledging.
                     sym, tf = req.get("symbol"), req.get("timeframe")
                     if req.get("account_key") != account_key or req.get("generation", 0)<=selected[2] or sym not in symbols or tf not in market.TIMEFRAMES:
                         raise RuntimeError("Invalid or stale selection")
-                    positions = sdk(mt, "POSITIONS_READ", mt.positions_get)
-                    orders = sdk(mt, "POSITIONS_READ", mt.orders_get)
-                    if positions or orders or intents.outstanding(slot, account_key) or ledger.get("blocked"):
-                        raise RuntimeError("Positions, orders or reconciliation prevent switching")
+                    from .bot_store import BotStore
+                    display_only=(req.get("display_only") is True and sym==selected[0] and
+                        BotStore().config(account_key,slot,sym)["policy"]=="DYNAMIC_RISK_V1")
+                    if not display_only:
+                        state.command(slot, False)
+                        positions = sdk(mt, "POSITIONS_READ", mt.positions_get)
+                        orders = sdk(mt, "POSITIONS_READ", mt.orders_get)
+                        if positions is None or orders is None or positions or orders or intents.outstanding(slot, account_key) or ledger.get("blocked"):
+                            raise RuntimeError("Positions, orders or reconciliation prevent switching")
                     sdk(mt, "SYMBOL_SELECT", mt.symbol_select, sym, True)
                     sdk(mt, "SYMBOL_INFO", mt.symbol_info, sym)
                     if market.acknowledge(slot, req, "applied", account_key=account_key):
@@ -398,7 +406,7 @@ def run(slot, base, armed):
                     positions = sdk(mt, "POSITIONS_READ", mt.positions_get)
                     orders = sdk(mt, "POSITIONS_READ", mt.orders_get)
                     account_data = {"account_details":fields(account, "balance equity profit margin margin_free margin_level leverage currency"),
-                        "positions_data":rows_or_none(positions, "ticket symbol type volume price_open price_current sl tp profit swap time time_msc magic"),
+                        "positions_data":rows_or_none(positions, "ticket identifier comment symbol type volume price_open price_current sl tp profit swap time time_msc magic"),
                         "orders_data":rows_or_none(orders, "ticket symbol type volume_initial volume_current price_open price_current sl tp time_setup time_setup_msc magic")}
                     day = datetime.now(timezone.utc).date().isoformat()
                     changed = False
@@ -409,6 +417,14 @@ def run(slot, base, armed):
                     if changed:
                         if base.get("_allow_saved_login"):intents.save_risk(slot,account_key,ledger)
                         else:write_state("ledger", ledger)
+                    if market_state=="LIVE" and td and td.get("bid") and td.get("ask"):
+                        try:
+                            from .broker_journal import observe
+                            from .bot_store import BotStore
+                            observe(BotStore(),intents,scope=account_key,slot=slot,symbol=symbol,magic=base["magic"],
+                                positions=account_data.get("positions_data"),bid=td["bid"],ask=td["ask"],
+                                at=int(now*1000),writer=bot.writer)
+                        except Exception as exc:diag.record(exc)
                     account_at = now
                 except Exception as exc:
                     diag.record(exc)
@@ -420,6 +436,14 @@ def run(slot, base, armed):
                 try:
                     rows = history(mt)
                     if base.get("_allow_saved_login"):intents.snapshot(account_key,rows)
+                    try:
+                            from .broker_journal import reconcile
+                            from .bot_store import BotStore
+                            saved=intents.history(account_key) if base.get("_allow_saved_login") else None
+                            reconcile(BotStore(),intents,scope=account_key,slot=slot,symbol=symbol,
+                                magic=base["magic"],deals=saved["rows"] if saved else rows,
+                                positions=account_data.get("positions_data"),mt=mt,writer=bot.writer)
+                    except Exception as exc:diag.record(exc)
                     write_market("history", {"account_key":account_key, "stream_id":stream,
                         "stream_epoch":epoch, "strategy_magic":base["magic"], "rows":rows})
                     history_at = now
@@ -433,6 +457,11 @@ def run(slot, base, armed):
             if cfg:
                 try:w.verify_config({**cfg, "timeframe":tf})
                 except ValueError:cfg = None
+            from .bot_store import BotStore
+            try:dynamic=BotStore().config(account_key,slot,symbol)["policy"]=="DYNAMIC_RISK_V1"
+            except Exception:
+                dynamic=True
+                cfg=None  # A failed policy read must never fall back to legacy execution.
             outstanding = bool(intents.outstanding(slot, account_key)) or bool(ledger.get("blocked"))
             ctl = state.read_strict(slot, "control", {}) or {}
             requested = bool(ctl.get("enabled"))
@@ -441,15 +470,16 @@ def run(slot, base, armed):
             if outstanding:risk_reason = "Reconciliation required"
             elif not cfg:risk_reason = "No verified risk profile for this symbol"
             elif market_state!="LIVE":risk_reason = "Market feed or broker time basis unverified"
-            elif not bars or strategy_error or market_error:risk_reason = "Closed-bar strategy input unavailable"
+            elif not dynamic and (not bars or strategy_error or market_error):risk_reason = "Closed-bar strategy input unavailable"
             elif not info or not tick or not account_data:risk_reason = "Account or quote unavailable"
             elif has_position:risk_reason = "Position or order open — no new entry"
-            elif market.close_time(tf, forming, chart["closed_bars"] if chart else []) is None:risk_reason = "Bar interval or session close unverified"
+            elif not dynamic and market.close_time(tf, forming, chart["closed_bars"] if chart else []) is None:risk_reason = "Bar interval or session close unverified"
             else:
                 try:
                     instrument = w.instrument_settings(mt, cfg, info)
                     w.guard(mt, cfg, tick, info, account, ledger, time.time())
-                    if not all(instrument[k] for k in ("fill_supported","volume_valid","stops_valid")):
+                    required=("fill_supported",) if dynamic else ("fill_supported","volume_valid","stops_valid")
+                    if not all(instrument[k] for k in required):
                         risk_reason = "Broker instrument settings do not match profile"
                     else:ready = True
                 except RuntimeError as exc:risk_reason = str(exc)
@@ -458,9 +488,29 @@ def run(slot, base, armed):
             if pending_signal:
                 boundary, signal_bars, target = pending_signal
                 pending_signal = None
-                if armed and requested and ready and cfg and tf!="D1" and 0<=time.time()-boundary/1000<=30 and float(ctl.get("changed_at",0))<=boundary/1000:
+                try:
+                    legacy = not dynamic
+                except Exception:legacy=False
+                if legacy and armed and requested and ready and cfg and tf!="D1" and 0<=time.time()-boundary/1000<=30 and float(ctl.get("changed_at",0))<=boundary/1000:
                     try:w.attempt_open(mt, slot, {**cfg,"timeframe":tf}, signal_bars, target, account, tick, info, ledger)
                     except RuntimeError:state.command(slot, False); requested = False
+            try:
+                def execute_plan(plan,size,riskcfg,valid):
+                    verify_session(mt,base,w)
+                    if (account_data.get("positions_data") is None or account_data.get("orders_data") is None or
+                        account_data.get("positions_data") or account_data.get("orders_data")):
+                        return "POSITION_OPEN"
+                    return w.attempt_open(mt,slot,{**riskcfg,"timeframe":tf},bars,
+                        1 if plan.direction=="BUY" else -1,account,tick,info,ledger,
+                        plan=plan,size=size,valid=valid)
+                bot.step(slot=slot,account_key=account_key,symbol=symbol,stream=stream,epoch=epoch,
+                    display_generation=generation,read=lambda frame,start,count:
+                        mt.copy_rates_from_pos(symbol,getattr(mt,"TIMEFRAME_"+frame),start,count),
+                    info=info,tick=tick,account=account,ledger=ledger,base=base,
+                    live=market_state=="LIVE" and basis_verified,mt=mt,execute=execute_plan if cfg else None)
+            except Exception as exc:
+                bot.interrupt(slot)
+                diag.record(exc)  # Research failure must never authorize an order.
             strategy_state = ("RECONCILIATION_REQUIRED" if outstanding else "POSITION_OPEN" if has_position
                 else "ERROR" if strategy_error else "RUNNING" if requested and ready
                 else "RISK_BLOCKED" if armed and risk_reason and not ready
@@ -492,6 +542,7 @@ def run(slot, base, armed):
                     strategy_error or market_error or catalog_error)
             time.sleep(poll)
     finally:
+        bot.close(slot)
         reactions.close()
         state.command(slot, False)
         market_state = "WAITING_FOR_TICK"

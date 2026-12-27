@@ -11,3 +11,8 @@ frontend/.next/
 mt5/demo.config.json
 *.audit.jsonl
 frontend/AGENTS.md
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite*.bak
+*.schema.lock
