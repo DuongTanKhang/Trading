@@ -14,12 +14,15 @@ LABELS={
     "QUOTE_FRESHNESS":"Độ mới báo giá",
     "DRAWDOWN_LIMIT":"Giới hạn sụt giảm vốn", "DAILY_LOSS_LIMIT":"Giới hạn lỗ ngày",
     "FREE_MARGIN_LIMIT":"Mức margin tự do tối thiểu",
+    "NATIVE_SESSION_UNVERIFIED":"Phiên tuần MT5",
+    "WAIT_SPREAD_WARMUP":"Dữ liệu spread trong phiên MT5",
 }
 
 GROUPS={
     **dict.fromkeys(("DEMO_ACCOUNT_REQUIRED","BOT_MODE_NOT_DEMO_AUTO","NOT_ARMED","NOT_RUNNING"),"CONTROL"),
     **dict.fromkeys(("FEED_UNVERIFIED","QUOTE_FRESHNESS"),"FEED"),
     "CALENDAR_UNVERIFIED":"CALENDAR",
+    "NATIVE_SESSION_UNVERIFIED":"CALENDAR", "WAIT_SPREAD_WARMUP":"SPREAD",
     **dict.fromkeys(("ENTRY_CONFIRMATION_REQUIRED","SETUP_INVALIDATED","VERSION_NOT_ELIGIBLE"),"SIGNAL"),
     "PLAN_NOT_READY":"PLAN", "SPREAD_LIMIT":"SPREAD", "COST_MODEL":"COST",
     "RISK_NOT_READY":"LOT", "STOP_FREEZE_AND_MARGIN":"MARGIN", "DAILY_TARGET":"KPI",
@@ -56,7 +59,8 @@ def execution_diagnostics(*, facts, cfg, data, armed, running, real):
     add("FEED_UNVERIFIED",facts.get("feed_verified"))
     add("VERSION_NOT_ELIGIBLE",facts.get("version_eligible"))
     add("PROFILE_BINDING_REQUIRED",facts.get("profile_bound"))
-    add("CALENDAR_UNVERIFIED",facts.get("calendar_ok"),reason=facts.get("calendar_reason"),
+    native=cfg.get("session_policy")=="DEMO_NATIVE_SESSION_V1" and not real
+    add("NATIVE_SESSION_UNVERIFIED" if native else "CALENDAR_UNVERIFIED",facts.get("calendar_ok"),reason=facts.get("calendar_reason"),
         calendar_detail=facts.get("calendar_detail"))
     add("ENTRY_CONFIRMATION_REQUIRED",data.get("entry_confirmed"))
     add("SETUP_INVALIDATED",data.get("setup_active"))
@@ -68,6 +72,7 @@ def execution_diagnostics(*, facts, cfg, data, armed, running, real):
     spread={**spread,"observed":spread.get("points") if "cap_points" in spread else spread.get("bps"),
             "required_value":spread.get("cap_points") or spread.get("cap_bps"),"source":"MT5_BID_ASK"}
     add("SPREAD_LIMIT",facts.get("spread_ok"),**spread)
+    if native:add("WAIT_SPREAD_WARMUP",facts.get("native_spread_ok"))
     add("COST_MODEL",facts.get("cost_available"),source=facts.get("cost_source"))
     account_risk=facts.get("account_risk") or {}
     for code,name in (("DRAWDOWN_LIMIT","drawdown"),("DAILY_LOSS_LIMIT","daily_loss"),

@@ -5,6 +5,8 @@ from pathlib import Path
 import uuid
 from .models import digest
 
+_seen_bindings = {}
+
 
 def request_id(account, server, symbol, stream, epoch, generation):
     return digest([account, server, symbol, stream, epoch, generation])
@@ -50,10 +52,17 @@ def read_template(data_path, login, server, build, symbol, rid, now):
 def publish_template(slot, *, account, server, symbol, stream, epoch, generation,
                      fingerprint, data_path, login, build, time_proof, now):
     from .. import quad_market as market
+    proof=time_proof or {}
+    identity=(account,server,symbol,stream,epoch,generation,fingerprint,str(data_path),build,
+              proof.get("binding"),proof.get("observed_server_offset_ms"))
+    previous=_seen_bindings.get(slot)
+    if not previous or previous[0]!=identity:
+        _seen_bindings[slot]=(identity,now)
     rid = request_id(account, server, symbol, stream, epoch, generation)
     request_template(data_path, symbol, rid)
     row = read_template(data_path, login, server, build, symbol, rid, now)
-    if not row or not fingerprint:
+    # A pre-existing export must not be rebound to changed metadata or clocks.
+    if not row or not fingerprint or row["sample_utc_ms"]<_seen_bindings[slot][1]:
         return
     offset = row["trade_server_ms"]-row["sample_utc_ms"]
     proof = time_proof or {}

@@ -1,23 +1,32 @@
 import type {BotSnapshot} from "./bot-types";
 import {numberText} from "./bot-client";
-export function BotChartOverlay({bot,symbol,timeframe,times,left,right,step,y,top,bottom,low,high,zones,candidates,plans}:{
+import {timeToPlot} from "./reaction-types";
+import {clipPriceBand,labelLeft} from "./chart-layout";
+export function BotChartOverlay({bot,symbol,timeframe,times,left,right,step,y,top,bottom,low,high,close,zones,candidates,plans}:{
  bot?:BotSnapshot;symbol?:string;timeframe?:string;times:number[];left:number;right:number;step:number;
- y:(n:number)=>number;top:number;bottom:number;low:number;high:number;zones:boolean;candidates:boolean;plans:boolean}){
+ y:(n:number)=>number;top:number;bottom:number;low:number;high:number;close?:number|null;zones:boolean;candidates:boolean;plans:boolean}){
  const valid=!!bot&&bot.symbol===symbol&&!!times.length;
  const z=valid?bot.zone:null,p=valid?bot.plan:null;
- const showZone=!!z&&zones&&(timeframe===bot?.setup_timeframe||!!bot?.scanner?.some(r=>r.timeframe===timeframe));
- const showPlan=!!p&&plans&&timeframe===p.entry_timeframe;
- const xAt=(t:number)=>{const i=times.findIndex(v=>v>=t);return i<0?right:Math.max(left,left+i*step);};
+ const showZone=!!z&&zones;
+ const showPlan=!!p&&plans;
+ const xAt=(t:number)=>timeToPlot(t,times,left,step,right,close);
+ const zoneStart=z?Math.min(right-32,xAt(z.available_from_msc)):right;
  const inRange=(v:number)=>Number.isFinite(v)&&v>=low&&v<=high&&y(v)>=top&&y(v)<=bottom;
+ const band=z?clipPriceBand(z.low,z.high,{low,high}):null;
+ const zoneLabel=z?"Context · "+z.kind:"";
+ const zoneWidth=Math.min(right-left-4,zoneLabel.length*6.5+12);
  return <g>
-  {showZone&&z&&inRange(z.low)&&inRange(z.high)&&xAt(z.available_from_msc)<right&&
-   <g><rect x={xAt(z.available_from_msc)} y={y(z.high)} width={right-xAt(z.available_from_msc)}
-    height={Math.max(1,y(z.low)-y(z.high))} fill="#b5a5ef" fillOpacity=".12" stroke="#b5a5ef" strokeDasharray="5 3"/>
-    <text x={xAt(z.available_from_msc)+4} y={y(z.high)+11} fontSize="10" fill="#c8baff">Context · {z.kind}</text></g>}
+  {showZone&&z&&band&&
+   <g><rect x={zoneStart} y={y(band.high)} width={right-zoneStart}
+    height={Math.max(1,y(band.low)-y(band.high))} fill="#b5a5ef" fillOpacity=".17" stroke="#b5a5ef" strokeDasharray="5 3"/>
+    <g pointerEvents="none"><rect x={labelLeft(zoneStart+3,zoneWidth,left,right)}
+     y={Math.max(top,Math.min(bottom-18,y(band.high)-19))} width={zoneWidth} height={18} rx={3} fill="#201d32" stroke="#b5a5ef"/>
+     <text x={labelLeft(zoneStart+3,zoneWidth,left,right)+5}
+      y={Math.max(top,Math.min(bottom-18,y(band.high)-19))+13} fontSize="11" fill="#d6ccff">{zoneLabel}</text></g></g>}
   {showPlan&&p&&[["PLAN ENTRY",p.expected_entry,"#b5a5ef"],["PLAN SL",p.stop_loss,"#ef7182"],
    ["PLAN TP",p.take_profit,"#46cba3"]].map(([label,value,color])=>typeof value==="number"&&inRange(value)&&
     <g key={String(label)}><line x1={left} x2={right} y1={y(value)} y2={y(value)} stroke={String(color)} strokeDasharray="3 4"/>
-     <text x={left+4} y={Math.max(top+10,y(value)-3)} fill={String(color)} fontSize="10">{label} {numberText(value)}</text></g>)}
+     <text x={left+4} y={Math.max(top+12,y(value)-3)} fill={String(color)} fontSize="11">{label} {p.entry_timeframe} · {numberText(value)}</text></g>)}
   {valid&&plans&&bot?.position_management?.positions.map(p=><g key={p.position_id}>
    {[["ENTRY",p.entry,"#72b7ff"],["CURRENT SL",p.current_sl,"#ef7182"],["TP",p.tp,"#46cba3"]].map(([label,value,color])=>
     typeof value==="number"&&inRange(value)&&<g key={String(label)}><line x1={xAt(p.opened_at_msc)} x2={right}

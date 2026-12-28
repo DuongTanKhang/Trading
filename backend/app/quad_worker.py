@@ -524,7 +524,7 @@ def run(slot, base, armed):
                     research_profile=None;diag.record(exc)
             from .broker_calendar.native import publish_template
             calendar_key=(account_key,symbol,stream,epoch,generation,(research_profile or {}).get("fingerprint"))
-            if calendar_key!=calendar_identity or now-calendar_published_at>=30:
+            if calendar_key!=calendar_identity or now-calendar_published_at>=2:
                 try:
                     publish_template(slot,account=account_key,server=base["server"],symbol=symbol,
                         stream=stream,epoch=epoch,generation=generation,fingerprint=calendar_key[-1],
@@ -545,6 +545,8 @@ def run(slot, base, armed):
                 generation=generation,clock=bot_time,verified=bot_live)
             distribution=telemetry["qualified"]
             if dynamic_cfg:dynamic_cfg["spread_observations"]=distribution
+            if dynamic_cfg and telemetry.get("grade")=="NATIVE_OBSERVED_DISTRIBUTION" and distribution:
+                dynamic_cfg["_native_spread_evidence"]=distribution.get("evidence_id")
             if research_profile and (research_updated or now-telemetry_at>=2):
                 market.write(slot,"research-profile",{**research_profile,"spread_distribution":distribution,
                     "spread_telemetry":telemetry,
@@ -601,6 +603,16 @@ def run(slot, base, armed):
                             login=base["login"],server=base["server"],data_path=getattr(terminal,"data_path",""),
                             build=getattr(terminal,"build",None),symbol=symbol,max_age_ms=base["max_tick_age_sec"]*1000,
                             now_ms=int(time.time()*1000)))
+                def native_permission(direction):
+                    from .mt5_native_session import trade_permissions
+                    try:
+                        a=verify_session(mt,base,w)
+                        term=mt.terminal_info()
+                        spec=mt.symbol_info(symbol)
+                        return trade_permissions(mt,a,term,spec,login=base["login"],server=base["server"],
+                                                 direction=direction)
+                    except Exception:
+                        return "TRADE_MODE_UNVERIFIED"
                 def daily_evidence(cfg,calendar,stamp,refresh=False):
                     from .daily_target import demo_evidence
                     deals=history(mt) if refresh else last_deals
@@ -625,6 +637,7 @@ def run(slot, base, armed):
                     info=info,tick=tick,account=account,ledger=ledger,
                     base={**base,"research_profile":research_profile,"research_risk":dynamic_cfg,
                           "_calendar_time_proof":bot_time,
+                          "_native_permission":native_permission,
                           "_daily_evidence":daily_evidence,
                           "_intent_result":intent_result,
                           "_execution_state":{"account_flat":(not account_data.get("positions_data") and
@@ -650,7 +663,8 @@ def run(slot, base, armed):
                             data_path=getattr(terminal,"data_path",""),build=getattr(terminal,"build",None),
                             symbol=symbol,max_age_ms=base["max_tick_age_sec"]*1000,now_ms=int(time.time()*1000))
                     bot.management_status=manage_demo(mt,cfg={**base,**dynamic_cfg,**bot.cfg},scope=account_key,
-                        slot=slot,symbol=symbol,magic=base["magic"],frames=bot.frames,calendar=bot.calendar,
+                        slot=slot,symbol=symbol,magic=base["magic"],frames=bot.frames,
+                        calendar=bot.native_context if bot.cfg.get("session_policy")=="DEMO_NATIVE_SESSION_V1" else bot.calendar,
                         quote=tick,info=info,valid=management_valid,verify_session=lambda:verify_session(mt,base,w),
                         normalize_tick=normalized,store=bot.store,intents=intents,now=int(time.time()*1000))
             except Exception as exc:
@@ -683,6 +697,12 @@ def run(slot, base, armed):
                     "time_verification":time_check,"bot_time_verification":bot_time,
                     "bot_market_state":bot_market_state(bot_time,bool(td and td.get("bid") and td.get("ask") and 0<td["bid"]<=td["ask"])),
                     "terminal_verified":True,"quote_available":bool(td and td.get("bid") and td.get("ask")),
+                    "native_permissions":{"account_trade_allowed":getattr(account,"trade_allowed",None),
+                        "account_trade_expert":getattr(account,"trade_expert",None),
+                        "terminal_connected":getattr(terminal,"connected",None),
+                        "terminal_trade_allowed":getattr(terminal,"trade_allowed",None),
+                        "terminal_tradeapi_disabled":getattr(terminal,"tradeapi_disabled",None),
+                        "symbol_trade_mode":getattr(info,"trade_mode",None)},
                     "user_requested":requested, "instrument":instrument, "candles": [asdict(b) for b in bars[-100:]],
                     "events":chart["events"] if chart else [], "target":signals[-1] if signals else None,
                     "positions":len(account_data["positions_data"]) if account_data.get("positions_data") is not None else None,

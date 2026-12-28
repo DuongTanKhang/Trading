@@ -364,7 +364,7 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
                         research_at=now;research_request=check
                     from .broker_calendar.native import publish_template
                     calendar_key=(key,symbol,stream,epoch,generation,(research_profile or {}).get("fingerprint"))
-                    if calendar_key!=calendar_identity or now-calendar_published_at>=30:
+                    if calendar_key!=calendar_identity or now-calendar_published_at>=2:
                         try:
                             publish_template(slot,account=key,server=profile["server"],symbol=symbol,
                                 stream=stream,epoch=epoch,generation=generation,fingerprint=calendar_key[-1],

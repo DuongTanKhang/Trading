@@ -100,13 +100,14 @@ class BotTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"REAL_READ_ONLY"):
             validate_config({**cfg,"policy":"DYNAMIC_RISK_V1","mode":"DEMO_AUTO","risk_value":1},real=True)
         with self.assertRaisesRegex(ValueError,"RISK_BUDGET_REQUIRED"):
-            validate_config({**cfg,"policy":"DYNAMIC_RISK_V1","mode":"SHADOW"})
+            validate_config({**cfg,"policy":"DYNAMIC_RISK_V1","mode":"DEMO_AUTO"})
+        self.assertEqual(validate_config({**cfg,"mode":"SHADOW"})["mode"],"SHADOW")
         with self.assertRaises(ValueError):validate_config({**cfg,"setup_timeframe":"D1"})
         with self.assertRaises(ValueError):validate_config({**cfg,"risk_value":"NaN"})
         self.store.control(*self.key,"nonce","ARM",1)
         self.store.save_config(*self.key,1,cfg)
         self.assertIsNone(self.store.command(*self.key))
-        for changes in ({"mode":"SHADOW"}, {"context_timeframes":[None]},
+        for changes in ({"mode":"INVALID"}, {"context_timeframes":[None]},
                         {"setup_timeframe":None}, {"entry_timeframes":None}):
             with self.assertRaises(ValueError):validate_config({**DEFAULT,**changes})
 
@@ -297,9 +298,11 @@ class BotTests(unittest.TestCase):
         try:
             for slot in ("wyckoff","smc","elliott","hybrid"):
                 bot=BotRuntime(store=self.store);runtimes.append(bot)
-                bot.step(slot=slot,account_key=self.key[0],symbol=self.key[2],stream="s-"+slot,epoch=1,
-                    display_generation=0,read=read,info=info,tick=tick,account=None,ledger={},base={},
-                    live=True,mt=mt,execute=Mock(side_effect=AssertionError("No execution")))
+                # The synthetic rates use a fixed timestamp across all four runtimes.
+                with patch("app.autonomous_bot.time", NS(time=lambda: now/1000)):
+                    bot.step(slot=slot,account_key=self.key[0],symbol=self.key[2],stream="s-"+slot,epoch=1,
+                        display_generation=0,read=read,info=info,tick=tick,account=None,ledger={},base={},
+                        live=True,mt=mt,execute=Mock(side_effect=AssertionError("No execution")))
                 snap=market.read(slot,"bot")
                 self.assertEqual(snap["slot"],slot)
                 self.assertEqual(snap["mode"],"OBSERVE")
@@ -497,6 +500,24 @@ class BotTests(unittest.TestCase):
         self.assertEqual(demo_worker.attempt_open(*args,plan=plan,size=size,valid=lambda:True),"SKIPPED_DUPLICATE")
         mt.order_send.assert_called_once()
         self.assertEqual(mt.order_check.call_count,1)
+
+    def test_native_gate_and_broker_closed_never_send(self):
+        from app import demo_worker
+        from app.mt5_native_session import native_entry_gate,NATIVE
+        mt,cfg,plan,size,account,tick,info,ledger=self.execution_fixture()
+        mt.TRADE_RETCODE_MARKET_CLOSED=10018
+        state.command("smc",True)
+        args=(mt,"smc",cfg,[NS(time="bar")],1,account,tick,info,ledger)
+        blocked=lambda:native_entry_gate(None,int(time.time()*1000),demo=True,policy=NATIVE,
+            started=True,style="SCALPING",permission=None,max_hold=1800)[0]
+        with self.assertRaises(RuntimeError):
+            demo_worker.attempt_open(*args,plan=plan,size=size,valid=blocked)
+        mt.order_check.assert_not_called()
+        mt.order_send.assert_not_called()
+        mt.order_check.return_value=NS(retcode=10018)
+        self.assertEqual(demo_worker.attempt_open(*args,plan=plan,size=size,valid=lambda:True),
+                         "BROKER_MARKET_CLOSED")
+        mt.order_send.assert_not_called()
 
     def test_changed_quote_and_real_account_never_send(self):
         from app import demo_worker

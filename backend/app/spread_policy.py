@@ -57,13 +57,15 @@ class SpreadDecision:
     details: dict
 
 
-def check_distribution(quote, obs, now, scope, fingerprint, multiplier="1.5", min_samples=20):
+def check_distribution(quote, obs, now, scope, fingerprint, multiplier="1.5", min_samples=20, native_evidence=None):
     details=quote.public()
     try:
         obs=obs or {}
         count=int(obs.get("count",0))
         if (not scope or not fingerprint or obs.get("scope")!=scope or obs.get("fingerprint")!=fingerprint
-            or obs.get("source")!="OBSERVED_BID_ASK" or count<max(20,int(min_samples))
+            or not (obs.get("source")=="OBSERVED_BID_ASK" and not native_evidence or
+                    native_evidence and obs.get("source")=="NATIVE_OBSERVED_DISTRIBUTION" and
+                    obs.get("evidence_id")==native_evidence) or count<max(20,int(min_samples))
             or int(obs.get("coverage_ms",0))<5000
             or not int(obs["session_start_msc"])<=now<int(obs["session_end_msc"])
             or not 0<=now-int(obs["observed_at_msc"])<=30000
@@ -82,7 +84,7 @@ def check_distribution(quote, obs, now, scope, fingerprint, multiplier="1.5", mi
 
 
 def check_spread(quote, policy, observations, now_msc, expected_scope, expected_fingerprint,
-                 require_distribution=False):
+                 require_distribution=False,native_evidence=None):
     details = quote.public()
     try:
         if not policy or policy.get("approved") is not True:
@@ -116,7 +118,7 @@ def check_spread(quote, policy, observations, now_msc, expected_scope, expected_
             return SpreadDecision(False, "SPREAD_POLICY_UNSUPPORTED", details)
         if require_distribution:
             dist=check_distribution(quote,observations,now_msc,expected_scope,expected_fingerprint,
-                                    policy.get("p95_multiplier","1.5"),policy.get("min_samples",20))
+                                    policy.get("p95_multiplier","1.5"),policy.get("min_samples",20),native_evidence)
             details.update(dist.details)
             if not dist.passed:return SpreadDecision(False,dist.code,details)
         return SpreadDecision(True, "READY", details)
@@ -137,7 +139,7 @@ def evaluate_spread(cfg, tick, info, now_msc, require_distribution=False):
             binding = cfg.get("research_binding") or {}
             scope, fingerprint = binding.get("spread_scope"), binding.get("fingerprint")
         return check_spread(quote, policy, cfg.get("spread_observations"), now_msc,
-                            scope, fingerprint, require_distribution)
+                            scope, fingerprint, require_distribution,cfg.get("_native_spread_evidence"))
     except (KeyError, ValueError, TypeError, ArithmeticError) as exc:
         return SpreadDecision(False, str(exc) if isinstance(exc, SpreadError) else "SPREAD_EVIDENCE_INVALID", {})
 

@@ -13,7 +13,8 @@ import {BotStatus} from "./bot-status";
 import {matchesBotSession} from "./bot-status-text";
 import type {SessionFence} from "./quad-time";
 import {applyReactionDelta,type ReactionSnapshot,type ReactionDelta,sameReactionScope} from "./reaction-types";
-import {ReactionOverlay} from "./reaction-overlay";
+import {ReactionOverlay,reactionZones} from "./reaction-overlay";
+import {chartColumns,chartPriceRange,labelLeft} from "./chart-layout";
 import ReactionPanel from "./reaction-panel";
 const SLOTS = ["wyckoff","smc","elliott","hybrid"] as const;
 type Slot = typeof SLOTS[number];
@@ -267,11 +268,10 @@ function timeText(ms:number,zone:string,short=false){
   hour:"2-digit",minute:"2-digit",second:short?"2-digit":undefined,hourCycle:"h23"});timeFormats.set(key,format);}
  return format.format(new Date(ms));
 }
-const CandleMarks=memo(function CandleMarks({bars,first,step,lo,hi,pad,height}:{
- bars:Bar[];first:number;step:number;lo:number;hi:number;pad:number;height:number}){
- const y=(v:number)=>12+(hi+pad-v)/(hi-lo+2*pad)*(height-12-25);
+const CandleMarks=memo(function CandleMarks({bars,first,step,left,y}:{
+ bars:Bar[];first:number;step:number;left:number;y:(v:number)=>number}){
  return <g>{bars.map((b,j)=>{
-  const x=8+step*(first+j+.5),color=b.close>=b.open?"#26c6a0":"#ef647e";
+  const x=left+step*(first+j+.5),color=b.close>=b.open?"#26c6a0":"#ef647e";
   return <g key={b.time}><line x1={x} x2={x} y1={y(b.high)} y2={y(b.low)} stroke={color}/>
    <rect x={x-step*.34} width={Math.max(1,step*.68)} y={Math.min(y(b.open),y(b.close))}
     height={Math.max(1,Math.abs(y(b.open)-y(b.close)))} fill={color}/></g>;
@@ -287,7 +287,7 @@ function CountdownText({data,svg=false,x=0,y=0}:{data?:ChartData;svg?:boolean;x?
  return svg?<text x={x} y={y} fill="#a9f5dd" fontSize="10">{text==="Awaiting next bar"?"Awaiting":text}</text>:<b>{text}</b>;
 }
 const Chart=memo(function Chart({data,live,expanded,onExpand,highlight,positions,currency,reaction,onReaction,bot}:{data?:ChartData;live:boolean;expanded:boolean;onExpand:()=>void;highlight?:Highlight;positions?:Row[]|null;currency?:string;reaction?:ReactionSnapshot;onReaction:(id:string)=>void;bot?:BotSnapshot}){
- const [count,setCount]=useState(70),[offset,setOffset]=useState(0),[hover,setHover]=useState<{x:number;y:number}|null>(null);
+ const [count,setCount]=useState(55),[offset,setOffset]=useState(0),[hover,setHover]=useState<{x:number;y:number}|null>(null);
  const [kind,setKind]=useState("Candles"),[overlay,setOverlay]=useState(true),[quotes,setQuotes]=useState(false),[showPositions,setShowPositions]=useState(true),[zone,setZone]=useState("UTC"),[auto,setAuto]=useState(true);
  const [showZones,setShowZones]=useState(true),[showEarly,setShowEarly]=useState(true),
   [showConfirmed,setShowConfirmed]=useState(true),[showEnded,setShowEnded]=useState(false);
@@ -299,7 +299,7 @@ const Chart=memo(function Chart({data,live,expanded,onExpand,highlight,positions
   if(t!=null&&lastBar.current!=null&&t>lastBar.current&&!auto)setOffset(v=>v+1);
   lastBar.current=t;
  },[data?.forming_bar?.time,auto]);
- const reset=useCallback(()=>{setCount(70);setOffset(0);setHover(null);setAuto(true);},[]);
+ const reset=useCallback(()=>{setCount(55);setOffset(0);setHover(null);setAuto(true);},[]);
  useEffect(()=>{reset();},[data?.stream_id,data?.generation,reset]);
  useEffect(()=>{
   const el=svg.current;if(!el)return;
@@ -319,14 +319,37 @@ const Chart=memo(function Chart({data,live,expanded,onExpand,highlight,positions
  },[highlight,data?.stream_id,data?.generation]);
  const safeOffset=Math.min(Math.max(0,all.length-count),offset);
  const end=all.length-safeOffset,start=Math.max(0,end-count),bars=useMemo(()=>all.slice(start,end),[all,start,end]);
- const W=800,H=expanded?410:280,L=8,R=100,T=12,B=25,P=W-R,step=(P-L)/Math.max(bars.length,1);
- const lo=bars.length?Math.min(...bars.map(b=>b.low)):0,hi=bars.length?Math.max(...bars.map(b=>b.high)):1;
- const pad=(hi-lo)*.09 || data?.point || 1;
+ const [size,setSize]=useState({width:800,height:280});
+ useLayoutEffect(()=>{
+  const el=svg.current;if(!el)return;
+  const measure=()=>{const rect=el.getBoundingClientRect();
+   if(rect.width>0&&rect.height>0)setSize(old=>{
+    const width=Math.round(rect.width),height=Math.round(rect.height);
+    return old.width===width&&old.height===height?old:{width,height};
+   });
+  };
+  measure();const observer=new ResizeObserver(measure);observer.observe(el);return()=>observer.disconnect();
+ },[!!bars.length,expanded]);
+ const W=size.width,H=size.height,T=14,B=27;
+ const {left:L,right:P,axis:R,step}=chartColumns(W,bars.length);
+ const price=data?.price_basis==="last"?data.tick?.last:data?.price_basis==="bid"?data.tick?.bid:data?.forming_bar?.close;
+ const rawLo=bars.length?Math.min(...bars.map(b=>b.low)):0,rawHi=bars.length?Math.max(...bars.map(b=>b.high)):1;
+ const levels:{low:number;high:number}[]=[];
+ const addLevel=(v:unknown)=>{if(typeof v==="number"&&Number.isFinite(v)&&v>0)levels.push({low:v,high:v});};
+ addLevel(price);
+ if(showZones)for(const z of reactionZones(reaction,price??(rawLo+rawHi)/2,showEnded))levels.push(z);
+ if(bot&&bot.symbol===data?.symbol){
+  if(botZones&&bot.zone)levels.push(bot.zone);
+  if(botPlans&&bot.plan){addLevel(bot.plan.expected_entry);addLevel(bot.plan.stop_loss);addLevel(bot.plan.take_profit);}
+  if(botPlans)for(const p of bot.position_management?.positions||[]){addLevel(p.entry);addLevel(p.current_sl);addLevel(p.tp);}
+ }
+ if(showPositions)for(const p of positions||[])if(p.symbol===data?.symbol){addLevel(p.price_open);addLevel(p.sl);addLevel(p.tp);}
+ const {low:lo,high:hi}=chartPriceRange(rawLo,rawHi,levels,data?.point??1);
  const closedVisible=useMemo(()=>data?.closed_bars.slice(start,Math.min(end,data.closed_bars.length))||[],
   [data?.closed_bars,start,end]);
  const formingVisible=useMemo(()=>data?.forming_bar&&bars.length>closedVisible.length?[data.forming_bar]:[],
   [data?.forming_bar,bars.length,closedVisible.length]);
- const y=(v:number)=>T+(hi+pad-v)/(hi-lo+2*pad)*(H-T-B);
+ const y=(v:number)=>T+(hi-v)/(hi-lo)*(H-T-B);
  const x=(i:number)=>L+step*(i+.5);
  const coords=(e:ReactPointerEvent<SVGSVGElement>)=>{const r=e.currentTarget.getBoundingClientRect();return {x:(e.clientX-r.left)*W/r.width,y:(e.clientY-r.top)*H/r.height};};
  const move=(e:ReactPointerEvent<SVGSVGElement>)=>{
@@ -336,7 +359,6 @@ const Chart=memo(function Chart({data,live,expanded,onExpand,highlight,positions
  };
  const index=hover?Math.max(0,Math.min(bars.length-1,Math.floor((hover.x-L)/step))):-1;
  const selected=bars[index];
- const price=data?.price_basis==="last"?data.tick?.last:data?.price_basis==="bid"?data.tick?.bid:data?.forming_bar?.close;
  const digits=data?.digits??2;
  const timer=!!(live&&data?.expected_bar_close_time_msc);
  const reactionLayer={data:reaction,times:bars.map(b=>b.time),bars,left:L,right:P,top:T,bottom:H-B,step,y,
@@ -353,9 +375,11 @@ const Chart=memo(function Chart({data,live,expanded,onExpand,highlight,positions
    .filter((l):l is typeof l & {value:number}=>typeof l.value==="number"&&Number.isFinite(l.value)&&l.value>0)
    .map(l=>({...l,key:String(p.ticket??i)+l.kind}));
  });
- const outside=positionLevels.filter(l=>l.value<lo-pad||l.value>hi+pad);
- const line=(v:number|null|undefined,color:string,label:string)=>v!=null&&Number.isFinite(v)&&v>=lo-pad&&v<=hi+pad&&
-  <g key={label}><line x1={L} x2={P} y1={y(v)} y2={y(v)} stroke={color} strokeDasharray="5 3"/><rect x={P} y={y(v)-9} width={R} height={18} fill={color}/><text x={P+4} y={y(v)+4} fill="#081018" fontSize="11">{fmt(v,digits)}</text></g>;
+ const outside=positionLevels.filter(l=>l.value<lo||l.value>hi);
+ const line=(v:number|null|undefined,color:string,label:string)=>v!=null&&Number.isFinite(v)&&v>=lo&&v<=hi&&
+  <g key={label}><line x1={L} x2={P} y1={y(v)} y2={y(v)} stroke={color} strokeDasharray="5 3"/>
+   <rect x={P} y={Math.max(T,Math.min(H-B-18,y(v)-9))} width={R} height={18} fill={color}/>
+   <text x={P+4} y={Math.max(T+13,Math.min(H-B-5,y(v)+4))} fill="#081018" fontSize="11">{fmt(v,digits)}</text></g>;
  return <div className="qt-chart">
   <div className="qt-chart-tools">
    <select aria-label="Chart type" value={kind} onChange={e=>setKind(e.target.value)}><option>Candles</option><option>Line</option></select>
@@ -381,33 +405,34 @@ const Chart=memo(function Chart({data,live,expanded,onExpand,highlight,positions
    onPointerDown={e=>{drag.current={x:coords(e).x,offset:safeOffset};e.currentTarget.setPointerCapture(e.pointerId);}}
    onPointerUp={e=>{drag.current=null;if(e.currentTarget.hasPointerCapture(e.pointerId))e.currentTarget.releasePointerCapture(e.pointerId);}}>
    <defs><clipPath id={"plot-"+data?.slot}><rect x={L} y={T} width={P-L} height={H-T-B}/></clipPath></defs>
-   {[0,1,2,3,4].map(i=>{const v=hi+pad-i*(hi-lo+2*pad)/4;return <g key={i}><line x1={L} x2={P} y1={y(v)} y2={y(v)} className="qt-gridline"/><text x={P+6} y={y(v)+4} className="qt-axis">{fmt(v,digits)}</text></g>;})}
+   {[0,1,2,3,4].map(i=>{const v=hi-i*(hi-lo)/4;return <g key={i}><line x1={L} x2={P} y1={y(v)} y2={y(v)} className="qt-gridline"/><text x={P+6} y={y(v)+4} className="qt-axis">{fmt(v,digits)}</text></g>;})}
    <g clipPath={"url(#plot-"+data?.slot+")"}>
    <ReactionOverlay {...reactionLayer} layer="zones"/>
    <BotChartOverlay bot={bot} symbol={data?.symbol} timeframe={data?.timeframe} times={bars.map(b=>b.time)}
-    left={L} right={P} step={step} y={y} top={T} bottom={H-B} low={lo-pad} high={hi+pad}
+    left={L} right={P} step={step} y={y} top={T} bottom={H-B} low={lo} high={hi} close={data?.expected_bar_close_time_msc}
     zones={botZones} candidates={botCandidates} plans={botPlans}/>
    {highlight&&bars.map((b,i)=>b.time===Date.parse(highlight.barTime)&&<rect key="highlight" x={x(i)-step/2} y={T}
      width={step} height={H-T-B} fill="#f5c76c" opacity=".18"/>)}
    {highlight&&highlight.levels.map((l,i)=>{
      const j=bars.findIndex(b=>b.time===Date.parse(l.confirmed_bar_time||highlight.barTime));
-     if(j<0||l.low<lo-pad||l.low>hi+pad)return null;
+     if(j<0||l.low<lo||l.low>hi)return null;
      return <g key={i}><line x1={x(j)} x2={P} y1={y(l.low)} y2={y(l.low)} stroke="#e9b85e" strokeDasharray="4 3"/>
-      {l.high!=null&&l.high>=l.low&&l.high<=hi+pad&&<rect x={x(j)} y={y(l.high)} width={P-x(j)}
+      {l.high!=null&&l.high>=l.low&&l.high<=hi&&<rect x={x(j)} y={y(l.high)} width={P-x(j)}
        height={Math.max(1,y(l.low)-y(l.high))} fill="#e9b85e" opacity=".12"/>}</g>;
    })}
    {kind==="Line"?<polyline points={bars.map((b,i)=>x(i)+","+y(b.close)).join(" ")} fill="none" stroke="#26c6a0" strokeWidth="2"/>:
-    <><CandleMarks bars={closedVisible} first={0} step={step} lo={lo} hi={hi} pad={pad} height={H}/>
-     <CandleMarks bars={formingVisible} first={closedVisible.length} step={step} lo={lo} hi={hi} pad={pad} height={H}/></>}
-   {overlay&&(data?.events||[]).map((ev,i)=>{const j=bars.findIndex(b=>b.time===Date.parse(ev.time));if(j<0||!Number.isFinite(ev.price))return null;
-    return <g key={i}><circle cx={x(j)} cy={y(ev.price)} r="3.5" fill="#76b8ff"/><text x={x(j)+4} y={Math.max(T+10,y(ev.price)-7)} fill="#a9d2ff" fontSize="10">{ev.kind}</text><title>{ev.detail}</title></g>;})}
+    <><CandleMarks bars={closedVisible} first={0} step={step} left={L} y={y}/>
+     <CandleMarks bars={formingVisible} first={closedVisible.length} step={step} left={L} y={y}/></>}
+   {overlay&&(data?.events||[]).map((ev,i)=>{const j=bars.findIndex(b=>b.time===Date.parse(ev.time));if(j<0||!Number.isFinite(ev.price)||ev.price<lo||ev.price>hi)return null;
+    const lx=labelLeft(x(j)+4,ev.kind.length*6+4,L,P);
+    return <g key={i}><circle cx={x(j)} cy={y(ev.price)} r="3.5" fill="#76b8ff"/><text x={lx} y={Math.max(T+11,Math.min(H-B-3,y(ev.price)-7))} fill="#a9d2ff" fontSize="11">{ev.kind}</text><title>{ev.detail}</title></g>;})}
    <ReactionOverlay {...reactionLayer} layer="markers"/>
    </g>
    {line(price,"#26c6a0","price")}
-   {price!=null&&price>=lo-pad&&price<=hi+pad&&timer&&<g>
+   {price!=null&&price>=lo&&price<=hi&&timer&&<g>
     <rect x={P} y={Math.min(H-B-17,y(price)+9)} width={R} height={16} fill="#17463d"/>
     <CountdownText data={data} svg x={P+4} y={Math.min(H-B-5,y(price)+21)}/></g>}{quotes&&line(data?.tick?.bid,"#6bbaff","bid")}{quotes&&line(data?.tick?.ask,"#efb768","ask")}
-   {positionLevels.filter(l=>l.value>=lo-pad&&l.value<=hi+pad).map(l=>{
+   {positionLevels.filter(l=>l.value>=lo&&l.value<=hi).map(l=>{
     const py=y(l.value),label=l.label.trim()+" · "+fmt(l.value,digits);
     const width=Math.min(P-L-8,Math.max(100,label.length*8+14));
     const ly=Math.max(T+10,Math.min(H-B-10,py));
@@ -418,7 +443,13 @@ const Chart=memo(function Chart({data,live,expanded,onExpand,highlight,positions
    {[0,Math.floor(bars.length/2),bars.length-1].map((i,k)=>bars[i]&&<text key={k} x={x(i)} y={H-5} textAnchor={k===0?"start":k===2?"end":"middle"} className="qt-axis">{timeText(bars[i].time,data?.time_basis==="verified"?zone:"UTC")}</text>)}
    {hover&&selected&&<g><line x1={x(index)} x2={x(index)} y1={T} y2={H-B} stroke="#8799ad" strokeDasharray="3 3"/><line x1={L} x2={P} y1={Math.max(T,Math.min(H-B,hover.y))} y2={Math.max(T,Math.min(H-B,hover.y))} stroke="#8799ad" strokeDasharray="3 3"/></g>}
   </svg>}
-  {!!outside.length&&<div className="qt-position-outside">{outside.map(l=><span key={l.key} style={{color:l.color}}>{l.value>hi+pad?"↑":"↓"} {l.label} · {fmt(l.value,digits)} · ngoài khung</span>)}</div>}
+  {!!outside.length&&<div className="qt-position-outside">{outside.map(l=><span key={l.key} style={{color:l.color}}>{l.value>hi?"↑":"↓"} {l.label} · {fmt(l.value,digits)} · ngoài khung</span>)}</div>}
+  {bot&&bot.symbol===data?.symbol&&(botZones||botPlans)&&<div className="qt-chart-annotations" aria-label="Chú thích biểu đồ bot">
+   {botZones&&(bot.zone?<span className="qt-chart-zone-key">Vùng bot · {bot.zone.direction} {bot.zone.kind} · {fmt(bot.zone.low,digits)} – {fmt(bot.zone.high,digits)}</span>:
+    <span>Chưa có vùng bot</span>)}
+   {botPlans&&(bot.plan?<span className="qt-chart-plan-key">Kế hoạch {bot.plan.entry_timeframe} · Entry {fmt(bot.plan.expected_entry,digits)} · SL {fmt(bot.plan.stop_loss,digits)} · TP {fmt(bot.plan.take_profit,digits)}</span>:
+    <span>Chưa có kế hoạch vào lệnh</span>)}
+  </div>}
   <div className="qt-chart-foot"><span>{selected?"O "+fmt(selected.open,digits)+" H "+fmt(selected.high,digits)+" L "+fmt(selected.low,digits)+" C "+fmt(selected.close,digits)+" · Tick vol "+selected.tick_volume:"Price "+fmt(price,digits)}</span><CountdownText data={live?data:undefined}/></div>
  </div>;
 });
@@ -557,8 +588,9 @@ function WorkspaceTabs({slot,panel,chart,bot,focus}:{slot:Slot;panel?:Panel;char
  return <div className="qt-workspace">
   <div className="qt-tabs">{tabs.map(t=><button key={t} className={t===tab?"active":""} onClick={()=>setTab(t)}>{t}</button>)}</div>
   <div className="qt-tabbody">
-   {BOT_TABS.includes(tab as BotTab)&&panel?.connected&&<BotControlPanel key={slot+":"+panel.stream_id+":"+panel.symbol}
-    slot={slot} tab={tab as BotTab} bot={bot} real={real} focus={focus} session={String(panel.stream_id)}/>}
+   {panel?.connected&&<div key={slot+":"+panel.stream_id+":"+panel.symbol} hidden={!BOT_TABS.includes(tab as BotTab)}>
+    <BotControlPanel slot={slot} tab={BOT_TABS.includes(tab as BotTab)?tab as BotTab:null} bot={bot} real={real}
+     focus={focus} session={String(panel.stream_id)}/></div>}
    {BOT_TABS.includes(tab as BotTab)&&!panel?.connected&&<p className="qt-muted">Cần phiên MT5 đã xác minh.</p>}
    {tab==="Positions"&&<DataTable rows={panel?.positions_data} columns={["ticket","symbol","side","volume","price_open","price_current","sl","tp","profit","swap","time_utc"]}/>}
    {tab==="Pending Orders"&&<DataTable rows={panel?.orders_data} columns={["ticket","symbol","side","volume_current","price_open","sl","tp","time_utc"]}/>}

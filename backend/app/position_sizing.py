@@ -244,7 +244,8 @@ def style_cost_gate(mt, plan, cfg, info, bid, ask, volume, now_msc=None):
             binding=cfg.get("research_binding") or cfg.get("_replay_spread_binding") or {}
             quote=make_spread_quote(SimpleNamespace(bid=bid,ask=ask,time_msc=now),info,now,0)
             dist=check_distribution(quote,cfg.get("spread_observations"),now,
-                                    binding.get("spread_scope"),binding.get("fingerprint"))
+                                    binding.get("spread_scope"),binding.get("fingerprint"),
+                                    native_evidence=cfg.get("_native_spread_evidence"))
             if not dist.passed:return dist.code
         slip=D(costs["slippage_ticks"])*tick
         fees=sum((D(costs[k]) for k in ("commission_per_lot","fee_per_lot","swap_reserve_per_lot")),D(0))*v

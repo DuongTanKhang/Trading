@@ -1,4 +1,5 @@
 import {endedStatus,timeToPlot,markerToPlot,type ReactionSnapshot,type SignalZone} from "./reaction-types";
+import {clipPriceBand,labelLeft} from "./chart-layout";
 
 export function reactionZones(data:ReactionSnapshot|undefined,price:number,ended:boolean):SignalZone[]{
  if(!data)return [];
@@ -19,20 +20,29 @@ export function ReactionOverlay({data,times,bars,left,right,top,bottom,step,y,pr
  for(const e of data.recent_events)if(e.zone.triggered_bar_msc!=null)latest.set(e.zone_id,e.zone);
  for(const z of data.active_zones)if(z.triggered_bar_msc!=null)latest.set(z.id,z);
  const occupied:number[]=[];
+ const labelRows:number[]=[];
  return <g>
   {layer==="zones"&&showZones&&zones.map(z=>{
-   const end=z.ended_at_msc??null, x=tx(z.available_from_msc),r=end==null?right:tx(end);
-   if(r<=x||y(z.low)<top||y(z.high)>bottom)return null;
+   const end=z.ended_at_msc??null, rawX=tx(z.available_from_msc),
+    x=end==null?Math.min(rawX,right-32):rawX,r=end==null?right:tx(end);
+   const band=clipPriceBand(z.low,z.high,{low:-Infinity,high:Infinity});
+   if(r<=x||!band||y(z.low)<top||y(z.high)>bottom)return null;
    const color=endedStatus(z.status)?"#8994a3":z.status==="TESTING"?"#f5c76c":z.direction==="BUY"?"#46cba3":"#ef7182";
    const label=(z.context.provisional?"Provisional ":z.status==="WATCHING"?"Potential ":"")+z.direction+" · "+z.kind;
+   const width=Math.min(right-left-4,label.length*6.3+12),lx=labelLeft(x+3,width,left,right);
+   const preferred=Math.max(top+9,Math.min(bottom-9,y(z.high)+9));
+   const ly=[preferred,...Array.from({length:8},(_,i)=>preferred+(i%2===0?1:-1)*Math.ceil((i+1)/2)*19)]
+    .find(v=>v>=top+9&&v<=bottom-9&&labelRows.every(p=>Math.abs(p-v)>=19))??preferred;
+   labelRows.push(ly);
    return <g key={z.id} role="button" tabIndex={0} aria-label={z.kind+" "+z.status}
     onPointerDown={e=>e.stopPropagation()} onClick={e=>{e.stopPropagation();onOpen(z.id);}}
     onKeyDown={e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();onOpen(z.id);}}}>
     <rect x={x} y={y(z.high)} width={r-x} height={Math.max(1,y(z.low)-y(z.high))}
-     fill={color} fillOpacity={endedStatus(z.status) ? .05 : .11} stroke={color} strokeOpacity=".7"
+     fill={color} fillOpacity={endedStatus(z.status) ? .05 : .17} stroke={color} strokeOpacity=".85"
      strokeDasharray={z.status==="WATCHING"?"5 3":undefined}/>
-    {y(z.high)>=top&&y(z.high)<=bottom-12&&<text x={Math.min(r-4,Math.max(left+4,x+4))}
-      y={y(z.high)+11} fill={color} fontSize={9} pointerEvents="none">{label}</text>}
+    <g><rect x={lx} y={ly-9} width={width} height={18} rx={3} fill="#14202b" stroke={color} strokeOpacity=".7"/>
+     <text x={lx+5} y={ly+4} fill={color} fontSize={11} fontWeight={600}
+      textLength={label.length*6.3+10>width?Math.max(1,width-10):undefined} lengthAdjust="spacingAndGlyphs">{label}</text></g>
     <title>{label+" · "+z.status}</title></g>;
   })}
   {layer==="zones"&&showZones&&(()=>{

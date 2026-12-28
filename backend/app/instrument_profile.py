@@ -120,10 +120,10 @@ class ProfileMonitor:
         from .auto_cost_model import CostMonitor
         self.store=store or EvidenceStore()
         self.costs=CostMonitor(self.store);self.cache={};self.spreads={}
-        self.quote_buffers={}
+        self.quote_buffers={};self.native_seen={}
 
     def ingest_quote(self, key, tick, info, now, *, profile, stream, epoch, generation,
-                     clock, session=None, verified=False):
+                     clock, session=None, verified=False, native_evidence=None):
         """Collect raw quotes independently. Only a verified segment can qualify them."""
         from collections import deque
         from .spread_policy import make_spread_quote
@@ -136,7 +136,18 @@ class ProfileMonitor:
         for old in list(self.quote_buffers):
             if old[0]==key and old!=identity:
                 del self.quote_buffers[old]
-        if not valid:return None,None
+        if not valid:
+            self.native_seen.pop(key,None)
+            return None,None
+        if native_evidence:
+            for old in list(self.native_seen):
+                if old[1]==key[1] and old!=key:del self.native_seen[old]
+            if key not in self.native_seen and len(self.native_seen)>=32:
+                self.native_seen.pop(next(iter(self.native_seen)))
+            prior_native=self.native_seen.get(key)
+            if not prior_native or prior_native[0]!=native_evidence:
+                self.native_seen[key]=(native_evidence,now)
+        else:self.native_seen.pop(key,None)
         try:
             quote=make_spread_quote(tick,info,now,30000)
         except (AttributeError,ValueError,ArithmeticError,TypeError):
@@ -167,10 +178,14 @@ class ProfileMonitor:
         qualified=None
         if session and session.start_msc<=now<session.end_msc:
             selected=[(v,r) for v,r in prior if session.start_msc<=v.time_msc<session.end_msc]
+            if native_evidence:
+                since=self.native_seen[key][1]
+                selected=[(v,r) for v,r in selected if v.time_msc>=since]
             qualified=summary(selected)
             if qualified:
                 qualified.update(scope=profile["scope"],fingerprint=profile["fingerprint"],
                     session_start_msc=session.start_msc,session_end_msc=session.end_msc)
+                if native_evidence:qualified.update(source="NATIVE_OBSERVED_DISTRIBUTION",evidence_id=native_evidence)
         if not q or quote.time_msc>q[-1][0].time_msc:q.append((quote,now))
         raw=summary(list(q))
         return raw,qualified
@@ -219,18 +234,29 @@ def session_telemetry(monitor,bot,key,tick,info,now,*,profile,stream,epoch,gener
     """Qualify buffered quotes only against the current verified calendar binding."""
     expected=(key,(profile or {}).get("fingerprint"),"VERIFIED",stream,epoch,generation,
               (clock or {}).get("binding"),(clock or {}).get("time_offset_ms"))
-    session=None
-    if verified and bot.calendar and bot.calendar_key==expected:
+    session=None;native_evidence=None
+    cfg=getattr(bot,"cfg",None) or {}
+    use_native=(cfg.get("session_policy")=="DEMO_NATIVE_SESSION_V1" or
+                cfg.get("mode") in ("OBSERVE","SHADOW") and not bot.calendar and
+                cfg.get("active_style") in ("SCALPING","INTRADAY"))
+    if use_native:
+        ctx=getattr(bot,"native_context",None)
+        if verified and ctx and getattr(bot,"native_key",None)==expected and ctx.session_at(now):
+            session=ctx.session_at(now);native_evidence=ctx.evidence_id
+    elif verified and bot.calendar and bot.calendar_key==expected:
         session=bot.calendar.session_at(now)
     raw,qualified=monitor.ingest_quote(key,tick,info,now,profile=profile,stream=stream,epoch=epoch,
-        generation=generation,clock=clock,session=session,verified=verified)
+        generation=generation,clock=clock,session=session,verified=verified,native_evidence=native_evidence)
     status=("TIME_BASIS_UNVERIFIED" if not verified or (clock or {}).get("status")!="VERIFIED"
-            else "CALENDAR_UNVERIFIED" if not session else "WAIT_SPREAD_WARMUP")
+            else ("NATIVE_SESSION_UNVERIFIED" if use_native else "CALENDAR_UNVERIFIED") if not session
+            else "WAIT_SPREAD_WARMUP")
     if qualified:
         from .spread_policy import make_spread_quote,check_distribution
         try:
             quote=make_spread_quote(tick,info,now,30000)
-            decision=check_distribution(quote,qualified,now,profile["scope"],profile["fingerprint"])
+            decision=check_distribution(quote,qualified,now,profile["scope"],profile["fingerprint"],
+                                        native_evidence=native_evidence)
             status="READY" if decision.passed else decision.code
         except (ValueError,TypeError,ArithmeticError):status="WAIT_SPREAD_WARMUP"
-    return {"raw":raw,"qualified":qualified,"status":status}
+    return {"raw":raw,"qualified":qualified,"status":status,
+            "grade":"NATIVE_OBSERVED_DISTRIBUTION" if native_evidence else "VERIFIED_DATED_DISTRIBUTION" if session else "UNQUALIFIED"}

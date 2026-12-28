@@ -117,9 +117,12 @@ def get_calendar(slot:str):
         and proof.get("status")=="VERIFIED" and proof.get("binding")==ctx["template"].get("clock_binding")
         and detail.get("regular_identity")==ctx["identity"] and now<detail.get("regular_expires_msc",0)) else []
     from datetime import datetime,timezone
-    from .broker_calendar.compiler import server_offset
-    utc_day=datetime.fromtimestamp(now/1000,timezone.utc).date()
-    off=server_offset(utc_day) if supported and template.get("clock_verified") else None
+    from .mt5_native_session import native_context,native_dated_status
+    native,native_status=native_context(template,binding_for(ctx),key[0],key[2],now,
+        dated=cal,dated_status=native_dated_status(status,binding_for(ctx),key[0],key[2]))
+    off=(ctx or {}).get("time_proof",{}).get("observed_server_offset_ms") if (
+        proof.get("status")=="VERIFIED" and template.get("clock_verified") and
+        proof.get("binding")==template.get("clock_binding")) else None
     proposal=service.repo.proposal(head["proposal_id"]) if head.get("proposal_id") else None
     if proposal and proposal.get("identity")!=(ctx or {}).get("identity"):proposal=None
     approved,_=service.repo.approved(ctx["scope"]) if ctx else (None,None)
@@ -143,7 +146,12 @@ def get_calendar(slot:str):
             "retry_after_msc":(head.get("status") or {}).get("retry_after_msc"),
             "source_roles":roles,"import_scope":ctx["scope"] if supported and not real else None,
             "regular_research":regular,"utc_now_msc":now,
-            "broker_date":datetime.fromtimestamp(now/1000+off,timezone.utc).date().isoformat() if off is not None else None,
+            "broker_date":datetime.fromtimestamp((now+off)/1000,timezone.utc).date().isoformat() if off is not None else None,
+            "native_status":native_status,"native_session":native.public(now) if native else None,
+            "native_weekly":{k:template.get(k,[]) for k in ("trade","quote")} if template else None,
+            "server_offset_ms":off,"demo_verified":bool(not real and view.get("demo_verified")),
+            "native_permissions":view.get("native_permissions") or {},
+            "symbol_trade_mode":((ctx or {}).get("metadata",{}).get("specifications") or {}).get("trade_mode"),
             "maintenance_conflict":(head.get("status") or {}).get("maintenance_conflict",False),
             "sources":(head.get("status") or {}).get("sources",[]),
             "source_urls":(head.get("status") or {}).get("source_urls",[]),
@@ -405,15 +413,27 @@ def save_config(slot:str,body:ConfigBody,request:Request):
         if p and p.get("binding"):
             values.update(profile_binding=p["binding"],cost_model=p["cost"]["model"])
         cfg=validate_config(values,real=real)
+        if cfg.get("session_policy")=="DEMO_NATIVE_SESSION_V1":
+            if real or not view.get("demo_verified") or view.get("account_mode")!="DEMO":
+                raise ValueError("VERIFIED_DEMO_REQUIRED")
+            expected="DIRECT DEMO + NATIVE DEMO" if cfg.get("demo_direct") else "NATIVE DEMO"
+            if body.confirmation!=expected:raise ValueError("EXPLICIT_NATIVE_DEMO_CONFIRMATION_REQUIRED")
         if cfg.get("demo_direct"):
             if real or not view.get("demo_verified") or view.get("account_mode")!="DEMO":
                 raise ValueError("VERIFIED_DEMO_REQUIRED")
-            if body.confirmation!="DIRECT DEMO":raise ValueError("EXPLICIT_DIRECT_DEMO_CONFIRMATION_REQUIRED")
+            expected="DIRECT DEMO + NATIVE DEMO" if cfg.get("session_policy")=="DEMO_NATIVE_SESSION_V1" else "DIRECT DEMO"
+            if body.confirmation!=expected:raise ValueError("EXPLICIT_DIRECT_DEMO_CONFIRMATION_REQUIRED")
         strategy_versions.params_for(store,*key,cfg["version"])
-        if cfg["policy"]=="DYNAMIC_RISK_V1" and (cfg["mode"] in ("SHADOW","DEMO_AUTO") or cfg.get("compare_styles")):
+        needs_binding=(cfg["mode"]=="DEMO_AUTO" or real and cfg["mode"]=="SHADOW" or cfg.get("compare_styles"))
+        if cfg["policy"]=="DYNAMIC_RISK_V1" and needs_binding:
             snap=snapshot(slot,key,view)
             if not snap or not snap.get("instrument_binding") or cfg.get("profile_binding")!=snap["instrument_binding"]:
                 raise ValueError("VERIFIED_PROFILE_BINDING_REQUIRED")
+        elif cfg["mode"]=="SHADOW":
+            # The current scoped profile is authoritative for saving research settings.
+            # The worker independently checks its binding before simulating.
+            if not p or not p.get("binding"):
+                cfg={**cfg,"profile_binding":None,"cost_model":None}
         if cfg["mode"]=="DEMO_AUTO" and not strategy_versions.demo_eligible(store,*key,cfg):
             raise ValueError("APPROVED_VERSION_REQUIRED")
         if cfg["mode"]=="DEMO_AUTO" and not cfg.get("active_style") and not strategy_versions.is_v2(store,*key,cfg["version"]):
@@ -426,7 +446,11 @@ def save_config(slot:str,body:ConfigBody,request:Request):
         # Stop the existing control before changing any risk or mode setting.
         if not real:state.command(slot,False)
         revision=store.save_config(*key,body.expected_revision,cfg)
-        return {"revision":revision,"config":cfg}
+        pending=[]
+        if cfg["mode"]=="SHADOW":
+            from .shadow_readiness import shadow_pending
+            pending=shadow_pending(cfg,p)
+        return {"revision":revision,"config":cfg,"shadow_pending":pending}
     except ValueError as exc:bad(exc)
 
 @router.post("/api/demo/{slot}/bot/control")
@@ -442,6 +466,11 @@ def control(slot:str,body:ControlBody,request:Request):
     if body.action not in ("ARM","START","PAUSE","KILL"):raise HTTPException(422,"INVALID_ACTION")
     if body.action in ("ARM","START"):
         from .main import demo_control_enabled
+        if cfg.get("session_policy")=="DEMO_NATIVE_SESSION_V1":
+            native=snap.get("native_session") or {}
+            if (native.get("grade")!="NATIVE_WEEKLY_CURRENT_WINDOW" or
+                not native.get("start_msc",0)<=int(time.time()*1000)<native.get("valid_until",0)):
+                raise HTTPException(409,"NATIVE_SESSION_UNVERIFIED")
         if (cfg.get("cost_model") or {}).get("demo_assumption"):
             from .demo_cost_assumption import current,MODEL
             p=research_profile(slot,key,view)

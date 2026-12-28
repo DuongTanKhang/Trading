@@ -5,6 +5,7 @@ export type ScalpConfirmation="SETUP_CLOSE_REQUIRED"|"LOWER_TF_CONFIRMATION";
 export type StylePolicy={version:string;context_tfs:string[];setup_tfs:string[];entry_tfs:string[];
  management_tfs:string[];max_hold_seconds:number;overnight_allowed:boolean;requires_session_calendar:boolean};
 export type BotConfig={mode:BotMode;policy:"LEGACY_FIXED"|"DYNAMIC_RISK_V1";context_timeframes:string[];
+ session_policy?:"STRICT_DATED"|"DEMO_NATIVE_SESSION_V1";
  demo_direct?:boolean;
  active_style?:TradingStyle|null;style_version?:string|null;management_policy_version?:string|null;compare_styles?:boolean;
  scalp_variant?:ScalpVariant|null;scalp_confirmation?:ScalpConfirmation|null;scalp_policy_version?:string|null;
@@ -23,6 +24,8 @@ export type Plan={id:string;direction:string;symbol:string;entry_timeframe:strin
 export type BotSnapshot={slot:string;symbol:string;stream_id:string;stream_epoch:number;generation:number;
  control_state?:string;stop_reason?:string|null;entry_state?:string;execution_id?:string;
  calendar_verification?:string;active_blockers?:ExecutionCheck[];spread_snapshot?:Record<string,unknown>|null;
+ session_policy?:"STRICT_DATED"|"DEMO_NATIVE_SESSION_V1";
+ native_session?:{grade:string;start_msc:number;end_msc:number;valid_until:number}|null;
  scalp_variant?:ScalpVariant;scalp_confirmation?:ScalpConfirmation;reference_timeframes?:string[];
  setup_timeframes?:string[];
  quote?:{bid:number;ask:number;expected_entry:number;candidate_age_msc:number;revision_no:number;revision_reason:string};
@@ -31,8 +34,10 @@ export type BotSnapshot={slot:string;symbol:string;stream_id:string;stream_epoch
  daily_target?:Record<string,{state:string;target:string|null;realized:string|null;progress_percent:string|null;
   count:number;trading_day:string|null;block_new_entries:boolean;opening_equity?:string|null;cost_basis?:string|null;reason?:string}>;
  config_revision:number;mode:BotMode;policy:BotConfig["policy"];state:string;reason:string;armed:boolean;running:boolean;
+ shadow_pending?:string[];
  session_nonce:string|null;updated_at_msc:number;real_read_only:boolean;setup_timeframe:string;context_timeframes:string[];
- frames?:Record<string,string>;context_votes?:number[];scanner?:ScanRow[];plan?:Plan|null;
+ frames?:Record<string,string>;frame_reasons?:Record<string,string>;research_history_gaps?:Record<string,number>;
+ context_votes?:number[];scanner?:ScanRow[];plan?:Plan|null;
  zone?:{id:string;kind:string;direction:string;low:number;high:number;available_from_msc:number}|null;
  risk?:Record<string,string|null>|null;version?:string;instrument_binding?:string|null;
  context_matrix?:Record<string,{state:string;direction:number;evidence?:string[];known_at_msc?:number;bar_time_msc?:number;

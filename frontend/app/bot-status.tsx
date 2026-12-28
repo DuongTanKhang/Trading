@@ -6,6 +6,9 @@ import {botControlLabel,entryLabel} from "./bot-status-text";
 const groupLabels:Record<string,string>={CONTROL:"Điều khiển",FEED:"Dữ liệu",CALENDAR:"Lịch phiên",
  SIGNAL:"Tín hiệu",PLAN:"Kế hoạch",SPREAD:"Spread",COST:"Chi phí",LOT:"Khối lượng và rủi ro",
  MARGIN:"Margin và SL/TP",KPI:"Mục tiêu ngày",RECONCILIATION:"Đối soát",BROKER:"Broker"};
+const frameLabels:Record<string,string>={FRAME_UNAVAILABLE:"Thiếu nến hoặc thời gian nến không hợp lệ",
+ FRAME_GAP_OR_CLOCK:"Khoảng nến hoặc đồng hồ chưa xác minh",CLOSED_HISTORY_GAP:"Lịch sử nến có khoảng trống chưa xác minh",
+ FRAME_READ_FAILED:"Không đọc được nến từ MT5"};
 
 export function BotStatus({bot,compact=false}:{bot?:BotSnapshot;compact?:boolean}){
  const [now,setNow]=useState<number|null>(null);
@@ -19,9 +22,16 @@ export function BotStatus({bot,compact=false}:{bot?:BotSnapshot;compact?:boolean
   <span>Bot · {botControlLabel(current)}</span>
   <span>Entry · {current?entryLabel(current):"Chưa có dữ liệu mới"}</span>
   {current?.stop_reason&&<small>Lý do dừng gần nhất · {current.stop_reason}</small>}
+  {!compact&&Object.entries(current?.frame_reasons||{}).map(([tf,reason])=><small key={tf}>
+   {tf} · {frameLabels[reason]||reason}</small>)}
+  {!compact&&Object.keys(current?.research_history_gaps||{}).length>0&&<small>
+   Nghiên cứu có khoảng trống lịch sử chưa xác minh · {Object.keys(current?.research_history_gaps||{}).join(", ")}. Khung này chỉ dùng cho Observe/Shadow.
+  </small>}
   {!compact&&current?.spread_snapshot&&<small>Spread · {String(current.spread_snapshot.price??"—")} giá ·
    {" "}{String(current.spread_snapshot.points??"—")} points · {String(current.spread_snapshot.bps??"—")} bps</small>}
   {!compact&&<><small>Lịch phiên · {current?.calendar_verification||"Chưa xác minh"}</small>
+   {current?.session_policy==="DEMO_NATIVE_SESSION_V1"&&<small>MT5 Native Demo ·
+    {" "}{current.native_session?current.native_session.grade:"Chưa đủ bằng chứng phiên"}</small>}
    {blockers.length>0&&<details><summary>Điều kiện đang chặn ({blockers.length})</summary>
     {groups.map(([group,items])=><div key={group}><strong>{groupLabels[group]||group}</strong>
      {items.map((b,i)=><small key={b.code+":"+i}>{b.label_vi||b.code} · {b.status||"UNKNOWN"} · {b.code}

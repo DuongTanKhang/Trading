@@ -12,7 +12,7 @@ DEFAULT = {"mode":"OBSERVE","policy":"DYNAMIC_RISK_V1","context_timeframes":["H4
            "virtual_equity":None,"demo_direct":False,"active_style":None,"style_version":None,
            "management_policy_version":None,"compare_styles":False,
            "scalp_variant":None,"scalp_confirmation":None,"scalp_policy_version":None,
-           "daily_target_mode":"OFF","daily_target_value":None}
+           "daily_target_mode":"OFF","daily_target_value":None,"session_policy":"STRICT_DATED"}
 
 def encode(x):
     return json.dumps(x, allow_nan=False, sort_keys=True, separators=(",",":"))
@@ -148,6 +148,12 @@ def validate_config(body, *, real=False):
     allowed=set(DEFAULT)
     if set(body)-allowed:raise ValueError("UNKNOWN_CONFIG_FIELD")
     c={**DEFAULT,**body}
+    from .mt5_native_session import STRICT, NATIVE
+    if c["session_policy"] not in (STRICT,NATIVE):raise ValueError("INVALID_SESSION_POLICY")
+    if c["session_policy"]==NATIVE:
+        if real:raise ValueError("REAL_READ_ONLY")
+        if c.get("active_style") not in ("SCALPING","INTRADAY"):
+            raise ValueError("DATED_CALENDAR_REQUIRED_FOR_STYLE")
     from .trading_styles import TradingStyle, STYLE_VERSION, MANAGEMENT_VERSION, get_style_policy
     if type(c["compare_styles"]) is not bool:raise ValueError("INVALID_COMPARE_STYLES")
     if c["active_style"] is not None:
@@ -205,7 +211,8 @@ def validate_config(body, *, real=False):
         raise ValueError("INVALID_VIRTUAL_EQUITY")
     if real and c.get("scalp_variant") and c["mode"]=="SHADOW" and c["virtual_equity"] is None:
         raise ValueError("VIRTUAL_EQUITY_REQUIRED")
-    if c["policy"]=="DYNAMIC_RISK_V1" and (c["mode"] in ("SHADOW","DEMO_AUTO") or c["compare_styles"]) and c["risk_value"] is None:
+    if c["policy"]=="DYNAMIC_RISK_V1" and (c["mode"]=="DEMO_AUTO" or
+            real and c["mode"]=="SHADOW" or c["compare_styles"]) and c["risk_value"] is None:
         raise ValueError("RISK_BUDGET_REQUIRED")
     if not 0<D(c["target_r"])<=10:raise ValueError("INVALID_EXIT_POLICY")
     costs=c["cost_model"]

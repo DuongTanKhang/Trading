@@ -13,6 +13,10 @@ type CalendarView={status:string;source:string|null;verified_at_msc:number|null;
  source_roles:{role:string;state:string;url:string;urls:string[];reason?:string;origin?:string;failed_url?:string;
   retrieved_at_msc?:number;expires_at_msc?:number;last_modified?:string;checked_at_msc?:number;retry_after_msc?:number}[];
  import_scope:string|null;broker_date:string|null;utc_now_msc:number;
+ native_status?:string;server_offset_ms?:number|null;demo_verified?:boolean;symbol_trade_mode?:string|null;
+ native_session?:{grade:string;server_day:string;start_msc:number;end_msc:number;remaining_ms:number}|null;
+ native_weekly?:Record<string,{weekday:number;from_raw:number;to_raw:number}[]>|null;
+ native_permissions?:Record<string,boolean|number|null>;
  regular_research:{day:string;grade:string;reason:string|null;execution_qualified:boolean;
   sessions:{start_msc:number;end_msc:number}[];restrictions:[number,number,string][]}[];
  notices:string[];
@@ -25,6 +29,7 @@ type Proposal={proposal_id:string;server:string;symbol:string;fingerprint:string
  sources:{url:string;sha256:string;retrieved_at_msc:number}[];timezone_rule:string;
  uncovered_transition_dates:string[]};
 const utc=(n:number|null|undefined)=>n==null?"—":new Date(n).toISOString().replace(".000Z","Z");
+const tradeMode:Record<string,string>={"0":"Disabled","1":"Long only","2":"Short only","3":"Close only","4":"Full"};
 const labels:Record<string,string>={
  WAIT_MT5_WEEKLY_TEMPLATE:"Chờ mẫu tuần từ indicator MT5",
  WAIT_NATIVE_CLOCK:"Chờ xác minh đồng hồ máy chủ",
@@ -136,6 +141,20 @@ export function CalendarCenter({slot,session,profile,real}:{
   <strong>Calendar Center · {labels[data?.status||""]||data?.status||"Đang tải"}</strong>
   <small>Lịch tuần MT5 · {data?.template?"Đã nhận "+utc(data.template.sample_utc_ms):"Đang chờ indicator"}</small>
   <small>Giờ máy chủ · {data?.template?.clock_verified?"Đã đối chiếu":"Chưa xác minh"}</small>
+  <div className="qt-bot-box"><strong>Nguồn dữ liệu · MT5 Native</strong>
+   <small>Phiên tuần · {data?.native_status||"NATIVE_SESSION_UNVERIFIED"}</small>
+   <small>Ngày máy chủ · {data?.broker_date||"—"} · Offset {data?.server_offset_ms!=null?data.server_offset_ms/3600000+"h":"—"}</small>
+   <small>Account · {data?.demo_verified?"Demo đã xác minh":"Chỉ đọc / chưa xác minh"} · Trade mode
+    {" "}{tradeMode[String(data?.symbol_trade_mode)]||"—"}</small>
+   <small>Quyền account · {data?.native_permissions?.account_trade_allowed===true&&data?.native_permissions?.account_trade_expert===true?"Cho phép":"Chưa cho phép / chưa rõ"}
+    {" · "}Terminal · {data?.native_permissions?.terminal_trade_allowed===true&&data?.native_permissions?.terminal_tradeapi_disabled!==true?"Cho phép":"Chưa cho phép / chưa rõ"}</small>
+   {data?.native_session&&<small>Phiên hiện tại · {utc(data.native_session.start_msc)} – {utc(data.native_session.end_msc)}
+    {" · Còn "}{Math.floor(data.native_session.remaining_ms/60000)} phút</small>}
+   <small>Phiên tuần quan sát từ MT5 chưa xác minh đầy đủ ngày nghỉ hoặc ngày giao dịch của tài khoản.</small>
+   {data?.native_weekly&&<details><summary>Phiên trade / quote từ terminal</summary>
+    <pre style={{whiteSpace:"pre-wrap"}}>{JSON.stringify(data.native_weekly,null,2)}</pre></details>}
+  </div>
+  <small>Nguồn lịch bổ sung · {data?.provider||"Chưa có"}</small>
   <small>Nguồn chính thức · {data?.provider||"Chưa có"} · {labels[data?.proposal_status||""]||data?.proposal_status||"—"}</small>
   {data?.reason&&<small>Lý do · {data.reason}</small>}
   {data?.reason&&sourceErrors[data.reason]&&<small>{sourceErrors[data.reason]}</small>}

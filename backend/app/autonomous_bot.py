@@ -26,6 +26,9 @@ class BotRuntime:
         self.comparisons={}
         self.comparison_summary={}
         self.calendar=None
+        self.native_context=None
+        self.native_key=None
+        self.native_arm_evidence=None
         self.calendar_key=None
         self.calendar_at=0
         self.virtual_start=None
@@ -65,6 +68,7 @@ class BotRuntime:
         if self.running and slot:state.command(slot,False)
         self.running=False
         self.armed=False
+        self.native_arm_evidence=None
         self.control_phase="DISARMED"
         if reason:self.stop_reason=reason
 
@@ -193,7 +197,7 @@ class BotRuntime:
         if self.running and not (state.read_strict(slot,"control",{}) or {}).get("enabled"):
             self.running=False
             self.armed=False
-        if cfg["mode"] in ("SHADOW","DEMO_AUTO") and (not self.binding or cfg.get("profile_binding")!=self.binding):
+        if cfg["mode"]=="DEMO_AUTO" and (not self.binding or cfg.get("profile_binding")!=self.binding):
             self.pause(slot,"PROFILE_BINDING_REQUIRED");self.armed=False
             if self.book:self.book.interrupt()
         command=self.store.command(*key)
@@ -219,6 +223,20 @@ class BotRuntime:
         if cfg["mode"]=="PAUSED":
             self.publish(slot,key,stream,epoch,display_generation,cfg,{"state":"PAUSED","reason":"USER_PAUSED"},now)
             return
+        if cfg["mode"]=="SHADOW":
+            from .shadow_readiness import shadow_pending
+            if "research_profile" in base:
+                pending=shadow_pending(cfg,base.get("research_profile"),self.binding,check_runtime=True)
+            else:
+                pending=(["RISK_BUDGET_REQUIRED"] if cfg.get("risk_value") is None else [])
+                if not self.binding or cfg.get("profile_binding")!=self.binding:
+                    pending.append("PROFILE_BINDING_REQUIRED")
+            if pending:
+                self.pause(slot,pending[0])
+                if self.book:self.book.interrupt()
+                self.publish(slot,key,stream,epoch,display_generation,cfg,
+                    {"state":"WAIT","reason":pending[0],"shadow_pending":pending},now)
+                return
         style=cfg.get("active_style")
         auto=cfg["policy"]=="DYNAMIC_RISK_V1" and (bool(style) or strategy_versions.is_v2(self.store,*key,cfg["version"]))
         if style:
@@ -248,6 +266,61 @@ class BotRuntime:
             self.calendar_key=calendar_key;self.calendar_at=now
         calendar=self.calendar
         calendar_ok,calendar_reason,_=calendar_gate(calendar,now)
+        from .mt5_native_session import NATIVE, native_context, native_entry_gate, native_dated_status
+        native_selected=cfg.get("session_policy")==NATIVE and not self.real
+        self.native_context=None;self.native_key=None
+        if calendar_binding and (native_selected or cfg["mode"] in ("OBSERVE","SHADOW")):
+            template=market.read(slot,"calendar-template",{}) or {}
+            self.native_context,native_reason=native_context(template,calendar_binding,account_key,symbol,now,
+                dated=calendar,dated_status=native_dated_status(self.calendar_status,calendar_binding,account_key,symbol))
+            self.native_key=calendar_key
+        plan_calendar=calendar
+        if native_selected:
+            plan_calendar=self.native_context
+        elif not calendar and style in ("SCALPING","INTRADAY") and cfg["mode"] in ("OBSERVE","SHADOW"):
+            plan_calendar=self.native_context
+        def native_check(ctx,stamp,direction=None,started=False):
+            from .trading_styles import get_style_policy
+            permission=None
+            if direction:
+                fn=base.get("_native_permission")
+                permission=fn(direction) if fn else "TRADE_MODE_UNVERIFIED"
+                policy=(research_risk or {}).get("spread_policy") or {}
+                observations=(research_risk or {}).get("spread_observations") or {}
+                if policy.get("approved") is not True or policy.get("mode")!="NORMALIZED_V1":
+                    return False,"SPREAD_POLICY_REQUIRED"
+                if (not ctx or (research_risk or {}).get("_native_spread_evidence")!=ctx.evidence_id
+                    or observations.get("source")!="NATIVE_OBSERVED_DISTRIBUTION"
+                    or observations.get("evidence_id")!=ctx.evidence_id):
+                    return False,"WAIT_SPREAD_WARMUP"
+            hold=get_style_policy(style).max_hold_seconds if style in ("SCALPING","INTRADAY") else 0
+            return native_entry_gate(ctx,stamp,demo=demo_verified,policy=cfg.get("session_policy"),
+                started=started,style=style,permission=permission,max_hold=hold)
+        if native_selected:
+            calendar_ok,calendar_reason=native_check(self.native_context,now,started=True)
+            if not self.native_context:
+                calendar_reason=native_reason if calendar_binding else "NATIVE_SESSION_UNVERIFIED"
+            if self.armed:
+                evidence=self.native_context.evidence_id if self.native_context else None
+                if not evidence or self.native_arm_evidence and self.native_arm_evidence!=evidence:
+                    self.pause(slot,"NATIVE_SESSION_CHANGED")
+                    self.nonce=uuid.uuid4().hex
+                else:self.native_arm_evidence=evidence
+        self.execution_facts["session_policy"]=cfg.get("session_policy","STRICT_DATED")
+        self.execution_facts["native_session"]=(self.native_context.public(now) if self.native_context else None)
+        if research_risk:
+            obs=research_risk.get("spread_observations") or {}
+            evidence=research_risk.get("_native_spread_evidence")
+            if (native_selected and (not self.native_context or evidence!=self.native_context.evidence_id)
+                or not native_selected and cfg["mode"]=="DEMO_AUTO" and
+                    (evidence or obs.get("source")=="NATIVE_OBSERVED_DISTRIBUTION")):
+                research_risk={**research_risk,"spread_observations":None,"_native_spread_evidence":None}
+        if native_selected:
+            policy=(research_risk or {}).get("spread_policy") or {}
+            evidence=(research_risk or {}).get("_native_spread_evidence")
+            self.execution_facts["native_spread_ok"]=bool(policy.get("approved") is True and
+                policy.get("mode")=="NORMALIZED_V1" and self.native_context and
+                evidence==self.native_context.evidence_id and self.execution_facts.get("spread_ok"))
         self.execution_facts.update(calendar_ok=calendar_ok,calendar_reason=calendar_reason,
                                     calendar_detail=self.calendar_status)
         if cfg.get("compare_styles") and not self.research_style:
@@ -261,7 +334,8 @@ class BotRuntime:
             tfs=policy_frames(style) if style else (*context_tfs,*setup_tfs,*ENTRY_TFS)
             if cfg.get("scalp_variant"):tfs=(*tfs,"H1")
             self.frames=self.cache.refresh((account_key,symbol,stream,epoch),tfs,now,read,info,calendar=calendar,
-                                           time_offset_ms=base.get("_time_offset_ms"))
+                time_offset_ms=base.get("_time_offset_ms"),
+                allow_unverified_history_gaps=cfg["mode"] in ("OBSERVE","SHADOW"))
             self.last_refresh=now
         frames=self.frames
         valid=any(frames.get(t,{}).get("state")=="READY" for t in setup_tfs) and all(
@@ -272,7 +346,8 @@ class BotRuntime:
             self.analysis_revisions={}
             if self.book:self.book.interrupt()
             self.publish(slot,key,stream,epoch,display_generation,cfg,
-                {"state":"WAIT","reason":"FRAME_UNAVAILABLE","frames":{t:f.get("state") for t,f in frames.items()}},now)
+                {"state":"WAIT","reason":"FRAME_UNAVAILABLE","frames":{t:f.get("state") for t,f in frames.items()},
+                 "frame_reasons":{t:f["reason"] for t,f in frames.items() if f.get("reason")}},now)
             return
         bid,ask=market.finite(getattr(tick,"bid",None)),market.finite(getattr(tick,"ask",None))
         basis={0:"bid",1:"last"}.get(getattr(info,"chart_mode",None))
@@ -301,7 +376,7 @@ class BotRuntime:
             if value is None:return None
             costs=cfg.get("cost_model") or {}
             return value-float(t["volume"])*sum(float(costs.get(k,0)) for k in ("commission_per_lot","fee_per_lot","swap_reserve_per_lot"))
-        self.book.observe(bid,ask,now,pnl,frames=frames,calendar=calendar)
+        self.book.observe(bid,ask,now,pnl,frames=frames,calendar=plan_calendar)
         if (not self.real and not self.research_style and cfg["mode"]=="SHADOW" and self.binding and cfg.get("profile_binding")==self.binding
             and now-self.learning_at>=60000):
             from .learning_scheduler import schedule
@@ -360,6 +435,7 @@ class BotRuntime:
             return result
         daily=daily_status() if style else {}
         output={"state":"WAIT","reason":"WAIT_SETUP_REACTION","frames":{t:f.get("state") for t,f in frames.items()},
+                "research_history_gaps":{t:f["history_gaps"] for t,f in frames.items() if f.get("history_gaps")},
                 "context_matrix":matrix,"setup_matrix":setup_matrix,"mtf_policy":POLICY_ID if auto else "LEGACY_FIXED",
                 "context_votes":votes,"scanner":[{"timeframe":t,"state":"WAITING","reason":"WAIT_SETUP_REACTION"} for t in entry_tfs],
                 "plan":None,"risk":None,"zone":None,"version":cfg["version"],
@@ -424,7 +500,7 @@ class BotRuntime:
                 try:
                     p=build_plan(trial,scope=account_key,slot=slot,now=now,info=info,bid=bid,ask=ask,
                                  target_r=cfg["target_r"] if not auto else None,setup_active=True,
-                                 zone=z if auto else None,frames=frames if auto else None,calendar=calendar,
+                                 zone=z if auto else None,frames=frames if auto else None,calendar=plan_calendar,
                                  risk_profile_binding=self.binding or "",spread_policy_id=self.spread_policy_id)
                     profile=research_risk if "research_profile" in base else market.risk_config(base,symbol)
                     rs={**profile,"risk_mode":cfg["risk_mode"],"risk_value":cfg["risk_value"],"cost_model":cfg["cost_model"],
@@ -455,12 +531,12 @@ class BotRuntime:
                     cached=self.plans.get(c.id)
                     if c.scalp_variant:
                         cached=self.scalp_preview(c,z0,key=(account_key,slot,symbol),cached=cached,now=now,
-                            info=info,bid=bid,ask=ask,frames=frames,calendar=calendar,cfg=cfg)
+                            info=info,bid=bid,ask=ask,frames=frames,calendar=plan_calendar,cfg=cfg)
                         self.plans[c.id]=cached
                     if cached and (cached.expected_entry!=(ask if c.direction=="BUY" else bid) or now>=cached.valid_until_msc):
                         self.plans.pop(c.id,None);cached=None
                     preview=cached or build_plan(c,scope=account_key,slot=slot,now=now,
-                        info=info,bid=bid,ask=ask,setup_active=True,zone=z0,frames=frames,calendar=calendar,
+                        info=info,bid=bid,ask=ask,setup_active=True,zone=z0,frames=frames,calendar=plan_calendar,
                          cost_model_id=stable_id("cost-model",cfg.get("cost_model")),
                          risk_profile_binding=self.binding or "",spread_policy_id=self.spread_policy_id)
                     previews[c.id]=preview
@@ -533,7 +609,7 @@ class BotRuntime:
             if not plan:
                 plan=build_plan(candidate,scope=account_key,slot=slot,now=now,info=info,bid=bid,ask=ask,
                                 target_r=cfg["target_r"] if not auto else None,setup_active=rt.status in ("TRIGGERED","CONFIRMED"),
-                                zone=z if auto else None,frames=frames if auto else None,calendar=calendar,
+                                zone=z if auto else None,frames=frames if auto else None,calendar=plan_calendar,
                                  cost_model_id=stable_id("cost-model",cfg.get("cost_model")),
                                  risk_profile_binding=self.binding or "",spread_policy_id=self.spread_policy_id)
                 if len(self.plans)>100:self.plans.clear()
@@ -591,6 +667,10 @@ class BotRuntime:
                     rt.status=="CONFIRMED" and bool(reaction.get("closed_signal_id")))
                 if target_blocked or not calendar_ok:
                     pass
+                elif native_selected and not native_check(self.native_context,now,candidate.direction,
+                                                          self.armed and self.running)[0]:
+                    output.update(state="WAIT",reason=native_check(self.native_context,now,candidate.direction,
+                                                                  self.armed and self.running)[1])
                 elif not (approved and quote_matches and size and size.reason=="READY" and entry_confirmed and execute):
                     output["reason"]=("VERSION_NOT_ELIGIBLE" if not approved else
                         "ENTRY_CONFIRMATION_REQUIRED" if not entry_confirmed else
@@ -600,15 +680,25 @@ class BotRuntime:
                     def valid():
                         current=self.store.config(*key)
                         command=self.store.command(*key)
-                        from .session_calendar import load_calendar,calendar_gate
+                        from .session_calendar import calendar_status,calendar_gate
                         stamp=int(time.time()*1000)
-                        live_calendar=load_calendar(account_key,symbol,stamp,binding=calendar_binding)
-                        calendar_valid,_,_=calendar_gate(live_calendar,stamp)
+                        live_calendar,detail=calendar_status(account_key,symbol,stamp,binding=calendar_binding)
+                        if native_selected:
+                            template=market.read(slot,"calendar-template",{}) or {}
+                            fresh,_=native_context(template,calendar_binding,account_key,symbol,stamp,
+                                dated=live_calendar,dated_status=native_dated_status(detail,calendar_binding,account_key,symbol))
+                            calendar_valid=bool(fresh and self.native_context and
+                                fresh.evidence_id==self.native_context.evidence_id and
+                                native_check(fresh,stamp,candidate.direction,self.armed and self.running)[0])
+                        else:
+                            calendar_valid,_,_=calendar_gate(live_calendar,stamp)
+                            calendar_valid=bool(calendar_valid and calendar and live_calendar and
+                                                live_calendar.revision==calendar.revision)
                         return (current["revision"]==cfg["revision"] and current["mode"]=="DEMO_AUTO" and
                                 command and command["nonce"]==self.nonce and command["revision"]==cfg["revision"] and
                                 command["action"]=="START" and
                                 self.running and self.armed and calendar_valid and
-                                live_calendar.revision==calendar.revision and rt.status in ("TRIGGERED","CONFIRMED")
+                                rt.status in ("TRIGGERED","CONFIRMED")
                                 and rt.zone.id==candidate.zone_id and int(time.time()*1000)<candidate.expires_at_msc
                                 and strategy_versions.demo_eligible(self.store,*key,cfg)
                                 and (not style or not daily_status()["DEMO"]["block_new_entries"]))
@@ -740,6 +830,9 @@ class BotRuntime:
               "stop_reason":self.stop_reason,"entry_state":entry_state,"active_blockers":blockers,
               "spread_snapshot":self.execution_facts.get("spread_details"),
               "calendar_verification":self.calendar_status if hasattr(self,"calendar_status") else "MISSING",
+                "session_policy":cfg.get("session_policy","STRICT_DATED"),
+                "native_session":self.native_context.public(now) if self.native_context and
+                    self.native_context.session_at(now) else None,
               "execution_id":stable_id("bot-execution",key,stream,epoch,cfg["revision"],self.nonce),
               "session_nonce":self.nonce if not self.real else None,
               "updated_at_msc":now,"real_read_only":self.real}

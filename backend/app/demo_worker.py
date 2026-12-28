@@ -20,6 +20,14 @@ class PreflightQuoteChanged(RuntimeError):
     pass
 
 def utc(t):return datetime.fromtimestamp(float(t),timezone.utc).isoformat().replace("+00:00","Z")
+
+def broker_retcode_name(mt, code):
+    """Preserve the numeric broker result alongside a readable reason."""
+    for name in ("MARKET_CLOSED","TRADE_DISABLED","INVALID_STOPS","NO_MONEY","INVALID_FILL",
+                 "REQUOTE","PRICE_CHANGED","PRICE_OFF","REJECT","DONE","PLACED"):
+        if code is not None and code==getattr(mt,"TRADE_RETCODE_"+name,object()):
+            return "BROKER_"+name
+    return "BROKER_RESULT_UNKNOWN" if code is None else "BROKER_RETCODE_"+str(code)
 def require_demo(mt, cfg, account=None):
     a=account if account is not None else mt.account_info()
     if not a or a.trade_mode!=mt.ACCOUNT_TRADE_MODE_DEMO or int(a.login)!=int(cfg["login"]) or a.server!=cfg["server"]:
@@ -211,9 +219,12 @@ def _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,*,plan=None,s
                 raise RuntimeError("Dynamic risk changed before check")
         check=mt.order_check(req)
         if check is None or check.retcode!=0:
-            intents.transition(uid,"RESERVED","CHECK_REJECTED",{"retcode":getattr(check,"retcode",None)})
-            append_log(slot,{"time":utc(time.time()),"event":"REJECTED_CHECK","retcode":getattr(check,"retcode",None),"intent":uid},key,cfg["symbol"])
-            return "CHECK_REJECTED"
+            code=getattr(check,"retcode",None)
+            reason=broker_retcode_name(mt,code)
+            intents.transition(uid,"RESERVED","CHECK_REJECTED",{"retcode":code,"reason":reason})
+            append_log(slot,{"time":utc(time.time()),"event":"REJECTED_CHECK","retcode":code,
+                             "reason":reason,"intent":uid},key,cfg["symbol"])
+            return reason
         a=require_demo(mt,cfg);latest=mt.symbol_info_tick(cfg["symbol"])
         if not latest:raise RuntimeError("No tick")
         if normalize_tick:latest=normalize_tick(latest)
@@ -272,6 +283,7 @@ def _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,*,plan=None,s
     elapsed=round((time.monotonic()-begin)*1000,1)
     accepted=result is not None and result.retcode==mt.TRADE_RETCODE_DONE and bool(getattr(result,"deal",0))
     ev={"time":utc(time.time()),"bar":intent_bar,"event":"DEMO_FILLED" if accepted else "DEMO_RESULT_RECONCILE","retcode":getattr(result,"retcode",None),"order":getattr(result,"order",None),"deal":getattr(result,"deal",None),"volume":volume,"requested_price":price,"fill_price":getattr(result,"price",None),"latency_ms":elapsed,"side":"BUY" if target==1 else "SELL","sl":sl,"tp":tp,"intent":uid}
+    if not accepted:ev["reason"]=broker_retcode_name(mt,getattr(result,"retcode",None))
     intents.transition(uid,"SENDING","FILLED" if accepted else "UNKNOWN",ev)
     append_log(slot,ev,key,cfg["symbol"])
     if not accepted:raise RuntimeError("Demo request outcome uncertain; reconcile")

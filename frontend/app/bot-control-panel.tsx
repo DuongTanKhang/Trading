@@ -1,5 +1,5 @@
 "use client";
-import {useEffect,useState} from "react";
+import {useEffect,useRef,useState} from "react";
 import type {BotConfig,BotEnvelope,BotSnapshot,RecordPage,TradingStyle,ScalpVariant,ScalpConfirmation} from "./bot-types";
 import {botApi,botPath} from "./bot-client";
 import {EntryWorkspace} from "./entry-workspace";
@@ -13,15 +13,37 @@ import type {Row} from "./learning-types";
 export const BOT_TABS=["Entry Scanner","Bot Control","Compare Styles","Risk","Bot Journal","Learning"] as const;
 export type BotTab=typeof BOT_TABS[number];
 
-export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;tab:BotTab;bot?:BotSnapshot;
+const pendingText:Record<string,string>={RISK_BUDGET_REQUIRED:"Chưa nhập ngân sách mỗi giao dịch",
+ COST_MODEL_REQUIRED:"Thiếu dữ liệu chi phí. Trong Risk, kiểm tra chi phí hoặc chọn giả định chỉ DEMO nếu phù hợp.",
+ RISK_POLICY_REQUIRED:"Chưa xác nhận giới hạn rủi ro trong Risk.",
+ PROFILE_DATA_UNAVAILABLE:"Chưa nhận được hồ sơ hiện tại từ worker MT5.",
+ SHADOW_SAVE_REQUIRED:"Hồ sơ đã sẵn sàng. Nhấn Save / Apply để gắn vào Shadow.",
+ PROFILE_REFRESH_PENDING:"Worker đang cập nhật hồ sơ. Chờ dữ liệu mới.",
+ MISSING_METADATA:"Thiếu thông số mã giao dịch từ MT5.",INVALID_METADATA:"Thông số mã giao dịch không hợp lệ.",
+ UNSUPPORTED_ORDER_MODE:"Mã giao dịch chưa hỗ trợ kiểu lệnh cần thiết.",
+ VERIFIED_PROFILE_BINDING_REQUIRED:"Chờ xác nhận hồ sơ rủi ro và chi phí trong Risk",
+ PROFILE_BINDING_REQUIRED:"Chờ xác nhận hồ sơ rủi ro và chi phí trong Risk",
+ DEMO_GUARDS_NOT_READY:"Chưa đủ điều kiện Demo Auto. Kiểm tra Risk, hồ sơ chi phí và phiên bản trong Learning.",
+ ACCOUNT_NOT_FLAT_OR_RECONCILED:"Tài khoản còn vị thế, lệnh chờ hoặc chưa đối soát xong.",
+ NATIVE_SESSION_UNVERIFIED:"Chưa xác minh được phiên MT5 hiện tại.",
+ BOT_SESSION_CHANGED:"Phiên bot đã thay đổi. Chờ dữ liệu mới rồi thử lại.",
+ ARM_REQUIRED:"Cần Arm Demo trước khi Start.",
+ CONFIG_REVISION_CONFLICT:"Cấu hình đã thay đổi ở nơi khác. Tải lại trước khi lưu."};
+
+export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;tab:BotTab|null;bot?:BotSnapshot;
  real:boolean;focus:(tf:string,time:number)=>void;session:string}){
  const [envelope,setEnvelope]=useState<BotEnvelope|null>(null),[config,setConfig]=useState<BotConfig|null>(null);
  const [message,setMessage]=useState(""),[busy,setBusy]=useState(false),[page,setPage]=useState<RecordPage|null>(null);
+ const [dirty,setDirty]=useState(false);
+ const dirtyRef=useRef(false),loadedRevision=useRef<number|null>(null),loadVersion=useRef(0);
  const [learning,setLearning]=useState<Row|null>(null),[journalKind,setJournalKind]=useState("reviews");
  const path=(p:string)=>botPath(slot,p);
  useEffect(()=>{
-  let active=true;
-  botApi<BotEnvelope>(path("/bot")).then(v=>{if(active){setEnvelope(v);setConfig(v.config);}})
+  let active=true;const version=++loadVersion.current;
+  botApi<BotEnvelope>(path("/bot")).then(v=>{if(active&&version===loadVersion.current){setEnvelope(v);
+   if(!dirtyRef.current){setConfig(v.config);loadedRevision.current=v.config.revision;}
+   else if(loadedRevision.current!==v.config.revision)setMessage(pendingText.CONFIG_REVISION_CONFLICT);
+  }})
    .catch(e=>{if(active)setMessage(e.message);});
   return()=>{active=false;};
  },[slot,session,bot?.config_revision]);
@@ -48,14 +70,25 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
   try{
    const result=await botApi<Row>(path(p),body);
    setMessage("Đã ghi nhận"+(result.state?" · "+String(result.state):""));
-   if(p==="/bot/config"||p==="/styles/rollback"){const v=await botApi<BotEnvelope>(path("/bot"));setEnvelope(v);setConfig(v.config);}
+   if(p==="/bot/config"&&result.config){
+    ++loadVersion.current;const saved={...(result.config as BotConfig),revision:Number(result.revision)};
+    dirtyRef.current=false;setDirty(false);loadedRevision.current=saved.revision;setConfig(saved);
+    setEnvelope(v=>v?{...v,config:saved}:v);
+    const pending=Array.isArray(result.shadow_pending)?result.shadow_pending as string[]:[];
+    setMessage(pending.length?"Đã lưu SHADOW · "+pending.map(x=>pendingText[x]||x).join(" · "):"Đã lưu cấu hình · "+saved.mode);
+   } else if(p==="/styles/rollback"){const v=await botApi<BotEnvelope>(path("/bot"));setEnvelope(v);setConfig(v.config);
+    dirtyRef.current=false;setDirty(false);loadedRevision.current=v.config.revision;}
    if(p.startsWith("/learning")||p.startsWith("/styles"))setLearning(await botApi<Row>(path("/learning")));
-  }catch(e){setMessage((e as Error).message);}finally{setBusy(false);}
+  }catch(e){const msg=(e as Error).message;setMessage(pendingText[msg]||msg);}finally{setBusy(false);}
  }
  function save(){
   if(!config)return;
   let confirmation="";
-  if(config.demo_direct){
+  if(config.session_policy==="DEMO_NATIVE_SESSION_V1"){
+   const expected=config.demo_direct?"DIRECT DEMO + NATIVE DEMO":"NATIVE DEMO";
+   confirmation=window.prompt("Phiên MT5 tuần chưa xác minh ngày nghỉ. Nhập "+expected+" để chọn chính sách Demo thử nghiệm.")||"";
+   if(confirmation!==expected)return;
+  } else if(config.demo_direct){
    confirmation=window.prompt("DEMO trực tiếp bỏ kiểm tra Learning và có thể đặt lệnh sau Arm/Start. Nhập DIRECT DEMO để xác nhận.")||"";
    if(confirmation!=="DIRECT DEMO")return;
   }
@@ -70,19 +103,25 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
   if(action==="START"&&!window.confirm("Bắt đầu bot trên tài khoản DEMO đã xác minh?"))return;
   void run("/bot/control",{action,nonce:bot.session_nonce,revision:bot.config_revision,confirmation});
  }
- const edit=(v:BotConfig)=>setConfig(v);
+ const edit=(v:BotConfig)=>{dirtyRef.current=true;setDirty(true);setConfig(v);};
+ async function discard(){
+  setBusy(true);
+  try{const v=await botApi<BotEnvelope>(path("/bot"));++loadVersion.current;setEnvelope(v);setConfig(v.config);
+   dirtyRef.current=false;setDirty(false);loadedRevision.current=v.config.revision;setMessage("Đã tải lại cấu hình đã lưu");}
+  catch(e){setMessage((e as Error).message);}finally{setBusy(false);}
+ }
  function chooseStyle(style:TradingStyle|"LEGACY"){
   if(!config)return;
   if(style==="LEGACY"){
    edit({...config,active_style:null,style_version:null,management_policy_version:null,compare_styles:false,
     scalp_variant:null,scalp_confirmation:null,scalp_policy_version:null,daily_target_mode:"OFF",daily_target_value:null,
-    version:"mtf-entry-2.0",policy:"DYNAMIC_RISK_V1",mode:"OBSERVE",demo_direct:false,
+    version:"mtf-entry-2.0",policy:"DYNAMIC_RISK_V1",mode:"OBSERVE",demo_direct:false,session_policy:"STRICT_DATED",
     context_timeframes:["H4","H1"],setup_timeframe:"H1",entry_timeframes:["M1","M3","M5"]});return;
   }
   const p=envelope?.style_policies?.[style];if(!p)return;
   edit({...config,active_style:style,style_version:p.version,management_policy_version:"position-management-1.0",
    scalp_variant:null,scalp_confirmation:null,scalp_policy_version:null,
-   version:"multi-style-3.0",policy:"DYNAMIC_RISK_V1",mode:"OBSERVE",demo_direct:false,
+   version:"multi-style-3.0",policy:"DYNAMIC_RISK_V1",mode:"OBSERVE",demo_direct:false,session_policy:"STRICT_DATED",
    context_timeframes:p.context_tfs,setup_timeframe:p.setup_tfs[0],entry_timeframes:p.entry_tfs});
  }
  function chooseScalp(value:string){
@@ -111,6 +150,13 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
    </select></label>
     {config.active_style&&<small>Policy {config.style_version} · {config.management_policy_version}
      {" · "}{bot?.calendar_state||"Chờ lịch phiên"}</small>}
+    <label>Chính sách phiên <select value={config.session_policy||"STRICT_DATED"}
+     onChange={e=>edit({...config,session_policy:e.target.value as BotConfig["session_policy"],mode:"OBSERVE",demo_direct:false})}>
+     <option value="STRICT_DATED">Lịch theo ngày đã xác minh</option>
+     {!real&&["SCALPING","INTRADAY"].includes(config.active_style||"")&&
+      <option value="DEMO_NATIVE_SESSION_V1">MT5 Native · Demo thử nghiệm</option>}
+    </select></label>
+    {config.session_policy==="DEMO_NATIVE_SESSION_V1"&&<small>Chỉ Demo, trong phiên tuần hiện tại. Chưa xác minh ngày nghỉ. Cần Save, Arm và Start riêng.</small>}
     {config.active_style==="SCALPING"&&<>
      <label>Scalp variant <select value={config.scalp_variant||"LEGACY"} onChange={e=>chooseScalp(e.target.value)}>
       <option value="LEGACY">Scalping V3 hiện tại</option><option value="TREND_SCALP">Trend Scalp</option>
@@ -147,6 +193,15 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
     <label>Mode <select value={config.mode} onChange={e=>edit({...config,mode:e.target.value as BotConfig["mode"],
       demo_direct:e.target.value==="DEMO_AUTO"&&!!config.demo_direct})}>
      {["OBSERVE","SHADOW","PAUSED",...(!real?["DEMO_AUTO"]:[])].map(m=><option key={m}>{m}</option>)}</select></label>
+    {(config.mode==="SHADOW"||config.mode==="DEMO_AUTO")&&<>
+     <label>Đơn vị ngân sách <select value={config.risk_mode} onChange={e=>edit({...config,
+      risk_mode:e.target.value as BotConfig["risk_mode"],risk_value:null})}>
+      <option value="MONEY">{envelope?.currency||"Tiền tài khoản"}</option><option value="EQUITY_PERCENT">% Equity</option></select></label>
+     <label>Ngân sách mỗi giao dịch <input inputMode="decimal" value={config.risk_value??""} placeholder="Nhập ngân sách"
+      onChange={e=>edit({...config,risk_value:e.target.value||null})}/></label>
+     <small>Trong Risk, xác nhận giới hạn và chi phí của mã đang chọn. Sau đó Save / Apply để gắn hồ sơ.</small>
+    </>}
+    <small>Đã lưu · {envelope?.config.mode||"OBSERVE"}{dirty?" · Có thay đổi chưa lưu":""}</small>
     {!real&&!config.scalp_variant&&config.mode==="DEMO_AUTO"&&config.policy==="DYNAMIC_RISK_V1"&&
      (config.version==="mtf-entry-2.0"||!!config.active_style&&config.version==="multi-style-3.0")&&
      <label><input type="checkbox" checked={!!config.demo_direct} onChange={e=>edit({...config,demo_direct:e.target.checked})}/>
@@ -156,10 +211,19 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
     {!config.active_style&&<details><summary>Cài đặt nâng cao</summary><label>Phiên bản nghiên cứu
      <input value={config.version} onChange={e=>edit({...config,version:e.target.value})}/></label>
      <small>Thay đổi cần lưu và nghiệm thu lại. Chính sách V2 dùng các khung tự động.</small></details>}
-    {saveButton}</>}
+    {saveButton}{dirty&&<button disabled={busy} onClick={()=>void discard()}>Hủy thay đổi chưa lưu</button>}</>}
+   {!real&&<div className="qt-bot-box" role="status">
+    <strong>Điều khiển giao dịch · {bot?.mode||"Chờ worker"}</strong>
+    {bot?.mode==="SHADOW"?<small>Shadow tự phân tích và mô phỏng khi đủ hồ sơ Risk. Arm Demo và Start chỉ dùng cho DEMO_AUTO.</small>:
+     bot?.mode!=="DEMO_AUTO"?<small>Arm Demo và Start chỉ dùng khi đã chọn DEMO_AUTO và Save / Apply. Chế độ hiện tại không gửi lệnh.</small>:
+     <small>{bot.running?"Bot đã chạy.":bot.armed?"Đã Arm Demo. Có thể nhấn Start.":"Nhấn Arm Demo trước, sau đó Start. Bot chỉ vào lệnh khi đủ điều kiện."}</small>}
+    {dirty&&<small>Có thay đổi chưa lưu. Nhấn Save / Apply để áp dụng.</small>}
+    {bot?.mode==="SHADOW"&&(bot.shadow_pending||[bot.reason]).map(code=>pendingText[code]&&
+     <small key={code}>{pendingText[code]}</small>)}
+   </div>}
    {!real&&<div className="qt-actions">
     <button disabled={busy||!bot?.session_nonce||bot.mode!=="DEMO_AUTO"||bot.armed} onClick={()=>control("ARM")}>Arm Demo</button>
-    <button disabled={busy||!bot?.armed||bot.running} onClick={()=>control("START")}>Start</button>
+    <button disabled={busy||!bot?.session_nonce||bot.mode!=="DEMO_AUTO"||!bot.armed||bot.running} onClick={()=>control("START")}>Start</button>
     <button disabled={busy||!bot?.session_nonce} onClick={()=>control("PAUSE")}>Pause</button>
     <button disabled={busy||!bot?.session_nonce} onClick={()=>control("KILL")}>Kill switch</button>
    </div>}

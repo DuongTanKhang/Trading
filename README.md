@@ -135,3 +135,5 @@ See [Automatic Broker Calendar V3.3](docs/AUTOMATIC_BROKER_CALENDAR_V3_3.md) for
 calendar synchronization, indicator setup and source-access limitations.
 Xem [Broker Calendar Resilience V3.4](docs/BROKER_CALENDAR_RESILIENCE_V3_4.md)
 để nhập nguồn HTML, kiểm tra lịch nghiên cứu và quá trình làm nóng spread.
+Xem [Native MT5 Demo Session V3.5](docs/NATIVE_MT5_DEMO_SESSION_V3_5.md)
+để dùng phiên tuần MT5 cho nghiên cứu và chính sách Demo thử nghiệm.

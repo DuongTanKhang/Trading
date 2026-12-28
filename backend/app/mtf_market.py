@@ -39,9 +39,10 @@ class MarketCache:
         if scope != self.scope:
             self.scope, self.frames = scope, {}
 
-    def refresh(self, scope, frames, now, read, info, calendar=..., time_offset_ms=None):
+    def refresh(self, scope, frames, now, read, info, calendar=..., time_offset_ms=None,
+                allow_unverified_history_gaps=False):
         """read(tf, start, count) runs only on the session owner. D1 is not executable."""
-        self.reset((scope,time_offset_ms))
+        self.reset((scope,time_offset_ms,allow_unverified_history_gaps))
         result = {}
         def adjacent(a,b,seconds):
             end=a+seconds*1000
@@ -60,31 +61,41 @@ class MarketCache:
                 if bad or len(rows) != 2 or rows[-1]["time"] > now:
                     raise ValueError("FRAME_UNAVAILABLE")
                 opening = rows[-1]["time"]
-                if not adjacent(rows[0]["time"],opening,seconds) or not opening <= now < opening+seconds*1000:
+                def usable_pair(a,b):
+                    return adjacent(a,b,seconds) or (allow_unverified_history_gaps and b>=a+seconds*1000)
+                if not usable_pair(rows[0]["time"],opening) or not opening <= now < opening+seconds*1000:
                     raise ValueError("FRAME_GAP_OR_CLOCK")
                 cached = self.frames.get(tf)
                 if not cached or cached["opening"] != opening:
                     raw = read(tf, 1, 300)
                     valid, bad = market.available_rates(raw)
-                    if bad or len(valid) < 60 or not adjacent(valid[-1]["time"],opening,seconds):
+                    if bad or len(valid) < 60 or not usable_pair(valid[-1]["time"],opening):
                         raise ValueError("CLOSED_HISTORY_GAP")
                     # Historical session breaks remain visible in source timestamps. Require
                     # a continuous recent window covering every supported entry lookback.
                     recent=valid[-10:]
-                    if any(not adjacent(a["time"],b["time"],seconds) for a,b in zip(recent,recent[1:])):
+                    if any(not usable_pair(a["time"],b["time"]) for a,b in zip(recent,recent[1:])):
                         raise ValueError("CLOSED_HISTORY_GAP")
+                    gaps=0
+                    if allow_unverified_history_gaps:
+                        gaps=sum(not adjacent(a["time"],b["time"],seconds) for a,b in zip(valid,valid[1:]))
+                        gaps+=int(not adjacent(valid[-1]["time"],opening,seconds))
                     candles = bars_from_rates(raw, info)
                     known = tuple(KnownBar(tf, b["time"], b["time"]+seconds*1000, now, c,
                                   b["time"]+time_offset_ms if time_offset_ms is not None else None,
                                   source_session=source_session(calendar,b["time"]) if calendar is not ... else None,
-                                  verification_status="NATIVE_INTERVAL_VERIFIED" if time_offset_ms is not None else "UNVERIFIED")
+                                  verification_status="OBSERVED_WITH_GAPS" if gaps else
+                                  "NATIVE_INTERVAL_VERIFIED" if time_offset_ms is not None else "UNVERIFIED")
                                   for b,c in zip(valid,candles))
-                    cached = {"opening": opening, "bars": known, "revision": now}
+                    cached = {"opening": opening, "bars": known, "revision": now,"history_gaps":gaps}
                     self.frames[tf] = cached
                 result[tf] = {**cached, "forming": rows[-1], "state": "READY"}
-            except Exception:
+            except Exception as exc:
                 self.frames.pop(tf, None)
-                result[tf] = {"state": "UNAVAILABLE", "bars": ()}
+                code=str(exc) if isinstance(exc,ValueError) else "FRAME_READ_FAILED"
+                if code not in ("FRAME_UNAVAILABLE","FRAME_GAP_OR_CLOCK","CLOSED_HISTORY_GAP"):
+                    code="FRAME_READ_FAILED"
+                result[tf] = {"state": "UNAVAILABLE", "reason":code, "bars": ()}
         return result
 
     def calendar_frame(self, tf, now, read, info, calendar,time_offset_ms=None):
