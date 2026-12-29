@@ -1,15 +1,55 @@
 """Adapter from causal research hypotheses to the existing plan/risk pipeline."""
 from dataclasses import asdict,replace
 from types import SimpleNamespace
-from .method_entries import VERSION,VARIANTS,MethodSetup,discover_setups,hybrid_setups,confirm_method,wave_counts
+from .method_entries import VERSION,VARIANTS,MethodSetup,MethodConfirmation,discover_setups,hybrid_setups,confirm_method,wave_counts
 from .analysis_trace import stable_id
 from .strategy_zones import SignalZone
 from .entry_engine import EntryCandidate
 from .quad_market import TIMEFRAMES
 
 
-def confirmed_choice(setup,etf,frame,now,bid,ask,symbol,style,style_version,context_tf,matrix):
+def causal_confirmation(store,key,setup,etf,frame,now,bid,ask):
+    uid=stable_id("confirmed-method-v2",key,setup.id,etf,VERSION)
+    end_id=stable_id("confirmed-method-end",uid)
+    saved=store.get(*key,"method-confirmation",uid) if store else None
+    if saved:
+        confirm=MethodConfirmation(**saved["confirmation"])
+        terminal=store.get(*key,"method-confirmation-end",end_id)
+        if terminal:return replace(confirm,state="WAIT",reason=terminal["reason"])
+        bars=frame.get("bars",())
+        interval=TIMEFRAMES[etf]*1000
+        following=[b for b in bars if b.opened_at_msc>=confirm.entry_bar_msc and b.closed_at_msc<=now
+                   and b.available_at_msc<=now]
+        reason=None
+        if now>=confirm.expires_at_msc:reason="ENTRY_EXPIRED_OR_GAP"
+        elif not following or following[0].opened_at_msc!=confirm.entry_bar_msc or any(
+                b.opened_at_msc-a.opened_at_msc!=interval for a,b in zip(following,following[1:])):
+            reason="ENTRY_EXPIRED_OR_GAP"
+        else:
+            d=1 if setup.direction=="BUY" else -1
+            close_side=bid if d==1 else ask
+            if (close_side-setup.invalidation)*d<=0 or any(
+                (b.candle.low-setup.invalidation if d==1 else setup.invalidation-b.candle.high)<=0
+                for b in following[1:]):
+                reason="STRUCTURAL_INVALIDATED"
+        if reason:
+            store.append(*key,"method-confirmation-end",end_id,{"reason":reason,"at":now})
+            return replace(confirm,state="WAIT",reason=reason)
+        return confirm
     confirm=confirm_method(setup,etf,frame.get("bars",()),now)
+    if confirm.state=="ANALYSIS_READY" and store:
+        # First observation is the earliest time the worker can attest to.
+        confirm=replace(confirm,known_at_msc=max(now,confirm.known_at_msc),
+                        entry_bar_msc=frame["bars"][-1].opened_at_msc)
+        if confirm.known_at_msc>=confirm.expires_at_msc:
+            return replace(confirm,state="WAIT",reason="ENTRY_EXPIRED_OR_GAP")
+        store.append(*key,"method-confirmation",uid,{"confirmation":asdict(confirm)})
+        confirm=MethodConfirmation(**store.get(*key,"method-confirmation",uid)["confirmation"])
+    return confirm
+
+
+def confirmed_choice(setup,etf,frame,now,bid,ask,symbol,style,style_version,context_tf,matrix,*,store=None,key=None):
+    confirm=causal_confirmation(store,key,setup,etf,frame,now,bid,ask) if store else confirm_method(setup,etf,frame.get("bars",()),now)
     if confirm.state!="ANALYSIS_READY":return None,confirm
     d=1 if setup.direction=="BUY" else -1
     entry=ask if d==1 else bid
@@ -35,7 +75,7 @@ def confirmed_choice(setup,etf,frame,now,bid,ask,symbol,style,style_version,cont
         "source_evidence_ids":list(confirm.evidence_ids),"checks":list(confirm.checks)}
     candidate=EntryCandidate(cid,sid,sid,setup.method,VERSION+":"+setup.variant,VERSION,symbol,setup.direction,
         context_tf or next(iter(matrix),setup.timeframe),setup.timeframe,etf,confirm.known_at_msc,
-        frame["bars"][-1].opened_at_msc,confirm.expires_at_msc,entry,setup.invalidation,
+        confirm.entry_bar_msc or frame["bars"][-1].opened_at_msc,confirm.expires_at_msc,entry,setup.invalidation,
         setup.invalidation,None,confirm.evidence_ids,confirm.checks,sid,cid,"CANDIDATE",
         style,style_version,"",cid,VERSION,evidence)
     reaction={"status":"CONFIRMED","triggered_at_msc":setup.known_at_msc,"id":sid,"closed_signal_id":cid}
@@ -106,12 +146,9 @@ def research_choices(*,store,key,variant,style,style_version,setup_tfs,entry_tfs
             if opposed:
                 record("CONTEXT_REJECTED","CONTEXT_MISMATCH",tf=tf,setup=sid,known=setup.known_at_msc)
                 continue
-            zone=SignalZone(sid,slot,variant,setup.direction,setup.low,setup.high,
-                bars[-1].candle.time,setup.known_at_msc,tuple(setup.evidence_ids),8,
-                setup.invalidation, None, VERSION,VERSION,{},setup.context)
             for etf in entry_tfs:
                 choice,confirm=confirmed_choice(setup,etf,frames.get(etf,{}),now,bid,ask,key[2],
-                                                 style,style_version,context_tf,matrix)
+                                                 style,style_version,context_tf,matrix,store=store,key=key)
                 if confirm.state!="ANALYSIS_READY":
                     record("ENTRY_WAIT",confirm.reason,tf=etf,setup=sid,known=setup.known_at_msc)
                     rows.append({"timeframe":etf,"state":"WAITING","reason":confirm.reason,"conditions":[],"candidate":None})

@@ -107,6 +107,13 @@ class RealMarketReader:
         self.verify_session()
         return sdk(self._mt,"RESEARCH_MARGIN_CALC",self._mt.order_calc_margin,*args)
 
+    def shadow_ticks(self,symbol,start,end,offset):
+        from .shadow_recovery import read_mt5_ticks
+        self.verify_session()
+        rows=read_mt5_ticks(self._mt,symbol,start,end,offset)
+        self.verify_session()
+        return rows
+
     def read_deals(self):
         from datetime import datetime, timedelta, timezone
         self.verify_session()
@@ -395,6 +402,8 @@ def run(slot,profile,store,request_id=None,mt=None,params=None):
                         info=info,tick=tick,account=research_account(account),
                         ledger={"day_start_equity":research_equity,"peak":research_peak},
                         base={**research_limits(symbol),"params":params,"research_profile":research_profile,
+                              "_shadow_history":lambda start,end: reader.shadow_ticks(symbol,start,end,
+                                  bot_time.get("time_offset_ms") if bot_time.get("mapping_verified") else None),
                               "_calendar_time_proof":bot_time,"_calendar_server":profile["server"],
                               "research_risk":research_risk,"_time_offset_ms":bot_time.get("time_offset_ms")
                               if bot_time.get("mapping_verified") else None},live=bot_live,

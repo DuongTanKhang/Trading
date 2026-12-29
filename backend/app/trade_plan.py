@@ -107,7 +107,7 @@ def build_plan(c, *, scope, slot, now, info, bid, ask, target_r=None, setup_acti
                           max_hold_seconds=p.max_hold_seconds,session_cutoff_msc=cutoff,
                           setup_invalidation=zone.invalidation_level if zone else c.structural_invalidation,
                           cost_model_id=cost_model_id)
-        if c.scalp_variant:
+        if c.scalp_variant or c.entry_confirmation_id or c.entry_evidence:
             style_fields.update(scalp_variant=c.scalp_variant,entry_confirmation_id=c.entry_confirmation_id,
                                 confirmation_policy_version=c.confirmation_policy_version,
                                 original_entry=c.reference_price,entry_evidence=c.entry_evidence)

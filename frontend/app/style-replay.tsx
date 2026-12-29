@@ -1,7 +1,7 @@
 import {useEffect,useState} from "react";
 import {botApi} from "./bot-client";
 
-type ReplayRow={method:string;style:string;entry_variant?:string;metrics:{count:number;net_expectancy_r?:number;drawdown_r?:number};
+type ReplayRow={method:string;style:string;entry_variant?:string;data_quality?:string;metrics:{count:number;net_expectancy_r?:number;drawdown_r?:number};
  skip_reasons:Record<string,number>;open_at_end:boolean};
 type ReplaySummary={id:string;symbol:string;created_at_msc:number};
 export function StyleReplay(){
@@ -38,7 +38,7 @@ export function StyleReplay(){
   </select></label>}
   {message&&<small role="status">{message}</small>}
   {rows.map(r=><div key={r.method+":"+r.style+":"+r.entry_variant}><strong>{r.method} · {r.style} · {r.entry_variant||"BASELINE"}</strong>
-   <small>{r.metrics.count} lệnh · Expectancy R {r.metrics.net_expectancy_r??"—"} · DD R {r.metrics.drawdown_r??"—"}</small>
+   <small>{r.metrics.count} lệnh · Expectancy R {r.metrics.net_expectancy_r??"—"} · DD R {r.metrics.drawdown_r??"—"} · {r.data_quality||"UNKNOWN"}</small>
    {r.open_at_end&&<small>Còn vị thế mô phỏng ở cuối dữ liệu.</small>}
    <small>{Object.entries(r.skip_reasons).map(([k,v])=>k+" "+v).join(" · ")}</small>
   </div>)}

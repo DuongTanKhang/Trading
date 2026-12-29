@@ -98,6 +98,23 @@ class BotStore:
             except FileExistsError:pass
         finally:temp.unlink(missing_ok=True)
 
+    def backup_before_shadow_v361(self):
+        """Consistent one-time backup before adding V3.6.1 cohort records."""
+        if not self.path.exists() or not self.path.stat().st_size:return
+        dest=self.path.with_name(self.path.name+".pre-shadow-v361.bak")
+        if dest.exists():return
+        from contextlib import closing
+        import os
+        temp=dest.with_name(dest.name+"."+uuid.uuid4().hex+".tmp")
+        try:
+            with closing(sqlite3.connect(self.path,timeout=10)) as source, closing(sqlite3.connect(temp)) as backup:
+                source.backup(backup)
+                if backup.execute("PRAGMA integrity_check").fetchone()[0]!="ok":
+                    raise RuntimeError("BOT_BACKUP_INVALID")
+            try:os.link(temp,dest)
+            except FileExistsError:pass
+        finally:temp.unlink(missing_ok=True)
+
     def reserve_management(self, scope, slot, symbol, uid, payload):
         with self.db() as c:
             cur=c.execute("INSERT OR IGNORE INTO records(id,scope,slot,symbol,kind,created,payload) VALUES(?,?,?,?,?,?,?)",
@@ -106,8 +123,11 @@ class BotStore:
 
     @staticmethod
     def _append(c,scope,slot,symbol,kind,uid,payload):
-        c.execute("INSERT OR IGNORE INTO records(id,scope,slot,symbol,kind,created,payload) VALUES(?,?,?,?,?,?,?)",
+        result=c.execute("INSERT OR IGNORE INTO records(id,scope,slot,symbol,kind,created,payload) VALUES(?,?,?,?,?,?,?)",
                   (uid,scope,slot,symbol,kind,int(time.time()*1000),encode(payload)))
+        if result.rowcount:
+            from .shadow_metrics import increment
+            increment("db_writes")
 
     def append(self,scope,slot,symbol,kind,uid,payload):
         with self.db() as c:self._append(c,scope,slot,symbol,kind,uid,payload)

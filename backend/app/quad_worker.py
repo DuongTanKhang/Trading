@@ -631,11 +631,14 @@ def run(slot, base, armed):
                     result=json.loads(row["result"]) if row["result"] else {}
                     return {"intent_id":row["id"],"status":row["status"],
                             "retcode":result.get("retcode"),"event":result.get("event")}
+                from .shadow_recovery import read_mt5_ticks
                 bot.step(slot=slot,account_key=account_key,symbol=symbol,stream=stream,epoch=epoch,
                     display_generation=generation,read=lambda frame,start,count: mapped_rates(
                         mt.copy_rates_from_pos(symbol,getattr(mt,"TIMEFRAME_"+frame),start,count),offset),
                     info=info,tick=tick,account=account,ledger=ledger,
                     base={**base,"research_profile":research_profile,"research_risk":dynamic_cfg,
+                          "_shadow_history":lambda start,end: read_mt5_ticks(
+                              mt,symbol,start,end,bot_time.get("time_offset_ms") if bot_time.get("mapping_verified") else None),
                           "_calendar_time_proof":bot_time,
                           "_native_permission":native_permission,
                           "_daily_evidence":daily_evidence,

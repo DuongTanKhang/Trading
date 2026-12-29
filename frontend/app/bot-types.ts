@@ -39,6 +39,10 @@ export type BotSnapshot={slot:string;symbol:string;stream_id:string;stream_epoch
   count:number;trading_day:string|null;block_new_entries:boolean;opening_equity?:string|null;cost_basis?:string|null;reason?:string}>;
  config_revision:number;mode:BotMode;policy:BotConfig["policy"];state:string;reason:string;armed:boolean;running:boolean;
  shadow_pending?:string[];
+ shadow_nonce?:string|null;shadow_control?:string|null;shadow_ledger_ref?:string|null;
+ shadow_runtime_version?:string;shadow_unresolved_positions?:number;shadow_last_verified_tick_msc?:number|null;
+ shadow_cycle_metrics?:{samples:number;p50_ms:number;p95_ms:number;database_bytes:number;counts:Record<string,number>;
+  includes_comparisons:boolean}|null;
  session_nonce:string|null;updated_at_msc:number;real_read_only:boolean;setup_timeframe:string;context_timeframes:string[];
  frames?:Record<string,string>;frame_reasons?:Record<string,string>;research_history_gaps?:Record<string,number>;
  context_votes?:number[];scanner?:ScanRow[];plan?:Plan|null;

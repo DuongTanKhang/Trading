@@ -200,7 +200,9 @@ class ScalpTests(unittest.TestCase):
         r=evaluate(BotStore(self.root/"bots.sqlite"),key,{**c,"daily_target_mode":"OFF"},cal,210000,"DEMO",
                    {"complete":True,"net":"8","count":2})
         self.assertEqual(r["state"],"TARGET_REACHED")
-        self.assertFalse(evaluate(self.store,key,c,cal,210000,"SHADOW",{"complete":True,"net":"0"})["block_new_entries"])
+        shadow_cfg={**c,"_shadow_ledger":"ledger-A"}
+        self.assertFalse(evaluate(self.store,key,shadow_cfg,cal,210000,"SHADOW",
+                                  {"complete":True,"net":"0"})["block_new_entries"])
         self.assertFalse(evaluate(self.store,key,{**c,"active_style":"SWING"},cal,210000,"DEMO",
                                   {"complete":True,"net":"0"})["block_new_entries"])
 

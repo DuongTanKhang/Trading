@@ -15,6 +15,7 @@ LABELS={
     "DRAWDOWN_LIMIT":"Giới hạn sụt giảm vốn", "DAILY_LOSS_LIMIT":"Giới hạn lỗ ngày",
     "FREE_MARGIN_LIMIT":"Mức margin tự do tối thiểu",
     "NATIVE_SESSION_UNVERIFIED":"Phiên tuần MT5",
+    "SHADOW_SESSION_UNVERIFIED":"Phiên mô phỏng",
     "WAIT_SPREAD_WARMUP":"Dữ liệu spread trong phiên MT5",
 }
 
@@ -22,7 +23,7 @@ GROUPS={
     **dict.fromkeys(("DEMO_ACCOUNT_REQUIRED","BOT_MODE_NOT_DEMO_AUTO","NOT_ARMED","NOT_RUNNING"),"CONTROL"),
     **dict.fromkeys(("FEED_UNVERIFIED","QUOTE_FRESHNESS"),"FEED"),
     "CALENDAR_UNVERIFIED":"CALENDAR",
-    "NATIVE_SESSION_UNVERIFIED":"CALENDAR", "WAIT_SPREAD_WARMUP":"SPREAD",
+    "NATIVE_SESSION_UNVERIFIED":"CALENDAR", "SHADOW_SESSION_UNVERIFIED":"CALENDAR", "WAIT_SPREAD_WARMUP":"SPREAD",
     **dict.fromkeys(("ENTRY_CONFIRMATION_REQUIRED","SETUP_INVALIDATED","VERSION_NOT_ELIGIBLE"),"SIGNAL"),
     "PLAN_NOT_READY":"PLAN", "SPREAD_LIMIT":"SPREAD", "COST_MODEL":"COST",
     "RISK_NOT_READY":"LOT", "STOP_FREEZE_AND_MARGIN":"MARGIN", "DAILY_TARGET":"KPI",
@@ -61,9 +62,14 @@ def execution_diagnostics(*, facts, cfg, data, armed, running, real):
     add("FEED_UNVERIFIED",facts.get("feed_verified"))
     add("VERSION_NOT_ELIGIBLE",facts.get("version_eligible"),applicable=not shadow and not observe)
     add("PROFILE_BINDING_REQUIRED",facts.get("profile_bound"))
+    if shadow:
+        add("SHADOW_CONTROL_PAUSED",facts.get("shadow_control_running",True))
+        add("SHADOW_RECOVERY_PENDING",facts.get("shadow_ledger_ready",True))
     native=cfg.get("session_policy")=="DEMO_NATIVE_SESSION_V1" and not real
-    add("NATIVE_SESSION_UNVERIFIED" if native else "CALENDAR_UNVERIFIED",
-        facts.get("simulation_calendar_ok") if shadow else facts.get("calendar_ok"),reason=facts.get("calendar_reason"),
+    add("SHADOW_SESSION_UNVERIFIED" if shadow else "NATIVE_SESSION_UNVERIFIED" if native else "CALENDAR_UNVERIFIED",
+        facts.get("simulation_calendar_ok") if shadow else facts.get("calendar_ok"),
+        reason=facts.get("simulation_calendar_source") if shadow else facts.get("calendar_reason"),
+        source=facts.get("simulation_calendar_source") if shadow else None,
         calendar_detail=facts.get("calendar_detail"))
     add("ENTRY_CONFIRMATION_REQUIRED",data.get("entry_confirmed"))
     add("SETUP_INVALIDATED",data.get("setup_active"))

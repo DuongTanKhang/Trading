@@ -43,24 +43,42 @@ def virtual_account(store,key,starting,account,book,bid,ask,profit,now):
     revision=latest[0]["id"] if latest else None
     cache=getattr(book,"virtual_cache",{})
     if cache.get("revision")!=revision or not cache:
-        rows=[r for r in all_rows(store,*key,"closed") if r.get("virtual_ledger")==book.virtual_ledger]
+        raw=[r for r in all_rows(store,*key,"closed") if r.get("virtual_ledger")==book.virtual_ledger]
+        complete={r.get("journey_id") for r in raw if r.get("data_quality")=="COMPLETE" and r.get("net_pnl") is not None}
+        rows=[r for r in raw if r.get("data_quality")=="COMPLETE" or r.get("journey_id") not in complete]
         if any(r.get("data_quality")!="COMPLETE" or r.get("net_pnl") is None for r in rows):
-            raise ValueError("VIRTUAL_LEDGER_INCOMPLETE")
+            raise ValueError("SHADOW_RECOVERY_PENDING")
         rows.sort(key=lambda r:r["closed_at"])
         cache["rows"]=rows;cache["revision"]=revision
         book.virtual_cache=cache
     rows=cache["rows"]
+    if any(t.get("position_state") in ("SUSPENDED_NO_FEED","UNRESOLVED_PATH") for t in book.open.values()):
+        raise ValueError("SHADOW_RECOVERY_PENDING")
     day=now//86400000
+    day_start=day*86400000
     balance=peak=start=initial
+    crossing=False
     for r in rows:
         balance+=D(r["net_pnl"]);peak=max(peak,balance)
         if r["closed_at"]//86400000<day:start=balance
+        elif r.get("opened",day_start)<day_start:crossing=True
     marked=balance
+    reserved=D(0)
     for trade in book.open.values():
         price=bid if trade["direction"]=="BUY" else ask
         value=profit(trade,price)
         if value is None:raise ValueError("VIRTUAL_MARK_UNAVAILABLE")
         marked+=D(value)
+        reserved+=D(trade["risk"]["estimated_margin"])
+        if trade["opened"]<day_start:crossing=True
+    baseline_id=stable_id("shadow-day-equity",book.virtual_ledger,day_start)
+    baseline=store.get(*key,"shadow-day-equity",baseline_id)
+    if not baseline and crossing:
+        raise ValueError("SHADOW_DAY_EQUITY_UNVERIFIED")
+    if not baseline:
+        store.append(*key,"shadow-day-equity",baseline_id,{"equity":str(start),"basis":"UTC_DAY_EXPLICIT",
+                     "virtual_ledger":book.virtual_ledger})
+    else:start=D(baseline["equity"])
     old=cache.get("peak")
     if old is None:
         saved=[r for r in all_rows(store,*key,"virtual-peak") if r.get("virtual_ledger")==book.virtual_ledger]
@@ -72,7 +90,7 @@ def virtual_account(store,key,starting,account,book,bid,ask,profit,now):
         store.append(*key,"virtual-peak",uid,{"virtual_ledger":book.virtual_ledger,"peak":str(peak)})
     cache["peak"]=peak
     if marked<=0:marked=D(0)
-    return (SimpleNamespace(equity=float(marked),margin_free=float(marked),currency=getattr(account,"currency",None)),
+    return (SimpleNamespace(equity=float(marked),margin_free=float(max(D(0),marked-reserved)),currency=getattr(account,"currency",None)),
             {"day_start_equity":float(start),"peak":float(peak),"virtual":True,
              "initial_equity":float(initial),"realized_pnl":float(balance-initial),
-             "floating_pnl":float(marked-balance)})
+             "floating_pnl":float(marked-balance),"reserved_margin":str(reserved),"day_basis":"UTC_DAY_EXPLICIT"})

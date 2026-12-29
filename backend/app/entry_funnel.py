@@ -2,7 +2,7 @@
 from collections import Counter
 from .analysis_trace import stable_id
 
-VERSION="entry-funnel-1.0"
+VERSION="entry-funnel-1.1"
 REASONS_VI={
     "WAIT_ZONE_REACTION":"Giá chưa có phản ứng hợp lệ tại vùng.",
     "WAIT_SETUP_REACTION":"Đang chờ phản ứng của setup.",
@@ -35,18 +35,21 @@ class EntryFunnel:
         self.seen=set()
 
     def record(self,stage,reason,*,now,version,style=None,variant=None,tf=None,setup=None,
-               candidate=None,known=None,checks=(),profile=None,transition=None,session=None):
-        uid=stable_id(VERSION,self.key,version,style,variant,session,stage,reason,tf,setup,candidate,
+               candidate=None,known=None,checks=(),profile=None,transition=None,session=None,
+               ledger=None,revision=None,plan=None,journey=None,session_grade=None):
+        uid=stable_id(VERSION,self.key,ledger,version,style,variant,session,stage,reason,tf,setup,candidate,plan,journey,
                       transition if transition is not None else known)
         if uid in self.seen:return
         self.store.append(*self.key,"entry-funnel",uid,{"schema":VERSION,"stage":stage,"reason":reason,
             "observed_at_msc":now,"known_at_msc":known,"version":version,"style":style,
-            "variant":variant,"method":self.key[1],"session":session,"timeframe":tf,"setup_id":setup,"candidate_id":candidate,
-            "checks":list(checks),"profile_hash":profile})
+            "variant":variant,"method":self.key[1],"slot":self.key[1],"symbol":self.key[2],
+            "session":session,"session_grade":session_grade,"timeframe":tf,"setup_id":setup,"candidate_id":candidate,
+            "checks":list(checks),"profile_hash":profile,"ledger_ref":ledger,"config_revision":revision,
+            "plan_id":plan,"journey_id":journey})
         self.seen.add(uid)
         if len(self.seen)>20000:self.seen.clear()
 
-def report(store,key,start,end,*,limit=100,style=None,variant=None,session=None):
+def report(store,key,start,end,*,limit=100,style=None,variant=None,session=None,ledger=None):
     import json
     with store.db() as db:
         rows=db.execute("""SELECT id,payload FROM records WHERE scope=? AND slot=? AND symbol=?
@@ -57,9 +60,14 @@ def report(store,key,start,end,*,limit=100,style=None,variant=None,session=None)
             for field in ("style","variant","session")}
     events=[r for r in events if (not style or (r.get("style") or "BASELINE")==style)
             and (not variant or (r.get("variant") or "BASELINE")==variant)
-            and (not session or (r.get("session") or "BASELINE")==session)]
+            and (not session or (r.get("session") or "BASELINE")==session)
+            and (not ledger or r.get("ledger_ref")==ledger)]
     stages=Counter(r["stage"] for r in events)
-    reasons=Counter(r["reason"] for r in events if r["stage"].endswith(("REJECTED","WAIT","SKIPPED")))
+    reasons=Counter(r["reason"] for r in events if r["stage"].endswith(("REJECTED","WAIT","SKIPPED"))
+                    or r["stage"].startswith("BLOCKED_") or r["stage"]=="SHADOW_PATH_UNRESOLVED")
+    unique={field:len({r[field] for r in events if r.get(field)})
+            for field in ("setup_id","candidate_id","plan_id","journey_id")}
     return {"schema":VERSION,"start_msc":start,"end_msc":end,"facets":facets,"stages":dict(stages),"reason_labels":REASONS_VI,
+            "unique":unique,
             "reasons":reasons.most_common(20),"events":events[:limit],
             "historical_complete":False}

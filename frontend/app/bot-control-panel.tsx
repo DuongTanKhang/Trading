@@ -39,6 +39,8 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
  const [learning,setLearning]=useState<Row|null>(null),[journalKind,setJournalKind]=useState("reviews");
  const [funnel,setFunnel]=useState<Row|null>(null),[funnelDay,setFunnelDay]=useState("");
  const [funnelStyle,setFunnelStyle]=useState(""),[funnelVariant,setFunnelVariant]=useState(""),[funnelSession,setFunnelSession]=useState("");
+ const [currentLedgerOnly,setCurrentLedgerOnly]=useState(true);
+ const currentLedger=bot?.shadow_ledger_ref;
  const isFunnel=tab==="Entry Funnel"||(tab==="Bot Journal"&&journalKind==="funnel");
  const path=(p:string)=>botPath(slot,p);
  useEffect(()=>{
@@ -62,6 +64,7 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
     if(funnelStyle)params.set("style",funnelStyle);
     if(funnelVariant)params.set("variant",funnelVariant);
     if(funnelSession)params.set("session",funnelSession);
+    if(currentLedgerOnly&&currentLedger)params.set("ledger",currentLedger);
     botApi<Row>(path("/bot/entry-funnel")+(params.size?"?"+params.toString():"")).then(v=>{if(active)setFunnel(v);})
      .catch(e=>{if(active)setMessage(e.message);});
    }
@@ -77,7 +80,7 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
   window.addEventListener("studio-bot-journal",update);
   setPage(null);load();const timer=setInterval(load,10000);
   return()=>{active=false;clearInterval(timer);window.removeEventListener("studio-bot-journal",update);};
- },[slot,session,tab,journalKind,funnelDay,funnelStyle,funnelVariant,funnelSession]);
+ },[slot,session,tab,journalKind,funnelDay,funnelStyle,funnelVariant,funnelSession,currentLedgerOnly,currentLedger]);
  async function run(p:string,body:unknown){
   setBusy(true);setMessage("");
   try{
@@ -116,6 +119,19 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
   if(action==="START"&&!window.confirm("Bắt đầu bot trên tài khoản DEMO đã xác minh?"))return;
   void run("/bot/control",{action,nonce:bot.session_nonce,revision:bot.config_revision,confirmation});
  }
+ function shadowControl(action:"PAUSE"|"KILL"|"RESUME"){
+  if(!bot?.shadow_nonce)return;
+  void run("/bot/shadow-control",{action,nonce:bot.shadow_nonce,revision:bot.config_revision});
+ }
+ function newShadowCohort(){
+  if(!bot?.shadow_nonce||!bot.shadow_ledger_ref)return;
+  const initial=window.prompt("Vốn mô phỏng cho sổ mới. Sổ cũ và lịch sử được giữ nguyên.");
+  if(!initial||!Number.isFinite(Number(initial))||Number(initial)<=0)return;
+  const confirmation=window.prompt("Nhập NEW SHADOW COHORT để tạo sổ mô phỏng độc lập.");
+  if(confirmation!=="NEW SHADOW COHORT")return;
+  void run("/bot/shadow-cohort",{nonce:bot.shadow_nonce,revision:bot.config_revision,
+   initial_equity:initial,confirmation});
+ }
  const edit=(v:BotConfig)=>{dirtyRef.current=true;setDirty(true);setConfig(v);};
  async function discard(){
   setBusy(true);
@@ -152,6 +168,10 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
    <BotStatus bot={bot}/>
    <strong>{real?"REAL_READ_ONLY":bot?.mode||"OBSERVE"} · {bot?.state||"WAIT"}</strong>
    <span>{bot?.reason||"Đang chờ worker"} · {bot?.version||"—"}</span>
+   <small>Đang lưu · {envelope?.config.active_style||"LEGACY"} · {envelope?.config.research_entry_variant||
+    envelope?.config.scalp_variant||"BASELINE"} · {envelope?.config.style_version||envelope?.config.version||"—"}</small>
+   {dirty&&<small>Đang chỉnh · {config?.active_style||"LEGACY"} · {config?.research_entry_variant||
+    config?.scalp_variant||"BASELINE"} · chưa áp dụng</small>}
    {config?.cost_model?.demo_assumption&&<small>DEMO · chi phí giả định theo spread, chưa xác minh phí thực.</small>}
    {!real&&<small>{config?.scalp_variant?"Variant Scalping cần đánh giá và duyệt trong Learning.":
      config?.demo_direct?"DEMO trực tiếp · bỏ yêu cầu duyệt Learning.":
@@ -242,7 +262,17 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
     {bot?.mode==="SHADOW"&&(bot.shadow_pending||[bot.reason]).map(code=>pendingText[code]&&
      <small key={code}>{pendingText[code]}</small>)}
    </div>}
-   {!real&&<div className="qt-actions">
+   {bot?.mode==="SHADOW"&&<div className="qt-bot-box">
+    <strong>Điều khiển Shadow · {bot.shadow_control||"Đang kiểm tra"}</strong>
+    <small>Áp dụng cho mọi sổ mô phỏng của slot, gồm Compare Styles. Vị thế đang mở tiếp tục được theo dõi khi có dữ liệu.</small>
+    <div className="qt-actions">
+     <button disabled={busy||!bot.shadow_nonce} onClick={()=>shadowControl("PAUSE")}>Tạm dừng Shadow</button>
+     <button disabled={busy||!bot.shadow_nonce} onClick={()=>shadowControl("KILL")}>Dừng Shadow</button>
+     <button disabled={busy||!bot.shadow_nonce} onClick={()=>shadowControl("RESUME")}>Tiếp tục Shadow</button>
+     <button disabled={busy||!bot.shadow_ledger_ref} onClick={newShadowCohort}>Tạo sổ nghiên cứu mới</button>
+    </div>
+   </div>}
+   {!real&&bot?.mode!=="SHADOW"&&<div className="qt-actions">
     <button disabled={busy||!bot?.session_nonce||bot.mode!=="DEMO_AUTO"||bot.armed} onClick={()=>control("ARM")}>Arm Demo</button>
     <button disabled={busy||!bot?.session_nonce||bot.mode!=="DEMO_AUTO"||!bot.armed||bot.running} onClick={()=>control("START")}>Start</button>
     <button disabled={busy||!bot?.session_nonce} onClick={()=>control("PAUSE")}>Pause</button>
@@ -275,6 +305,8 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
    <button onClick={()=>setJournalKind("decisions")}>Decisions</button>
    <button onClick={()=>setJournalKind("funnel")}>Entry Funnel</button></div>}
    {isFunnel?<div className="qt-bot-grid">
+    {currentLedger&&<label><input type="checkbox" checked={currentLedgerOnly}
+     onChange={e=>setCurrentLedgerOnly(e.target.checked)}/> Chỉ sổ Shadow hiện tại</label>}
     <label>Ngày UTC+7 <input type="date" value={funnelDay} onChange={e=>{
      setFunnelDay(e.target.value);setFunnelStyle("");setFunnelVariant("");setFunnelSession("");}}/></label>
     {([["style","Phong cách",funnelStyle,setFunnelStyle],["variant","Biến thể",funnelVariant,setFunnelVariant],
@@ -283,7 +315,8 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
       <option value="">Tất cả</option>
       {(((funnel?.facets as Record<string,string[]>|undefined)?.[field])||[]).map(v=><option key={v} value={v}>{v}</option>)}
      </select></label>)}
-    <small>Thống kê từ khi bật nhật ký V3.6. Dữ liệu cũ có thể chưa đầy đủ.</small>
+    <small>Sự kiện là số lần chuyển trạng thái. Dữ liệu cũ có thể chưa đầy đủ.</small>
+    {Object.entries((funnel?.unique||{}) as Record<string,number>).map(([s,n])=><span key={s}>{s} duy nhất · {n}</span>)}
     {Object.entries((funnel?.stages||{}) as Record<string,number>).map(([s,n])=><span key={s}>{s} · {n}</span>)}
     {((funnel?.reasons||[]) as [string,number][]).map(([r,n])=><span key={r}>
      {String((funnel?.reason_labels as Record<string,string>|undefined)?.[r]||r)} · {n}</span>)}

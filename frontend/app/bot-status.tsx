@@ -21,6 +21,12 @@ export function BotStatus({bot,compact=false}:{bot?:BotSnapshot;compact?:boolean
  return <div className={compact?"qt-feed":"qt-bot-box"} role="status">
   <span>Bot · {botControlLabel(current)}</span>
   <span>Entry · {current?entryLabel(current):"Chưa có dữ liệu mới"}</span>
+  {!compact&&current?.mode==="SHADOW"&&<small>Shadow · {current.shadow_control||"UNKNOWN"}
+   {" · "}Sổ {current.shadow_ledger_ref||"UNKNOWN"} · Chưa đối soát {current.shadow_unresolved_positions??"—"}
+   {" · "}Bản {current.shadow_runtime_version||"UNKNOWN"}</small>}
+  {!compact&&current?.shadow_cycle_metrics&&<small>Chu kỳ · p50 {current.shadow_cycle_metrics.p50_ms} ms
+   {" · "}p95 {current.shadow_cycle_metrics.p95_ms} ms · {current.shadow_cycle_metrics.samples} mẫu
+   {" · "}DB {Math.round(current.shadow_cycle_metrics.database_bytes/1024)} KiB</small>}
   {!compact&&current?.simulation_equity&&<small>Vốn mô phỏng · {current.simulation_equity.equity} {current.simulation_equity.currency}
    {" · "}Đỉnh {current.simulation_equity.peak} · Đầu ngày {current.simulation_equity.day_start_equity}</small>}
   {!compact&&current?.simulation_equity&&<small>P&L mô phỏng đã đóng · {current.simulation_equity.realized_pnl??"—"}

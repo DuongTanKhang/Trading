@@ -52,6 +52,51 @@ class ControlBody(BaseModel):
     revision:int=Field(ge=0)
     confirmation:str=""
 
+
+@router.post("/api/demo/{slot}/bot/shadow-control")
+def shadow_control(slot:str,body:ControlBody,request:Request):
+    """Simulation-only control, including for a read-only real market connection."""
+    local(request)
+    key,view,real,store=scope(slot)
+    snap=snapshot(slot,key,view)
+    if not snap or snap.get("shadow_nonce")!=body.nonce or snap.get("mode")!="SHADOW":
+        raise HTTPException(409,"SHADOW_SESSION_CHANGED")
+    if snap.get("config_revision")!=body.revision:
+        raise HTTPException(409,"CONFIG_REVISION_CONFLICT")
+    if body.action not in ("PAUSE","KILL","RESUME"):raise HTTPException(422,"INVALID_SHADOW_CONTROL")
+    from .shadow_ledger import set_control,slot_control_id
+    try:return set_control(store,key,slot_control_id(key),body.action,body.revision)
+    except ValueError as exc:bad(exc)
+
+
+class ShadowCohortBody(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    nonce:str=Field(min_length=1,max_length=64)
+    revision:int=Field(ge=0)
+    initial_equity:str=Field(min_length=1,max_length=32)
+    confirmation:str
+
+
+@router.post("/api/demo/{slot}/bot/shadow-cohort")
+def shadow_cohort(slot:str,body:ShadowCohortBody,request:Request):
+    local(request)
+    key,view,real,store=scope(slot)
+    snap=snapshot(slot,key,view)
+    if not snap or snap.get("shadow_nonce")!=body.nonce or snap.get("mode")!="SHADOW":
+        raise HTTPException(409,"SHADOW_SESSION_CHANGED")
+    if body.confirmation!="NEW SHADOW COHORT":raise HTTPException(422,"CONFIRM_NEW_SHADOW_COHORT")
+    cfg=store.config(*key)
+    if (cfg["revision"]!=body.revision or not snap.get("shadow_ledger_ref") or
+        not snap.get("instrument_binding") or cfg.get("profile_binding")!=snap["instrument_binding"]):
+        raise HTTPException(409,"SHADOW_BINDING_REQUIRED")
+    from .shadow_ledger import new_cohort
+    try:
+        return new_cohort(store,key,style=cfg.get("active_style"),
+            variant=cfg.get("research_entry_variant") or cfg.get("scalp_variant"),lane="PRIMARY",
+            initial=body.initial_equity,costs=snap.get("shadow_cost_model"),profile=snap["instrument_binding"],
+            revision=body.revision,expected_ledger=snap["shadow_ledger_ref"])
+    except ValueError as exc:bad(exc)
+
 class ProfileApproval(BaseModel):
     model_config=ConfigDict(extra="forbid")
     fingerprint:str=Field(min_length=24,max_length=24)
@@ -515,7 +560,7 @@ def decisions(slot:str,limit:int=Query(50,ge=1,le=200),cursor:int=Query(0,ge=0))
 
 @router.get("/api/demo/{slot}/bot/entry-funnel")
 def entry_funnel(slot:str,start_msc:int|None=None,end_msc:int|None=None,limit:int=Query(100,ge=1,le=200),
-                 style:str|None=None,variant:str|None=None,session:str|None=None):
+                 style:str|None=None,variant:str|None=None,session:str|None=None,ledger:str|None=None):
     from datetime import datetime,timezone,timedelta
     from .entry_funnel import report
     key,_,_,store=scope(slot)
@@ -524,7 +569,7 @@ def entry_funnel(slot:str,start_msc:int|None=None,end_msc:int|None=None,limit:in
     start=int(now.replace(hour=0,minute=0,second=0,microsecond=0).timestamp()*1000) if start_msc is None else start_msc
     end=int(now.timestamp()*1000)+1 if end_msc is None else end_msc
     if start<0 or end<=start or end-start>7*86400000:raise HTTPException(422,"INVALID_FUNNEL_RANGE")
-    return report(store,key,start,end,limit=limit,style=style,variant=variant,session=session)
+    return report(store,key,start,end,limit=limit,style=style,variant=variant,session=session,ledger=ledger)
 
 @router.get("/api/demo/{slot}/trade-plans")
 def plans(slot:str,limit:int=Query(50,ge=1,le=200),cursor:int=Query(0,ge=0)):
@@ -588,6 +633,7 @@ class StyleReplayBody(BaseModel):
     max_quote_age_msc:int=Field(default=10000,gt=0,le=60000)
     compare_management:bool=False
     compare_entry_variants:bool=False
+    data_source:str="SUPPLIED_QUOTES_UNVERIFIED"
 
 
 def replay_dataset(row, timeframe):
@@ -620,7 +666,8 @@ def replay_styles_api(body:StyleReplayBody,request:Request):
             costs=body.costs,calendar_data=body.calendar,equity=body.initial_equity,risk_mode=body.risk_mode,
             risk_value=body.risk_value,hard_risk_pct=body.hard_risk_pct,bar_delay_msc=body.bar_delay_msc,
             execution_delay_msc=body.execution_delay_msc,max_quote_age_msc=body.max_quote_age_msc,
-            compare_management=body.compare_management,compare_entry_variants=body.compare_entry_variants)
+            compare_management=body.compare_management,compare_entry_variants=body.compare_entry_variants,
+            data_source=body.data_source)
     except (KeyError,ValueError,TypeError,ArithmeticError) as exc:
         raise HTTPException(422,str(exc)) from None
     finally:_replay_slot.release()

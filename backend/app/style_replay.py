@@ -31,6 +31,14 @@ class MemoryReactions:
     def append(self, *args):pass
 
 
+class ReplayMethodStore:
+    """Isolated causal state for one replay cohort. Never writes to the user database."""
+    def __init__(self):self.rows={}
+    def get(self,scope,slot,symbol,kind,uid):return self.rows.get((scope,slot,symbol,kind,uid))
+    def append(self,scope,slot,symbol,kind,uid,payload):
+        self.rows.setdefault((scope,slot,symbol,kind,uid),payload)
+
+
 class LinearEstimator:
     ORDER_TYPE_BUY=0
     ORDER_TYPE_SELL=1
@@ -96,7 +104,8 @@ def pack_frames(datasets, calendar, now, delay):
 
 def replay_styles(*, symbol, datasets, events, spec, costs, calendar_data, equity, risk_mode, risk_value,
                   hard_risk_pct, bar_delay_msc=0, compare_management=False,
-                  execution_delay_msc=0, max_quote_age_msc=10000, compare_entry_variants=False):
+                  execution_delay_msc=0, max_quote_age_msc=10000, compare_entry_variants=False,
+                  data_source="SUPPLIED_QUOTES_UNVERIFIED"):
     """Return twelve independent books. Events must contain observed bid/ask and receipt times."""
     if (not events or len(events)>5000 or bar_delay_msc<0 or not 0<=execution_delay_msc<=60000
         or not 0<max_quote_age_msc<=60000):raise ValueError("OBSERVED_QUOTES_REQUIRED")
@@ -121,7 +130,7 @@ def replay_styles(*, symbol, datasets, events, spec, costs, calendar_data, equit
     for e in events:
         stamp,received=int(e["tick_msc"]),int(e["received_at_msc"])
         bid,ask=D(e["bid"]),D(e["ask"])
-        if stamp<=last or received<stamp or received<last_received or bid<=0 or ask<bid:
+        if stamp<=0 or stamp<last or received<stamp or received<last_received or bid<=0 or ask<bid:
             raise ValueError("INVALID_QUOTE_SEQUENCE")
         quotes.append((stamp,received,float(bid),float(ask)));last=stamp;last_received=received
     calendar=parse_calendar(calendar_data,"research",symbol,quotes[-1][1]) if calendar_data else None
@@ -146,23 +155,10 @@ def replay_styles(*, symbol, datasets, events, spec, costs, calendar_data, equit
         bucket=bisect_right(boundaries,now)
         representative[bucket]=now
         return cached_frames(bucket)
-    from .method_entries import VARIANTS, discover_setups, hybrid_setups
-    from .method_runtime import confirmed_choice
-    @lru_cache(maxsize=128)
-    def cached_setups(slot,variant,tf,available_at):
-        # This cache is populated from the frame visible at the current quote.
-        frame=research_frames[tf]
-        return discover_setups(slot,variant,tf,frame["bars"],available_at,info.point)
-    research_frames={}
-    def research_setups(slot,variant,tf,frames,now):
-        frame=frames.get(tf,{})
-        if frame.get("state")!="READY" or not frame.get("bars"):return []
-        research_frames[tf]=frame
-        stamp=frame["bars"][-1].available_at_msc
-        if slot!="hybrid":return cached_setups(slot,variant,tf,stamp)
-        children=[s for method in ("wyckoff","smc","elliott") for v in VARIANTS[method]
-                  for s in cached_setups(method,v,tf,stamp)]
-        return hybrid_setups(variant,children,tf,now,2*TIMEFRAMES[tf]*1000)
+    from .method_entries import VARIANTS
+    from .method_runtime import research_choices
+    if data_source not in ("OBSERVED_FORWARD","HISTORICAL_TICKS","SYNTHETIC_FIXTURE","SUPPLIED_QUOTES_UNVERIFIED"):
+        raise ValueError("INVALID_DATA_SOURCE")
     results=[]
     for slot in IDS:
         cohorts=((style,variant) for style in TradingStyle
@@ -171,6 +167,7 @@ def replay_styles(*, symbol, datasets, events, spec, costs, calendar_data, equit
             p=get_style_policy(style)
             params=validate_params(slot,{})
             registry=SetupRegistry(MemoryReactions())
+            method_store=ReplayMethodStore();method_cache={}
             balance=initial;position=None;trades=[];skips={};attempted=set();entries=[];pending=None
             coverage={"quotes":len(quotes),"fresh_in_session":0,"frames_ready":0,"selected_candidates":0,
                       "simulated_entries":0,"incomplete_paths":0}
@@ -225,22 +222,15 @@ def replay_styles(*, symbol, datasets, events, spec, costs, calendar_data, equit
                 coverage["frames_ready"]+=1
                 matrix,votes,setups,active=registry.update(slot=slot,account="research",symbol=symbol,
                     stream="replay",epoch=0,revision=0,params=params,
-                    point=info.point,frames=frames,context_tfs=p.context_tfs,setup_tfs=p.setup_tfs,
+                    point=info.point,frames=frames,context_tfs=context_tfs,setup_tfs=p.setup_tfs,
                     now=now,source=stamp,price=bid,basis="bid",style=style.value,namespace="replay")
                 if position:pending=None;continue
                 choices=[]
                 if variant:
-                    context_tf="M15" if style==TradingStyle.SCALPING else None
-                    for tf in p.setup_tfs:
-                        for setup in research_setups(slot,variant,tf,frames,now):
-                            d=1 if setup.direction=="BUY" else -1
-                            opposed=(matrix.get(context_tf,{}).get("direction")==-d if context_tf else
-                                     any(x.get("direction")==-d for x in matrix.values()))
-                            if opposed:continue
-                            for etf in p.entry_tfs:
-                                choice,_=confirmed_choice(setup,etf,frames.get(etf,{}),now,bid,ask,symbol,
-                                                          style.value,p.version,context_tf,matrix)
-                                if choice:choices.append(choice)
+                    choices,_=research_choices(store=method_store,key=("research",slot,symbol),variant=variant,
+                        style=style.value,style_version=p.version,setup_tfs=p.setup_tfs,entry_tfs=p.entry_tfs,
+                        frames=frames,matrix=matrix,now=now,bid=bid,ask=ask,point=info.point,
+                        cache=method_cache,record=lambda *a,**kw:None)
                 for tf,engine,rt in (() if variant else active):
                     if rt.status not in ("TRIGGERED","CONFIRMED"):continue
                     z=rt.zone;d=1 if z.direction=="BUY" else -1
@@ -324,7 +314,7 @@ def replay_styles(*, symbol, datasets, events, spec, costs, calendar_data, equit
                 "initial_equity":str(initial),
                 "final_closed_equity":str(balance),"metrics":summarize(trades),"trades":trades,"skip_reasons":skips,
                 "coverage":coverage,"ledger_verified":not ledger_unverified,
-                "open_at_end":position is not None,"management_comparison":comparison,"resolution":"OBSERVED_QUOTES",
-                "data_quality":"OBSERVED_ONLY","swap_basis":"FULL_RESERVE_PER_LOT",
+                "open_at_end":position is not None,"management_comparison":comparison,"resolution":"QUOTE_EVENTS",
+                "data_quality":data_source,"swap_basis":"FULL_RESERVE_PER_LOT",
                 "cost_basis":"DEMO_SPREAD_ONLY" if costs.get("demo_assumption") else "SUPPLIED_COSTS"})
     return results

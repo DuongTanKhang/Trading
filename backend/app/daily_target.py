@@ -60,6 +60,8 @@ def daily_target(*,mode,value,opening_equity,realized_net,evidence_complete,alre
 
 def evaluate(store, key, cfg, calendar, now, mode, evidence, equity=None):
     """key is account/slot/symbol. Separate demo and shadow, style and variant."""
+    if mode=="SHADOW":
+        return shadow_target(store,key,cfg,now,evidence,equity)
     day=calendar.session_at(now).trading_day if calendar and calendar.session_at(now) else None
     target_mode=cfg.get("daily_target_mode","OFF")
     variant=cfg.get("research_entry_variant") or cfg.get("scalp_variant") or ""
@@ -111,12 +113,52 @@ def evaluate(store, key, cfg, calendar, now, mode, evidence, equity=None):
                 evidence.get("reason") or result.reason)}
 
 
+def shadow_target(store,key,cfg,now,evidence,equity):
+    """Simulation uses one explicit UTC day for KPI, loss and entry quota."""
+    ledger=cfg.get("_shadow_ledger")
+    start=now//86400000*86400000
+    day=f"UTC:{start}"
+    mode=cfg.get("daily_target_mode","OFF")
+    if not ledger:
+        return {**DailyTargetResult("TARGET_UNVERIFIED",None,None,None,True,"SHADOW_LEDGER_REQUIRED").public(),
+                "scope":"SHADOW","trading_day":day}
+    identity=(ledger,"SHADOW_KPI_V2",day)
+    latch_id=stable_id("shadow-target-latch",identity)
+    baseline_id=stable_id("shadow-target-equity",identity)
+    latch=store.get(*key,"daily-target-latch",latch_id)
+    baseline=store.get(*key,"shadow-day-equity",stable_id("shadow-day-equity",ledger,start))
+    # An unscoped V3.6 latch cannot safely be assigned to a different book.
+    # If it may belong to this day, retain the uncertainty until the day changes.
+    if not latch:
+        from .learning_engine import all_rows
+        ambiguous=any(r.get("scope")=="SHADOW" and not r.get("virtual_ledger") and
+            r.get("style")== (cfg.get("active_style") or "LEGACY") and
+            r.get("variant","")== (cfg.get("research_entry_variant") or cfg.get("scalp_variant") or "") and
+            start<=r.get("at",0)<=now for r in all_rows(store,*key,"daily-target-latch"))
+        if ambiguous:
+            return {**DailyTargetResult("TARGET_UNVERIFIED",None,None,None,True,"TARGET_DAY_UNRESOLVED").public(),
+                    "scope":"SHADOW","trading_day":day,"day_basis":"UTC_DAY_EXPLICIT"}
+    result=daily_target(mode=mode,value=cfg.get("daily_target_value"),
+        opening_equity=(baseline or {}).get("equity"),realized_net=evidence.get("net"),
+        evidence_complete=evidence.get("complete") is True,already_latched=bool(latch))
+    if result.state=="TARGET_REACHED" and not latch:
+        store.append(*key,"daily-target-latch",latch_id,{"scope":"SHADOW","virtual_ledger":ledger,
+            "day":day,"at":now,"policy":"SHADOW_KPI_V2",**result.public()})
+    if latch:
+        target=Decimal(latch["target"]) if latch.get("target") else None
+        realized=Decimal(str(evidence["net"])) if evidence.get("complete") and evidence.get("net") is not None else None
+        result=DailyTargetResult("TARGET_REACHED",target,realized,realized*100/target if realized is not None and target else None,True)
+    return {**result.public(),"scope":"SHADOW","trading_day":day,"day_basis":"UTC_DAY_EXPLICIT",
+            "opening_equity":(baseline or {}).get("equity"),"count":evidence.get("count",0),
+            "cost_basis":evidence.get("cost_basis")}
+
+
 def shadow_evidence(store,key,cfg,calendar,now,style_binding):
     from .learning_engine import all_rows
-    day=calendar.session_at(now) if calendar else None
-    if not day:return {"complete":False}
-    first=min(s.start_msc for s in calendar.sessions if s.trading_day==day.trading_day)
-    end=max(s.end_msc for s in calendar.sessions if s.trading_day==day.trading_day)
+    ledger=cfg.get("_shadow_ledger")
+    if not ledger:return {"complete":False,"reason":"SHADOW_LEDGER_REQUIRED"}
+    first=now//86400000*86400000
+    end=first+86400000
     cost=cfg.get("cost_model") or {}
     basis="DEMO_SPREAD_ONLY" if cost.get("demo_assumption") else "VERIFIED_COSTS" if cost.get("verified") else None
     if not basis:return {"complete":False,"cost_basis":"UNVERIFIED"}
@@ -128,6 +170,8 @@ def shadow_evidence(store,key,cfg,calendar,now,style_binding):
           and (not cfg.get("research_entry_variant") or
                str(r.get("version") or "").endswith(":"+cfg["research_entry_variant"]))
           and first<= (r.get("closed_at") or 0)<end and r["closed_at"]<=now]
+    complete={r.get("journey_id") for r in rows if r.get("data_quality")=="COMPLETE" and r.get("net_pnl") is not None}
+    rows=[r for r in rows if r.get("data_quality")=="COMPLETE" or r.get("journey_id") not in complete]
     if any(r.get("data_quality")!="COMPLETE" or r.get("net_pnl") is None for r in rows):
         return {"complete":False,"count":len(rows)}
     return {"complete":True,"count":len(rows),"cost_basis":basis,

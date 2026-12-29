@@ -52,6 +52,7 @@ class MethodConfirmation:
     evidence_ids: tuple=()
     checks: tuple=()
     invalidation_price: float|None=None
+    entry_bar_msc: int=0
 
 @dataclass(frozen=True)
 class WaveAnchor:

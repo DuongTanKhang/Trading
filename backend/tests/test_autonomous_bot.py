@@ -211,7 +211,7 @@ class BotTests(unittest.TestCase):
         rows[0]["magic"]=2
         self.assertEqual(reconcile_deals(rows,position_id=8,symbol="X",magic=1)["state"],"EXTERNAL_OR_REVERSAL")
 
-    def test_shadow_never_uses_trade_api_and_restart_interrupts(self):
+    def test_shadow_never_uses_trade_api_and_restart_preserves_position(self):
         c,*_=self.candidate()
         info=NS(trade_tick_size=.01,point=.01,trade_stops_level=1)
         plan=build_plan(c,scope=self.key[0],slot="smc",now=1800000,info=info,bid=104,ask=104.01,
@@ -225,11 +225,14 @@ class BotTests(unittest.TestCase):
         self.assertEqual(self.store.page(*self.key,"skipped")["rows"][0]["reason"],"DAILY_ENTRY_CAP")
         book.observe(106,106.01,1800001,lambda t,p:D("1.25"))
         self.assertEqual(len(book.open),1)
-        ShadowBook(self.store,*self.key).recover()
+        restarted=ShadowBook(self.store,*self.key)
+        restarted.virtual_ledger="virtual-test"
+        restarted.recover()
         rows=self.store.page(*self.key,"closed")["rows"]
-        self.assertEqual(rows[0]["exit_reason"],"INTERRUPTED")
-        self.assertFalse(rows[0]["bot_owned"] is False)
-        self.assertEqual(self.store.page(*self.key,"review")["rows"][0]["learning_eligible"],False)
+        self.assertEqual(rows,[])
+        self.assertEqual(next(iter(restarted.open.values()))["position_state"],"SUSPENDED_NO_FEED")
+        restarted.observe(106,106.01,1800002,lambda t,p:D("1.25"))
+        self.assertEqual(next(iter(restarted.open.values()))["position_state"],"UNRESOLVED_PATH")
 
     def test_learning_requires_evidence_and_holdout_cannot_be_reused(self):
         with self.assertRaisesRegex(ValueError,"INSUFFICIENT"):strategy_versions.propose(self.store,*self.key)
@@ -513,6 +516,115 @@ class BotTests(unittest.TestCase):
             self.assertNotIn("NOT_ARMED",{x["code"] for x in snap["active_blockers"]})
             execute.assert_not_called();mt.order_check.assert_not_called();mt.order_send.assert_not_called()
         finally:bot.close("smc")
+
+    def test_compare_shadow_cycle_metrics_synthetic(self):
+        from app.autonomous_bot import BotRuntime
+        from app.auto_mtf import SetupRegistry
+        from app.trading_styles import style_config
+        from app.session_calendar import BrokerCalendar,Session
+        from app.shadow_metrics import summary
+        _,_,_,frames,_,_=self.candidate()
+        now=int(time.time()*1000)
+        mt,cfg,_,_,account,_,info,ledger=self.execution_fixture()
+        account.trade_allowed=account.trade_expert=False
+        info.chart_mode=0
+        base={**cfg,"risk_profiles":{self.key[2]:cfg["risk_profiles"]["X"]}}
+        settings=validate_config({**DEFAULT,**style_config("INTRADAY"),"mode":"SHADOW",
+            "compare_styles":True,"risk_value":20,"cost_model":cfg["cost_model"],
+            "profile_binding":profile_binding(base,self.key[2],self.key[0],info)})
+        self.store.save_config(*self.key,0,settings)
+        cal=BrokerCalendar("TEST",0,0,now+86400000,(Session("test",0,now+86400000),),{})
+        def update(registry,**kwargs):
+            registry.engines={"H1":NS(planner=NS(params={}),suspend=Mock(),events=[])}
+            return ({},[],{},[])
+        bot=BotRuntime(store=self.store)
+        try:
+            with patch.object(SetupRegistry,"update",autospec=True,side_effect=update), \
+                 patch("app.autonomous_bot.MarketCache.refresh",return_value=frames), \
+                 patch("app.session_calendar.calendar_status",return_value=(cal,"VERIFIED_DATED")):
+                for _ in range(20):
+                    bot.step(slot=self.key[1],account_key=self.key[0],symbol=self.key[2],stream="s",epoch=1,
+                        display_generation=0,read=Mock(),info=info,
+                        tick=NS(bid=100,ask=100.01,last=100,time_msc=now),account=account,
+                        ledger=ledger,base=base,live=True,mt=mt,execute=None)
+            metrics=summary(bot)
+            assert metrics["samples"]==20 and metrics["includes_comparisons"]
+            assert len(bot.comparisons)==3
+            print("SYNTHETIC_COMPARE_METRICS",json.dumps(metrics,sort_keys=True))
+            mt.order_check.assert_not_called();mt.order_send.assert_not_called()
+        finally:bot.close(self.key[1])
+
+    def test_research_shadow_real_scanner_to_close(self):
+        self.research_shadow_real_scanner_to_close("BUY")
+
+    def test_research_shadow_real_scanner_sell_to_close(self):
+        self.research_shadow_real_scanner_to_close("SELL")
+
+    def research_shadow_real_scanner_to_close(self,direction):
+        from dataclasses import replace
+        from app.autonomous_bot import BotRuntime
+        from app.trading_styles import style_config
+        from app.session_calendar import BrokerCalendar,Session
+        from app.method_runtime import research_choices
+        from test_method_entry_v36 import bars,mirror
+
+        now=int(time.time()*1000)
+        def timed(rows,tf,interval,end):
+            if direction=="SELL":rows=mirror(rows)
+            raw=bars(rows,tf)
+            return tuple(replace(b,opened_at_msc=end-(len(raw)-i)*interval,
+                closed_at_msc=end-(len(raw)-i-1)*interval,
+                available_at_msc=end-(len(raw)-i-1)*interval) for i,b in enumerate(raw))
+        rows=[(100,101,99,100)]*20+[(100,103,100,102),(102,102.2,100.9,101.5),
+            (101.5,102,100.5,101.5),(102,106,101,103),(103,104,101,102),(102,103,101,102)]
+        setup=timed(rows,"M15",900000,now-180000)
+        entry=timed([(100,101,99.5,100)]*5+[(100,104,99.5,103)],"M1",60000,now-1000)
+        frames={tf:{"state":"READY","bars":tuple(replace(b,timeframe=tf) for b in entry)}
+                for tf in ("H4","H1","M30","M15","M5","M3","M1")}
+        frames["M15"]={"state":"READY","bars":setup}
+        variant="WYCKOFF_RANGE_CONTINUATION"
+        key=(self.key[0],"wyckoff",self.key[2])
+        # The setup must have been observed before the entry close.
+        research_choices(store=self.store,key=key,variant=variant,style="INTRADAY",style_version="test",
+            setup_tfs=("M15",),entry_tfs=(),frames=frames,matrix={},now=now-120000,
+            bid=101.49,ask=101.5,point=.01,cache={},record=lambda *a,**k:None)
+        mt,cfg,_,_,account,_,info,ledger=self.execution_fixture()
+        account.trade_allowed=account.trade_expert=False
+        info.chart_mode=0
+        mt.order_calc_profit=lambda typ,s,v,e,x:(x-e)*v*10*(1 if typ==0 else -1)
+        base={**cfg,"risk_profiles":{key[2]:cfg["risk_profiles"]["X"]}}
+        binding=profile_binding(base,key[2],key[0],info)
+        settings=validate_config({**DEFAULT,**style_config("INTRADAY"),"mode":"SHADOW",
+            "research_entry_variant":variant,"risk_value":20,"cost_model":cfg["cost_model"],
+            "profile_binding":binding})
+        self.store.save_config(*key,0,settings)
+        cal=BrokerCalendar("TEST",0,0,now+86400000,(Session("test",0,now+86400000),),{})
+        bot=BotRuntime(store=self.store)
+        engine=NS(planner=NS(params={}),suspend=Mock(),events=[])
+        def update(**kwargs):
+            bot.registry.engines={"H1":engine}
+            return ({},[],{},[])
+        execute=Mock(side_effect=AssertionError("Shadow cannot execute"))
+        try:
+            with patch.object(bot.registry,"update",side_effect=update), \
+                 patch("app.autonomous_bot.MarketCache.refresh",return_value=frames), \
+                 patch("app.session_calendar.calendar_status",return_value=(cal,"VERIFIED_DATED")):
+                bot.step(slot=key[1],account_key=key[0],symbol=key[2],stream="s",epoch=1,
+                    display_generation=0,read=Mock(),info=info,
+                    tick=NS(bid=101.49 if direction=="BUY" else 98.5,
+                            ask=101.5 if direction=="BUY" else 98.51,
+                            last=101.49 if direction=="BUY" else 98.5,time_msc=now),account=account,
+                    ledger=ledger,base=base,live=True,mt=mt,execute=execute)
+            snap=market.read(key[1],"bot")
+            self.assertEqual(snap["state"],"SHADOW_OPENED",snap)
+            journey=self.store.page(*key,"journey")["rows"]
+            self.assertEqual(len(journey),1)
+            self.assertEqual(journey[0]["entry_evidence"]["variant"],variant)
+            bid,ask=(106,106.01) if direction=="BUY" else (93.99,94)
+            bot.book.observe(bid,ask,now+1000,lambda t,p: 2)
+            self.assertEqual(len(self.store.page(*key,"closed")["rows"]),1)
+            execute.assert_not_called();mt.order_check.assert_not_called();mt.order_send.assert_not_called()
+        finally:bot.close(key[1])
 
     def execution_fixture(self):
         from app.trade_plan import TradePlan
