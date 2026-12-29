@@ -115,11 +115,13 @@ class BrokerAwareTests(unittest.TestCase):
         self.assertEqual(read(tick(stamp=101000))["count"],2)
 
     def test_preview_and_worker_share_spread_failure(self):
+        from app.position_sizing import RiskPurpose
         cfg={"max_tick_age_sec":5,"max_spread_points":1,"max_drawdown_pct":5,
              "max_daily_loss_pct":2,"min_free_margin":0}
         account=NS(equity=100,margin_free=100,trade_allowed=True,trade_expert=True)
         ledger={"peak":100,"day_start_equity":100}
-        self.assertEqual(risk_gate(cfg,tick(),spec(),account,ledger,100),"SPREAD_LIMIT")
+        self.assertEqual(risk_gate(cfg,tick(),spec(),account,{**ledger,"virtual":True},100,
+                                   purpose=RiskPurpose.SHADOW_SIMULATION),"SPREAD_LIMIT")
         with self.assertRaisesRegex(RuntimeError,"SPREAD_LIMIT"):
             guard(None,cfg,tick(),spec(),account,ledger,100)
         account.trade_allowed=False

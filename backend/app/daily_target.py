@@ -62,17 +62,18 @@ def evaluate(store, key, cfg, calendar, now, mode, evidence, equity=None):
     """key is account/slot/symbol. Separate demo and shadow, style and variant."""
     day=calendar.session_at(now).trading_day if calendar and calendar.session_at(now) else None
     target_mode=cfg.get("daily_target_mode","OFF")
+    variant=cfg.get("research_entry_variant") or cfg.get("scalp_variant") or ""
     if not day:
         prior=store.page(*key,"daily-target-latch",200)["rows"]
         latched=any(r.get("scope",mode)==mode and r.get("style",cfg.get("active_style") or "LEGACY")==
                     (cfg.get("active_style") or "LEGACY") and
-                    r.get("variant",cfg.get("scalp_variant") or "")== (cfg.get("scalp_variant") or "") for r in prior)
+                    r.get("variant",variant)==variant for r in prior)
         result=daily_target(mode=target_mode,value=cfg.get("daily_target_value"),opening_equity=None,
                 realized_net=None,evidence_complete=False,already_latched=latched).public()
         if not latched and target_mode!="OFF":result["reason"]="MISSING_CALENDAR"
         return {**result,
                 "trading_day":None,"count":0,"scope":mode}
-    identity=(*key,cfg.get("active_style") or "LEGACY",cfg.get("scalp_variant") or "",mode,day)
+    identity=(*key,cfg.get("active_style") or "LEGACY",variant,mode,day)
     latch_id=stable_id("daily-target-latch",identity)
     baseline_id=stable_id("daily-target-equity",identity)
     latch=store.get(*key,"daily-target-latch",latch_id)
@@ -96,7 +97,7 @@ def evaluate(store, key, cfg, calendar, now, mode, evidence, equity=None):
         result=DailyTargetResult("DISABLED",None,Decimal(str(evidence["net"])),None,False)
     if result.state=="TARGET_REACHED" and not latch:
         store.append(*key,"daily-target-latch",latch_id,{"day":day,"at":now,"scope":mode,
-            "style":cfg.get("active_style") or "LEGACY","variant":cfg.get("scalp_variant") or "",**result.public()})
+            "style":cfg.get("active_style") or "LEGACY","variant":variant,**result.public()})
     if latch:
         target=Decimal(latch["target"]) if latch.get("target") else None
         realized=Decimal(str(evidence["net"])) if evidence.get("complete") and evidence.get("net") is not None else None
@@ -122,7 +123,10 @@ def shadow_evidence(store,key,cfg,calendar,now,style_binding):
     rows=[r for r in all_rows(store,*key,"closed") if r.get("mode")=="SHADOW" and r.get("cost_basis")==basis
           and r.get("trading_style")==cfg.get("active_style")
           and (r.get("scalp_variant") or "")==(cfg.get("scalp_variant") or "")
-          and str(r.get("namespace") or "").startswith("active:")
+          and (r.get("virtual_ledger")==cfg["_shadow_ledger"] if cfg.get("_shadow_ledger") else
+               str(r.get("namespace") or "").startswith("active:"))
+          and (not cfg.get("research_entry_variant") or
+               str(r.get("version") or "").endswith(":"+cfg["research_entry_variant"]))
           and first<= (r.get("closed_at") or 0)<end and r["closed_at"]<=now]
     if any(r.get("data_quality")!="COMPLETE" or r.get("net_pnl") is None for r in rows):
         return {"complete":False,"count":len(rows)}

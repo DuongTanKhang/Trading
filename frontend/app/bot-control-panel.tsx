@@ -10,7 +10,7 @@ import {StyleReplay} from "./style-replay";
 import {BotStatus} from "./bot-status";
 import type {Row} from "./learning-types";
 
-export const BOT_TABS=["Entry Scanner","Bot Control","Compare Styles","Risk","Bot Journal","Learning"] as const;
+export const BOT_TABS=["Entry Scanner","Entry Funnel","Bot Control","Compare Styles","Risk","Bot Journal","Learning"] as const;
 export type BotTab=typeof BOT_TABS[number];
 
 const pendingText:Record<string,string>={RISK_BUDGET_REQUIRED:"Chưa nhập ngân sách mỗi giao dịch",
@@ -37,6 +37,9 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
  const [dirty,setDirty]=useState(false);
  const dirtyRef=useRef(false),loadedRevision=useRef<number|null>(null),loadVersion=useRef(0);
  const [learning,setLearning]=useState<Row|null>(null),[journalKind,setJournalKind]=useState("reviews");
+ const [funnel,setFunnel]=useState<Row|null>(null),[funnelDay,setFunnelDay]=useState("");
+ const [funnelStyle,setFunnelStyle]=useState(""),[funnelVariant,setFunnelVariant]=useState(""),[funnelSession,setFunnelSession]=useState("");
+ const isFunnel=tab==="Entry Funnel"||(tab==="Bot Journal"&&journalKind==="funnel");
  const path=(p:string)=>botPath(slot,p);
  useEffect(()=>{
   let active=true;const version=++loadVersion.current;
@@ -48,10 +51,20 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
   return()=>{active=false;};
  },[slot,session,bot?.config_revision]);
  useEffect(()=>{
-  if(tab!=="Bot Journal"&&tab!=="Learning"&&tab!=="Bot Control")return;
+  if(tab!=="Bot Journal"&&tab!=="Entry Funnel"&&tab!=="Learning"&&tab!=="Bot Control")return;
   let active=true;
   const load=()=>{
    if(tab==="Learning"||tab==="Bot Control")botApi<Row>(path("/learning")).then(v=>{if(active)setLearning(v);}).catch(e=>{if(active)setMessage(e.message);});
+   else if(tab==="Entry Funnel"||journalKind==="funnel"){
+    const start=funnelDay?Date.parse(funnelDay+"T00:00:00+07:00"):0;
+    const params=new URLSearchParams();
+    if(start){params.set("start_msc",String(start));params.set("end_msc",String(start+86400000));}
+    if(funnelStyle)params.set("style",funnelStyle);
+    if(funnelVariant)params.set("variant",funnelVariant);
+    if(funnelSession)params.set("session",funnelSession);
+    botApi<Row>(path("/bot/entry-funnel")+(params.size?"?"+params.toString():"")).then(v=>{if(active)setFunnel(v);})
+     .catch(e=>{if(active)setMessage(e.message);});
+   }
    else botApi<RecordPage>(path(journalKind==="reviews"?"/trade-reviews":journalKind==="decisions"?"/bot/decisions":"/trade-journal"))
     .then(v=>{if(active)setPage(v);}).catch(e=>{if(active)setMessage(e.message);});
   };
@@ -64,7 +77,7 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
   window.addEventListener("studio-bot-journal",update);
   setPage(null);load();const timer=setInterval(load,10000);
   return()=>{active=false;clearInterval(timer);window.removeEventListener("studio-bot-journal",update);};
- },[slot,session,tab,journalKind]);
+ },[slot,session,tab,journalKind,funnelDay,funnelStyle,funnelVariant,funnelSession]);
  async function run(p:string,body:unknown){
   setBusy(true);setMessage("");
   try{
@@ -114,20 +127,20 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
   if(!config)return;
   if(style==="LEGACY"){
    edit({...config,active_style:null,style_version:null,management_policy_version:null,compare_styles:false,
-    scalp_variant:null,scalp_confirmation:null,scalp_policy_version:null,daily_target_mode:"OFF",daily_target_value:null,
+   scalp_variant:null,scalp_confirmation:null,scalp_policy_version:null,research_entry_variant:null,daily_target_mode:"OFF",daily_target_value:null,
     version:"mtf-entry-2.0",policy:"DYNAMIC_RISK_V1",mode:"OBSERVE",demo_direct:false,session_policy:"STRICT_DATED",
     context_timeframes:["H4","H1"],setup_timeframe:"H1",entry_timeframes:["M1","M3","M5"]});return;
   }
   const p=envelope?.style_policies?.[style];if(!p)return;
   edit({...config,active_style:style,style_version:p.version,management_policy_version:"position-management-1.0",
-   scalp_variant:null,scalp_confirmation:null,scalp_policy_version:null,
+   scalp_variant:null,scalp_confirmation:null,scalp_policy_version:null,research_entry_variant:null,
    version:"multi-style-3.0",policy:"DYNAMIC_RISK_V1",mode:"OBSERVE",demo_direct:false,session_policy:"STRICT_DATED",
    context_timeframes:p.context_tfs,setup_timeframe:p.setup_tfs[0],entry_timeframes:p.entry_tfs});
  }
  function chooseScalp(value:string){
   if(!config)return;
   const variant=value as ScalpVariant,p=envelope?.scalp_policies?.[variant];
-  edit({...config,scalp_variant:p?variant:null,scalp_policy_version:p?.version||null,
+  edit({...config,research_entry_variant:null,scalp_variant:p?variant:null,scalp_policy_version:p?.version||null,
    scalp_confirmation:p?"SETUP_CLOSE_REQUIRED":null,mode:"OBSERVE",demo_direct:false});
  }
  const saveButton=<button disabled={busy||!config} onClick={save}>Save / Apply · tạm dừng bot</button>;
@@ -150,6 +163,14 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
    </select></label>
     {config.active_style&&<small>Policy {config.style_version} · {config.management_policy_version}
      {" · "}{bot?.calendar_state||"Chờ lịch phiên"}</small>}
+    {config.active_style&&<label>Entry nghiên cứu <select value={config.research_entry_variant||"BASELINE"}
+     onChange={e=>edit({...config,research_entry_variant:e.target.value==="BASELINE"?null:e.target.value,
+       scalp_variant:null,scalp_confirmation:null,scalp_policy_version:null,
+       mode:"OBSERVE",demo_direct:false,compare_styles:false})}>
+     <option value="BASELINE">Baseline hiện tại</option>
+     {(envelope?.research_variants||[]).map(v=><option key={v} value={v}>{v}</option>)}
+    </select></label>}
+    {config.research_entry_variant&&<small>{envelope?.research_entry_version} · chỉ Observe/Shadow, chưa được duyệt Demo.</small>}
     <label>Chính sách phiên <select value={config.session_policy||"STRICT_DATED"}
      onChange={e=>edit({...config,session_policy:e.target.value as BotConfig["session_policy"],mode:"OBSERVE",demo_direct:false})}>
      <option value="STRICT_DATED">Lịch theo ngày đã xác minh</option>
@@ -192,7 +213,7 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
     }}>Chuẩn bị V2 · Observe</button>}
     <label>Mode <select value={config.mode} onChange={e=>edit({...config,mode:e.target.value as BotConfig["mode"],
       demo_direct:e.target.value==="DEMO_AUTO"&&!!config.demo_direct})}>
-     {["OBSERVE","SHADOW","PAUSED",...(!real?["DEMO_AUTO"]:[])].map(m=><option key={m}>{m}</option>)}</select></label>
+     {["OBSERVE","SHADOW","PAUSED",...(!real&&!config.research_entry_variant?["DEMO_AUTO"]:[])].map(m=><option key={m}>{m}</option>)}</select></label>
     {(config.mode==="SHADOW"||config.mode==="DEMO_AUTO")&&<>
      <label>Đơn vị ngân sách <select value={config.risk_mode} onChange={e=>edit({...config,
       risk_mode:e.target.value as BotConfig["risk_mode"],risk_value:null})}>
@@ -249,10 +270,30 @@ export function BotControlPanel({slot,tab,bot,real,focus,session}:{slot:string;t
   </div>}
   {tab==="Risk"&&config&&<><RiskCalculator config={config} setConfig={edit} envelope={envelope||undefined} bot={bot}
    slot={slot} session={session} act={run}/>{saveButton}</>}
-  {tab==="Bot Journal"&&<><div className="qt-actions"><button onClick={()=>setJournalKind("reviews")}>Reviews</button>
+  {(tab==="Bot Journal"||tab==="Entry Funnel")&&<>{tab==="Bot Journal"&&<div className="qt-actions"><button onClick={()=>setJournalKind("reviews")}>Reviews</button>
    <button onClick={()=>setJournalKind("trades")}>Trade journal</button>
-   <button onClick={()=>setJournalKind("decisions")}>Decisions</button></div>
-   {journalKind==="decisions"?<div className="qt-bot-grid">{page?.rows.length?
+   <button onClick={()=>setJournalKind("decisions")}>Decisions</button>
+   <button onClick={()=>setJournalKind("funnel")}>Entry Funnel</button></div>}
+   {isFunnel?<div className="qt-bot-grid">
+    <label>Ngày UTC+7 <input type="date" value={funnelDay} onChange={e=>{
+     setFunnelDay(e.target.value);setFunnelStyle("");setFunnelVariant("");setFunnelSession("");}}/></label>
+    {([["style","Phong cách",funnelStyle,setFunnelStyle],["variant","Biến thể",funnelVariant,setFunnelVariant],
+       ["session","Phiên",funnelSession,setFunnelSession]] as const).map(([field,label,value,set])=>
+     <label key={field}>{label} <select value={value} onChange={e=>set(e.target.value)}>
+      <option value="">Tất cả</option>
+      {(((funnel?.facets as Record<string,string[]>|undefined)?.[field])||[]).map(v=><option key={v} value={v}>{v}</option>)}
+     </select></label>)}
+    <small>Thống kê từ khi bật nhật ký V3.6. Dữ liệu cũ có thể chưa đầy đủ.</small>
+    {Object.entries((funnel?.stages||{}) as Record<string,number>).map(([s,n])=><span key={s}>{s} · {n}</span>)}
+    {((funnel?.reasons||[]) as [string,number][]).map(([r,n])=><span key={r}>
+     {String((funnel?.reason_labels as Record<string,string>|undefined)?.[r]||r)} · {n}</span>)}
+    {((funnel?.events||[]) as Row[]).map(r=><details key={String(r.id)}><summary>
+     {String(r.stage)} · {String(r.reason_vi||r.reason)} · {String(r.timeframe||"—")}</summary>
+     <small>{new Date(Number(r.observed_at_msc)).toLocaleString()} · {String(r.version)}</small>
+     <small>Setup {String(r.setup_id||"—")} · Candidate {String(r.candidate_id||"—")}</small>
+     <small>{String(r.style||"—")} · {String(r.variant||"Baseline")}</small>
+    </details>)}
+   </div>:journalKind==="decisions"?<div className="qt-bot-grid">{page?.rows.length?
     page.rows.map(r=><article className="qt-bot-box" key={String(r.id)}><strong>{String(r.state)}</strong>
      <span>{String(r.reason||"—")} · {String(r.risk_reason||"—")}</span>
      <small>{new Date(Number(r.time)).toLocaleString()} · {String(r.mode)}</small></article>):

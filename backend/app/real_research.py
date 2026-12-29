@@ -72,5 +72,7 @@ def virtual_account(store,key,starting,account,book,bid,ask,profit,now):
         store.append(*key,"virtual-peak",uid,{"virtual_ledger":book.virtual_ledger,"peak":str(peak)})
     cache["peak"]=peak
     if marked<=0:marked=D(0)
-    return (SimpleNamespace(equity=float(marked),margin_free=float(marked),currency=account.currency),
-            {"day_start_equity":float(start),"peak":float(peak),"virtual":True})
+    return (SimpleNamespace(equity=float(marked),margin_free=float(marked),currency=getattr(account,"currency",None)),
+            {"day_start_equity":float(start),"peak":float(peak),"virtual":True,
+             "initial_equity":float(initial),"realized_pnl":float(balance-initial),
+             "floating_pnl":float(marked-balance)})

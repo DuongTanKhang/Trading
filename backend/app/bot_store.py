@@ -12,6 +12,7 @@ DEFAULT = {"mode":"OBSERVE","policy":"DYNAMIC_RISK_V1","context_timeframes":["H4
            "virtual_equity":None,"demo_direct":False,"active_style":None,"style_version":None,
            "management_policy_version":None,"compare_styles":False,
            "scalp_variant":None,"scalp_confirmation":None,"scalp_policy_version":None,
+           "research_entry_variant":None,
            "daily_target_mode":"OFF","daily_target_value":None,"session_policy":"STRICT_DATED"}
 
 def encode(x):
@@ -155,6 +156,12 @@ def validate_config(body, *, real=False):
         if c.get("active_style") not in ("SCALPING","INTRADAY"):
             raise ValueError("DATED_CALENDAR_REQUIRED_FOR_STYLE")
     from .trading_styles import TradingStyle, STYLE_VERSION, MANAGEMENT_VERSION, get_style_policy
+    if c["research_entry_variant"] is not None:
+        from .method_entries import VARIANTS
+        if (c["research_entry_variant"] not in {v for values in VARIANTS.values() for v in values}
+            or not c["active_style"] or c["mode"] not in ("OBSERVE","SHADOW","PAUSED") or c["demo_direct"]
+            or c["scalp_variant"] is not None):
+            raise ValueError("RESEARCH_VARIANT_SHADOW_ONLY")
     if type(c["compare_styles"]) is not bool:raise ValueError("INVALID_COMPARE_STYLES")
     if c["active_style"] is not None:
         try:p=get_style_policy(c["active_style"])

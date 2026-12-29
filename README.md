@@ -17,6 +17,8 @@ Xem [Autonomous Bot Lab V1](docs/AUTONOMOUS_BOT_LAB.md) để sử dụng Entry 
 
 Xem [Trading Studio V3](docs/MULTI_STYLE_TRADING.md) để chọn phong cách, so sánh Shadow và kiểm tra yêu cầu lịch phiên, chi phí.
 
+Xem [Shadow và entry nghiên cứu V3.6](docs/SHADOW_ENTRY_INTELLIGENCE_V3_6.md) để đọc kết quả kiểm tra bốn terminal, sử dụng Entry Funnel và so sánh các biến thể trong replay. Biến thể mới chỉ dành cho Observe/Shadow.
+
 ## Strategy Signals và Insight
 
 Mỗi terminal hiển thị BUY, SELL hoặc WAIT từ engine tương ứng trên nến đã đóng. Chọn **Insight** để xem điều kiện, bằng chứng, mức giá, tham số và trạng thái thực thi riêng. Tín hiệu có thể là Last known khi feed cũ. Insight không bật giao dịch. Xem [hướng dẫn và quy tắc](docs/SIGNAL_INSIGHT.md).

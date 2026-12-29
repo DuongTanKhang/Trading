@@ -2,6 +2,27 @@
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_CEILING
 from math import isfinite
+from enum import Enum
+
+
+class RiskPurpose(str, Enum):
+    BROKER_DEMO_PREFLIGHT = "BROKER_DEMO_PREFLIGHT"
+    SHADOW_SIMULATION = "SHADOW_SIMULATION"
+    REPLAY_RESEARCH = "REPLAY_RESEARCH"
+
+
+def account_permissions(account, ledger, purpose):
+    if not isinstance(purpose, RiskPurpose):return "RISK_PURPOSE_UNVERIFIED"
+    if purpose == RiskPurpose.BROKER_DEMO_PREFLIGHT:
+        if ledger.get("virtual") is True:return "VIRTUAL_ACCOUNT_FORBIDDEN_FOR_EXECUTION"
+        if ledger.get("broker_verified") is not True or getattr(account,"trade_mode",None)!=0:
+            return "DEMO_ACCOUNT_REQUIRED"
+        if getattr(account,"trade_allowed",None) is not True or getattr(account,"trade_expert",None) is not True:
+            return "TRADING_DISABLED"
+    elif purpose in (RiskPurpose.SHADOW_SIMULATION,RiskPurpose.REPLAY_RESEARCH):
+        if ledger.get("virtual") is not True:return "SHADOW_VIRTUAL_LEDGER_REQUIRED"
+    else:return "RISK_PURPOSE_UNVERIFIED"
+    return None
 
 def D(value):
     if value is None or isinstance(value, bool):
@@ -86,15 +107,14 @@ def account_risk_snapshot(cfg,account,ledger):
         return None
 
 
-def risk_gate(cfg,tick,info,account,ledger,now,*,real=False):
+def risk_gate(cfg,tick,info,account,ledger,now,*,purpose=None):
     """Read-only preflight shared by the preview and shadow paths."""
     try:
+        permission=account_permissions(account,ledger,purpose)
+        if permission:return permission
         bid,ask,point,stamp=map(D,(tick.bid,tick.ask,info.point,tick.time_msc))
         eq,free,peak,start=map(D,(account.equity,account.margin_free,ledger["peak"],ledger["day_start_equity"]))
         if min(bid,point,eq,peak,start)<=0 or ask<bid or free<0:return "INVALID_MARKET_OR_ACCOUNT"
-        if not real:
-            if not getattr(account,"trade_allowed",False) or not getattr(account,"trade_expert",False):
-                return "TRADING_DISABLED"
         if not 0<=D(now)-stamp/1000<=D(cfg["max_tick_age_sec"]):return "STALE_TICK"
         if 100*(max(peak,eq)-eq)/max(peak,eq)>=D(cfg["max_drawdown_pct"]):return "DRAWDOWN_LIMIT"
         if 100*(start-eq)/start>=D(cfg.get("max_daily_loss_pct",2)):return "DAILY_LOSS_LIMIT"

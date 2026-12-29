@@ -43,6 +43,8 @@ def check_group(code):
 
 def execution_diagnostics(*, facts, cfg, data, armed, running, real):
     checks=[]
+    shadow=cfg.get("mode")=="SHADOW"
+    observe=cfg.get("mode") in ("OBSERVE","PAUSED")
     def add(code,passed,*,required=True,applicable=True,**details):
         status=("NOT_APPLICABLE" if not applicable else "PASS" if passed is True else
                 "UNKNOWN" if passed is None else "WAIT" if code in (
@@ -52,15 +54,16 @@ def execution_diagnostics(*, facts, cfg, data, armed, running, real):
             "observed":details.get("observed"),"required_value":details.get("required_value"),
             "source":details.get("source"),"observed_at_msc":data.get("updated_at_msc"),
             "scope":data.get("symbol"),"details":details})
-    add("DEMO_ACCOUNT_REQUIRED",False if real else facts.get("demo_verified"))
-    add("BOT_MODE_NOT_DEMO_AUTO",cfg.get("mode")=="DEMO_AUTO")
-    add("NOT_ARMED",armed)
-    add("NOT_RUNNING",running)
+    add("DEMO_ACCOUNT_REQUIRED",False if real else facts.get("demo_verified"),applicable=not shadow and not observe)
+    add("BOT_MODE_NOT_DEMO_AUTO",cfg.get("mode")=="DEMO_AUTO",applicable=not shadow and not observe)
+    add("NOT_ARMED",armed,applicable=not shadow and not observe)
+    add("NOT_RUNNING",running,applicable=not shadow and not observe)
     add("FEED_UNVERIFIED",facts.get("feed_verified"))
-    add("VERSION_NOT_ELIGIBLE",facts.get("version_eligible"))
+    add("VERSION_NOT_ELIGIBLE",facts.get("version_eligible"),applicable=not shadow and not observe)
     add("PROFILE_BINDING_REQUIRED",facts.get("profile_bound"))
     native=cfg.get("session_policy")=="DEMO_NATIVE_SESSION_V1" and not real
-    add("NATIVE_SESSION_UNVERIFIED" if native else "CALENDAR_UNVERIFIED",facts.get("calendar_ok"),reason=facts.get("calendar_reason"),
+    add("NATIVE_SESSION_UNVERIFIED" if native else "CALENDAR_UNVERIFIED",
+        facts.get("simulation_calendar_ok") if shadow else facts.get("calendar_ok"),reason=facts.get("calendar_reason"),
         calendar_detail=facts.get("calendar_detail"))
     add("ENTRY_CONFIRMATION_REQUIRED",data.get("entry_confirmed"))
     add("SETUP_INVALIDATED",data.get("setup_active"))
@@ -74,7 +77,7 @@ def execution_diagnostics(*, facts, cfg, data, armed, running, real):
     add("SPREAD_LIMIT",facts.get("spread_ok"),**spread)
     if native:add("WAIT_SPREAD_WARMUP",facts.get("native_spread_ok"))
     add("COST_MODEL",facts.get("cost_available"),source=facts.get("cost_source"))
-    account_risk=facts.get("account_risk") or {}
+    account_risk=facts.get("simulation_risk" if shadow else "account_risk") or {}
     for code,name in (("DRAWDOWN_LIMIT","drawdown"),("DAILY_LOSS_LIMIT","daily_loss"),
                       ("FREE_MARGIN_LIMIT","free_margin")):
         check=account_risk.get(name) or {}
@@ -82,9 +85,9 @@ def execution_diagnostics(*, facts, cfg, data, armed, running, real):
             required_value=check.get("required_value"),source=check.get("source"))
     add("STOP_FREEZE_AND_MARGIN",True if risk=="READY" else None)
     add("DAILY_ENTRY_LIMIT",False if risk=="DAILY_ENTRY_CAP" else True if risk=="READY" else None)
-    add("POSITION_OR_ORDER_OPEN",facts.get("account_flat"))
-    add("RECONCILIATION_REQUIRED",facts.get("reconciled"))
-    daily=(data.get("daily_target") or {}).get("DEMO") or {}
+    add("POSITION_OR_ORDER_OPEN",facts.get("account_flat"),applicable=not shadow and not observe)
+    add("RECONCILIATION_REQUIRED",facts.get("reconciled"),applicable=not shadow and not observe)
+    daily=(data.get("daily_target") or {}).get("SHADOW" if shadow else "DEMO") or {}
     enabled=cfg.get("daily_target_mode","OFF")!="OFF" or daily.get("state")=="TARGET_REACHED"
     add("DAILY_TARGET",not daily["block_new_entries"] if "block_new_entries" in daily else None,
         applicable=enabled,reason=daily.get("reason") or daily.get("state"))
@@ -93,5 +96,10 @@ def execution_diagnostics(*, facts, cfg, data, armed, running, real):
     result=data.get("broker_result") or {}
     if result.get("status") in ("CHECK_REJECTED","UNKNOWN","SENDING"):
         reason=result["status"]
+    if shadow or observe:
+        for c in checks:
+            if c["status"]=="NOT_APPLICABLE":c["passed"]=None
     return {"reason":reason,"checks":checks,"active_blockers":blockers,
-            "entry_allowed":not blockers and not real,"broker_result":result}
+            "scope":"SIMULATION_READINESS" if shadow else "ANALYSIS_READINESS" if observe else "BROKER_EXECUTION_READINESS",
+            "entry_allowed":not blockers and not real and not shadow and not observe,
+            "simulation_allowed":shadow and not blockers,"broker_result":result}

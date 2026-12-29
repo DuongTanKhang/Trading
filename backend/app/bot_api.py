@@ -388,9 +388,11 @@ def bot(slot:str):
     from dataclasses import asdict
     from .trading_styles import STYLE_POLICIES
     from .scalp_policy import SCALP_POLICIES
+    from .method_entries import VARIANTS,VERSION as METHOD_VERSION
     return {"snapshot":snapshot(slot,key,view),"config":cfg,
             "style_policies":{s.value:asdict(p) for s,p in STYLE_POLICIES.items()},
             "scalp_policies":{name:asdict(p) for name,p in SCALP_POLICIES.items()},
+            "research_variants":list(VARIANTS.get(slot,())),"research_entry_version":METHOD_VERSION,
             "demo_validation":"DIRECT_DEMO_ENABLED" if cfg.get("demo_direct") and not cfg.get("scalp_variant") else
                 ("APPROVED_FOR_DEMO" if strategy_versions.demo_eligible(store,*key,cfg)
                  else "STYLE_VALIDATION_PENDING") if cfg.get("active_style") else
@@ -413,6 +415,10 @@ def save_config(slot:str,body:ConfigBody,request:Request):
         if p and p.get("binding"):
             values.update(profile_binding=p["binding"],cost_model=p["cost"]["model"])
         cfg=validate_config(values,real=real)
+        if cfg.get("research_entry_variant"):
+            from .method_entries import VARIANTS
+            if cfg["research_entry_variant"] not in VARIANTS.get(slot,()):
+                raise ValueError("RESEARCH_VARIANT_METHOD_MISMATCH")
         if cfg.get("session_policy")=="DEMO_NATIVE_SESSION_V1":
             if real or not view.get("demo_verified") or view.get("account_mode")!="DEMO":
                 raise ValueError("VERIFIED_DEMO_REQUIRED")
@@ -507,6 +513,19 @@ def candidates(slot:str,limit:int=Query(50,ge=1,le=200),cursor:int=Query(0,ge=0)
 def decisions(slot:str,limit:int=Query(50,ge=1,le=200),cursor:int=Query(0,ge=0)):
     return page(slot,"decision",limit,cursor)
 
+@router.get("/api/demo/{slot}/bot/entry-funnel")
+def entry_funnel(slot:str,start_msc:int|None=None,end_msc:int|None=None,limit:int=Query(100,ge=1,le=200),
+                 style:str|None=None,variant:str|None=None,session:str|None=None):
+    from datetime import datetime,timezone,timedelta
+    from .entry_funnel import report
+    key,_,_,store=scope(slot)
+    tz=timezone(timedelta(hours=7))
+    now=datetime.now(tz)
+    start=int(now.replace(hour=0,minute=0,second=0,microsecond=0).timestamp()*1000) if start_msc is None else start_msc
+    end=int(now.timestamp()*1000)+1 if end_msc is None else end_msc
+    if start<0 or end<=start or end-start>7*86400000:raise HTTPException(422,"INVALID_FUNNEL_RANGE")
+    return report(store,key,start,end,limit=limit,style=style,variant=variant,session=session)
+
 @router.get("/api/demo/{slot}/trade-plans")
 def plans(slot:str,limit:int=Query(50,ge=1,le=200),cursor:int=Query(0,ge=0)):
     return page(slot,"plan",limit,cursor)
@@ -568,6 +587,7 @@ class StyleReplayBody(BaseModel):
     execution_delay_msc:int=Field(default=0,ge=0,le=60000)
     max_quote_age_msc:int=Field(default=10000,gt=0,le=60000)
     compare_management:bool=False
+    compare_entry_variants:bool=False
 
 
 def replay_dataset(row, timeframe):
@@ -600,7 +620,7 @@ def replay_styles_api(body:StyleReplayBody,request:Request):
             costs=body.costs,calendar_data=body.calendar,equity=body.initial_equity,risk_mode=body.risk_mode,
             risk_value=body.risk_value,hard_risk_pct=body.hard_risk_pct,bar_delay_msc=body.bar_delay_msc,
             execution_delay_msc=body.execution_delay_msc,max_quote_age_msc=body.max_quote_age_msc,
-            compare_management=body.compare_management)
+            compare_management=body.compare_management,compare_entry_variants=body.compare_entry_variants)
     except (KeyError,ValueError,TypeError,ArithmeticError) as exc:
         raise HTTPException(422,str(exc)) from None
     finally:_replay_slot.release()
@@ -662,6 +682,7 @@ def approve_style(slot:str,body:LearnBody,request:Request):
         raise HTTPException(409,"FLAT_PAUSED_ACCOUNT_REQUIRED")
     from .style_research import binding
     cfg=store.config(*key)
+    if cfg.get("research_entry_variant"):raise HTTPException(409,"RESEARCH_VARIANT_SHADOW_ONLY")
     report=store.get(*key,"style-evaluation",body.reference)
     if (not cfg.get("active_style") or not report or report.get("status")!="READY_FOR_REVIEW"
         or report.get("binding")!=binding(*key,cfg)):

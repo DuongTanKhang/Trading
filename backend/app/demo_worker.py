@@ -115,6 +115,7 @@ def attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,*,plan=None,si
 
 def _attempt_open(mt,slot,cfg,bars,target,account,tick,info,ledger,*,plan=None,size=None,valid=None,normalize_tick=None):
     # A single account is dedicated to its strategy. Never alter another position/order.
+    if ledger.get("virtual") is True:raise RuntimeError("VIRTUAL_ACCOUNT_FORBIDDEN_FOR_EXECUTION")
     if not target or stop_requested():return
     account=require_demo(mt,cfg)
     if plan:

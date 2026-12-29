@@ -11,7 +11,9 @@ def binding(scope, slot, symbol, cfg):
         cfg.get("version"), cfg.get("style_version"), cfg.get("management_policy_version"),
         cfg.get("profile_binding"), cfg.get("cost_model"), cfg.get("risk_mode"), cfg.get("risk_value"))
     if cfg.get("scalp_variant"):
-        return stable_id(base,cfg["scalp_variant"],cfg.get("scalp_policy_version"),cfg.get("scalp_confirmation"))
+        base=stable_id(base,cfg["scalp_variant"],cfg.get("scalp_policy_version"),cfg.get("scalp_confirmation"))
+    if cfg.get("research_entry_variant"):
+        base=stable_id(base,"method-entry-research-1.0",cfg["research_entry_variant"])
     return base
 
 
@@ -34,6 +36,8 @@ def summarize(rows):
                 if any(r.get("mae_observed") is not None for r in rows) else None,
             "mfe_observed":mean([r["mfe_observed"] for r in rows if r.get("mfe_observed") is not None])
                 if any(r.get("mfe_observed") is not None for r in rows) else None,
+            "mean_cost_to_reward":mean([float(D(r["cost_to_reward"])) for r in rows if r.get("cost_to_reward") is not None])
+                if any(r.get("cost_to_reward") is not None for r in rows) else None,
             "stress_additional_cost_r":{str(c):mean(rs)-c for c in (.1,.25,.5)}}
 
 
@@ -45,7 +49,7 @@ def insights(store,scope,slot,symbol):
         if not r.get("trading_style"):continue
         key=(r["trading_style"],r.get("mode"),r.get("version"),r.get("cost_basis"),r.get("data_quality"),
              r.get("scalp_variant") or "LEGACY",(r.get("entry_evidence") or {}).get("confirmation"),
-             r.get("management_policy_version"))
+             r.get("management_policy_version"),r.get("shadow_execution_version") or "LEGACY")
         groups.setdefault(key,[]).append(r)
     out=[]
     for key,part in groups.items():
@@ -53,6 +57,7 @@ def insights(store,scope,slot,symbol):
         setups=Counter(r.get("setup_timeframe","UNKNOWN") for r in part)
         out.append({"style":key[0],"mode":key[1],"version":key[2],"cost_basis":key[3],
                     "quality":key[4],"scalp_variant":key[5],"confirmation":key[6],
+                    "shadow_execution_version":key[8],
                     "management_policy_version":key[7],"metrics":summarize(part),"setup_timeframes":dict(setups),
                     "entry_timeframes":dict(Counter(r.get("entry_timeframe","UNKNOWN") for r in part))})
     decisions=all_rows(store,scope,slot,symbol,"decision")

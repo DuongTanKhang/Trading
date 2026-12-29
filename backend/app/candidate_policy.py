@@ -9,14 +9,17 @@ def ranked_choices(choices, votes):
     for item in choices:
         candidate,zone,reaction,rows,config,runtime=item
         direction=1 if candidate.direction=="BUY" else -1
-        if getattr(candidate,"scalp_variant",""):
+        method_research=getattr(candidate,"entry_rule_version","")=="method-entry-research-1.0"
+        if getattr(candidate,"scalp_variant","") or method_research:
             if not candidate.entry_confirmation_id:continue
         elif direction not in votes or -direction in votes:continue
         if runtime.status not in ("TRIGGERED","CONFIRMED"):continue
         if not all(c.get("passed") is True for c in candidate.conditions if c.get("required",True)):continue
-        if getattr(candidate,"scalp_variant",""):
+        if getattr(candidate,"scalp_variant","") or method_research:
+            from .trading_styles import get_style_policy
+            entry_tfs=get_style_policy(candidate.trading_style).entry_tfs if candidate.trading_style else ("M1","M3","M5")
             rank=(candidate.entry_evidence.get("closed_at_msc",0),
-                  config["setup_timeframe"]=="M5", -("M1","M3","M5").index(candidate.entry_timeframe),candidate.id)
+                  config["setup_timeframe"]=="M5", -entry_tfs.index(candidate.entry_timeframe),candidate.id)
             eligible.append((rank,item));continue
         # Confirmation, causal entry recency, then fixed timeframe tie-breaks.
         if getattr(candidate,"trading_style",""):

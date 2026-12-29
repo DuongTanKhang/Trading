@@ -220,12 +220,13 @@ class ScalpTests(unittest.TestCase):
                                   cal,130000,"DEMO",e,200)["target"],"2")
 
     def test_broker_day_loss_guard_cannot_relax_utc_guard(self):
-        from app.position_sizing import risk_gate
+        from app.position_sizing import risk_gate,RiskPurpose
         cfg={"max_tick_age_sec":10,"max_spread_points":10,"max_drawdown_pct":10,
              "max_daily_loss_pct":2,"min_free_margin":0,"broker_day_start_equity":110}
         acct=NS(equity=105,margin_free=100,trade_allowed=True,trade_expert=True)
         tick=NS(bid=100,ask=100.01,time_msc=100000)
-        self.assertEqual(risk_gate(cfg,tick,NS(point=.01),acct,{"peak":110,"day_start_equity":100},100),
+        self.assertEqual(risk_gate(cfg,tick,NS(point=.01),acct,{"peak":110,"day_start_equity":100,"virtual":True},100,
+                                   purpose=RiskPurpose.SHADOW_SIMULATION),
                          "BROKER_DAY_LOSS_LIMIT")
 
     def test_demo_evidence_ignores_manual_and_floating(self):

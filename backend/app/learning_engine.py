@@ -26,7 +26,7 @@ def eligible_rows(store,scope,slot,symbol,version):
 
 def capture(store,scope,slot,symbol,candidate,zone,reaction,frames,config,now,bid,ask):
     # Save the precise causal inputs only when a candidate is emitted.
-    keep=100 if config.get("scalp_variant") else max(12,int(config.get("_lookback",3))+2)
+    keep=300 if config.get("research_entry_variant") else 100 if config.get("scalp_variant") else max(12,int(config.get("_lookback",3))+2)
     packed={}
     for tf,frame in frames.items():
         if frame.get("state")=="READY":
@@ -47,6 +47,16 @@ def replay(data,slot,symbol):
                                      b.get("normalized_time_msc"),b.get("source_session"),
                                      b.get("verification_status","UNVERIFIED")))
             frames[tf]={"state":"READY","bars":tuple(bars)}
+        if data["config"].get("research_entry_variant"):
+            from .method_entries import MethodSetup
+            from .method_runtime import confirmed_choice
+            cfg=data["config"]
+            setup=MethodSetup(**cfg["research_setup"])
+            for tf in ("M1","M3","M5","M15","M30","H1"):
+                choice,_=confirmed_choice(setup,tf,frames.get(tf,{}),data["now"],data["bid"],data["ask"],
+                                          symbol,"","",setup.timeframe,{})
+                if choice and choice[0].id==data["candidate_id"]:return True
+            return False
         rows=scan(slot=slot,symbol=symbol,zone=zone,reaction=data["reaction"],frames=frames,
                   config=data["config"],now=data["now"],bid=data["bid"],ask=data["ask"])
         return any(r["candidate"] and r["candidate"].id==data["candidate_id"] for r in rows)

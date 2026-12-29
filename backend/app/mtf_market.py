@@ -81,7 +81,11 @@ class MarketCache:
                         gaps=sum(not adjacent(a["time"],b["time"],seconds) for a,b in zip(valid,valid[1:]))
                         gaps+=int(not adjacent(valid[-1]["time"],opening,seconds))
                     candles = bars_from_rates(raw, info)
-                    known = tuple(KnownBar(tf, b["time"], b["time"]+seconds*1000, now, c,
+                    previous = {b.opened_at_msc:b for b in cached["bars"]} if cached else {}
+                    def observed_at(row,candle):
+                        old=previous.get(row["time"])
+                        return old.available_at_msc if old and old.candle==candle else now
+                    known = tuple(KnownBar(tf, b["time"], b["time"]+seconds*1000, observed_at(b,c), c,
                                   b["time"]+time_offset_ms if time_offset_ms is not None else None,
                                   source_session=source_session(calendar,b["time"]) if calendar is not ... else None,
                                   verification_status="OBSERVED_WITH_GAPS" if gaps else

@@ -249,6 +249,13 @@ class StyleTests(unittest.TestCase):
             calendar_data=None,equity=100,risk_mode="MONEY",risk_value=1,hard_risk_pct=1)
         self.assertEqual(len(r),12)
         self.assertTrue(all(x["metrics"]["count"]==0 for x in r))
+        compared=replay_styles(symbol="X",datasets={},events=[{"tick_msc":5000,"received_at_msc":5000,"bid":99,"ask":100}],
+            spec={"tick_size":1,"point":1,"stops_level":0,"freeze_level":0,"volume_min":1,"volume_step":1,
+                  "volume_max":2,"money_per_price_unit_per_lot":1,"margin_per_lot":1},
+            costs={"verified":True,"commission_per_lot":0,"fee_per_lot":0,"swap_reserve_per_lot":0,"slippage_ticks":0},
+            calendar_data=None,equity=100,risk_mode="MONEY",risk_value=1,hard_risk_pct=1,compare_entry_variants=True)
+        self.assertEqual(len(compared),36)
+        self.assertEqual(len({(x["method"],x["style"],x["entry_variant"]) for x in compared}),36)
 
     def test_management_variants_keep_unknown_open(self):
         pos={"id":"p","direction":1,"entry":100,"sl":95,"tp":115,"volume":1,"opened":1000,

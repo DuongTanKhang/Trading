@@ -9,6 +9,7 @@ export type BotConfig={mode:BotMode;policy:"LEGACY_FIXED"|"DYNAMIC_RISK_V1";cont
  demo_direct?:boolean;
  active_style?:TradingStyle|null;style_version?:string|null;management_policy_version?:string|null;compare_styles?:boolean;
  scalp_variant?:ScalpVariant|null;scalp_confirmation?:ScalpConfirmation|null;scalp_policy_version?:string|null;
+ research_entry_variant?:string|null;
  daily_target_mode?:"OFF"|"MONEY"|"EQUITY_PERCENT";daily_target_value?:string|number|null;
  setup_timeframe:string;entry_timeframes:string[];risk_mode:"MONEY"|"EQUITY_PERCENT";risk_value:string|number|null;
  cost_model:null|{verified:boolean;demo_assumption?:boolean;commission_per_lot:string|number;fee_per_lot:string|number;
@@ -22,6 +23,9 @@ export type ScanRow={timeframe:string;state:string;reason:string;candidate:Candi
 export type Plan={id:string;direction:string;symbol:string;entry_timeframe:string;expected_entry:number;
  stop_loss:number;take_profit:number;valid_until_msc:number;zone_id:string};
 export type BotSnapshot={slot:string;symbol:string;stream_id:string;stream_epoch:number;generation:number;
+ simulation_equity?:{equity:number;currency?:string;peak:number;day_start_equity:number;
+  realized_pnl?:number;floating_pnl?:number}|null;
+ simulation_risk?:Record<string,unknown>|null;broker_risk?:Record<string,unknown>|null;
  control_state?:string;stop_reason?:string|null;entry_state?:string;execution_id?:string;
  calendar_verification?:string;active_blockers?:ExecutionCheck[];spread_snapshot?:Record<string,unknown>|null;
  session_policy?:"STRICT_DATED"|"DEMO_NATIVE_SESSION_V1";
@@ -70,5 +74,5 @@ export type ResearchEnvelope={profile:ResearchProfile|null;time_verification?:{s
  spread_snapshot?:{price:string;points:string;ticks:string;bps:string;legacy_equivalent_bps:string}|null};
 export type BotEnvelope={snapshot:BotSnapshot|null;config:BotConfig;currency:string|null;equity:number|null;
  balance:number|null;real_read_only:boolean;demo_validation?:string;style_policies?:Record<TradingStyle,StylePolicy>;
- scalp_policies?:Record<ScalpVariant,{version:string}>};
+ scalp_policies?:Record<ScalpVariant,{version:string}>;research_variants?:string[];research_entry_version?:string};
 export type RecordPage={rows:Record<string,unknown>[];next_cursor:number|null};

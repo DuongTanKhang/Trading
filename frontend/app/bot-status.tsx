@@ -21,6 +21,10 @@ export function BotStatus({bot,compact=false}:{bot?:BotSnapshot;compact?:boolean
  return <div className={compact?"qt-feed":"qt-bot-box"} role="status">
   <span>Bot · {botControlLabel(current)}</span>
   <span>Entry · {current?entryLabel(current):"Chưa có dữ liệu mới"}</span>
+  {!compact&&current?.simulation_equity&&<small>Vốn mô phỏng · {current.simulation_equity.equity} {current.simulation_equity.currency}
+   {" · "}Đỉnh {current.simulation_equity.peak} · Đầu ngày {current.simulation_equity.day_start_equity}</small>}
+  {!compact&&current?.simulation_equity&&<small>P&L mô phỏng đã đóng · {current.simulation_equity.realized_pnl??"—"}
+   {" · "}Đang mở · {current.simulation_equity.floating_pnl??"—"}</small>}
   {current?.stop_reason&&<small>Lý do dừng gần nhất · {current.stop_reason}</small>}
   {!compact&&Object.entries(current?.frame_reasons||{}).map(([tf,reason])=><small key={tf}>
    {tf} · {frameLabels[reason]||reason}</small>)}

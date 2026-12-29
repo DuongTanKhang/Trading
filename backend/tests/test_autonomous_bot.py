@@ -46,14 +46,16 @@ class BotTests(unittest.TestCase):
                           ).reason,"READY")
 
     def test_risk_gate_and_version_scope(self):
-        from app.position_sizing import risk_gate
+        from app.position_sizing import risk_gate,RiskPurpose
         _,cfg,_,_,account,tick,info,ledger=self.execution_fixture()
         now=tick.time_msc/1000
-        self.assertIsNone(risk_gate(cfg,tick,info,account,ledger,now))
-        self.assertEqual(risk_gate(cfg,NS(bid=100,ask=101,time_msc=tick.time_msc),info,account,ledger,now),
+        ledger={**ledger,"virtual":True}
+        purpose=RiskPurpose.SHADOW_SIMULATION
+        self.assertIsNone(risk_gate(cfg,tick,info,account,ledger,now,purpose=purpose))
+        self.assertEqual(risk_gate(cfg,NS(bid=100,ask=101,time_msc=tick.time_msc),info,account,ledger,now,purpose=purpose),
                          "SPREAD_LIMIT")
-        self.assertEqual(risk_gate(cfg,tick,info,account,{**ledger,"peak":20000},now),"DRAWDOWN_LIMIT")
-        self.assertEqual(risk_gate(cfg,tick,info,account,{},now),"RISK_STATE_UNAVAILABLE")
+        self.assertEqual(risk_gate(cfg,tick,info,account,{**ledger,"peak":20000},now,purpose=purpose),"DRAWDOWN_LIMIT")
+        self.assertEqual(risk_gate(cfg,tick,info,account,{"virtual":True},now,purpose=purpose),"RISK_STATE_UNAVAILABLE")
         params={"lookback":5}
         self.assertNotEqual(strategy_versions.version_id("smc","base",params,"a","X"),
                             strategy_versions.version_id("smc","base",params,"b","X"))
@@ -215,7 +217,8 @@ class BotTests(unittest.TestCase):
         plan=build_plan(c,scope=self.key[0],slot="smc",now=1800000,info=info,bid=104,ask=104.01,
                         target_r=2,setup_active=True)
         book=ShadowBook(self.store,*self.key)
-        size=NS(volume=D(".01"),estimated_loss=D(5))
+        book.virtual_ledger="virtual-test"
+        size=NS(volume=D(".01"),estimated_loss=D(5),estimated_margin=D(1),effective_budget=D(5),reason="READY")
         book.start(plan,size,1800000,"cohort",.01)
         from dataclasses import replace
         book.start(replace(plan,id="other-plan",setup_id="other-setup"),size,1800000,"cohort",.01,1)
@@ -384,7 +387,7 @@ class BotTests(unittest.TestCase):
             snap=market.read("smc","bot")
             self.assertIsNotNone(snap.get("risk"),str(snap))
             self.assertEqual(snap["risk"]["reason"],"READY")
-            self.assertEqual(snap["state"],"ENTRY_CANDIDATE")
+            self.assertEqual(snap["state"],"SHADOW_OPENED")
             self.assertEqual(len(self.store.page(*self.key,"journey")["rows"]),1)
             mt.order_check.assert_not_called();mt.order_send.assert_not_called()
             from app.real_research import ReadOnlyEstimator, research_limits, research_account
@@ -392,7 +395,7 @@ class BotTests(unittest.TestCase):
             real_store=BotStore(self.root/"real.sqlite")
             limits={**research_limits(self.key[2]),"risk_profiles":{self.key[2]:cfg["risk_profiles"]["X"]}}
             real_binding=profile_binding(limits,self.key[2],self.key[0],info)
-            real_store.save_config(*self.key,0,{**config,"profile_binding":real_binding})
+            real_store.save_config(*self.key,0,{**config,"profile_binding":real_binding,"virtual_equity":1000})
             estimator=ReadOnlyEstimator(NS(_mt=mt,calculate_profit=mt.order_calc_profit,
                                            calculate_margin=mt.order_calc_margin))
             self.assertFalse(hasattr(estimator,"order_send"))
@@ -453,6 +456,62 @@ class BotTests(unittest.TestCase):
             self.assertEqual(snap["risk"]["reason"],"READY")
             self.assertEqual(snap["selection_policy"],"causal-method-policy-2.0")
             mt.order_check.assert_not_called();mt.order_send.assert_not_called()
+        finally:bot.close("smc")
+
+    def test_styled_shadow_runtime_with_disabled_terminal_permissions(self):
+        from app.autonomous_bot import BotRuntime
+        from app.trading_styles import style_config
+        from app.session_calendar import BrokerCalendar,Session
+        from dataclasses import replace
+        _,zone,reaction,frames,_,_=self.candidate()
+        now=int(time.time()*1000)
+        delta=now//60000*60000-1800000
+        frames={tf:{**f,"opening":now//3600000*3600000,
+            "bars":tuple(replace(b,opened_at_msc=b.opened_at_msc+delta,
+                closed_at_msc=b.closed_at_msc+delta,available_at_msc=now-1) for b in f["bars"])}
+            for tf,f in frames.items()}
+        for tf in ("H4","H1","M30","M15"):frames[tf]={**frames["M1"]}
+        scalp_bars=list(frames["M5"]["bars"])
+        scalp_bars[-2]=replace(scalp_bars[-2],candle=replace(scalp_bars[-2].candle,low=94))
+        frames["M5"]={**frames["M5"],"bars":tuple(scalp_bars)}
+        zone=replace(zone,context={**zone.context,"structure":[
+            {"kind":"BOS","confirmed_at":"2026-12-28T00:00:00Z"},{"kind":"EQH","price":110}]})
+        rt=NS(zone=zone,status="CONFIRMED",triggered_at_msc=frames["M1"]["bars"][-1].closed_at_msc-1000,
+              closed_signal_id="sig")
+        engine=NS(planner=NS(params={}),suspend=Mock(),
+                  events=[{"zone_id":zone.id,"phase":"TRIGGERED","id":"reaction"}])
+        mt,cfg,_,_,account,_,info,ledger=self.execution_fixture()
+        account.trade_allowed=account.trade_expert=False
+        info.chart_mode=0
+        mt.order_calc_profit=lambda typ,s,v,e,x:(x-e)*v*10
+        base={**cfg,"risk_profiles":{self.key[2]:cfg["risk_profiles"]["X"]},
+            "_replay_spread_binding":{"spread_scope":"test","fingerprint":"test"},
+            "spread_observations":{"scope":"test","fingerprint":"test","source":"OBSERVED_BID_ASK",
+                "count":20,"coverage_ms":6000,"p95_bps":2,"session_start_msc":now-60000,
+                "session_end_msc":now+60000,"observed_at_msc":now-1,"last_tick_msc":now-2}}
+        binding=profile_binding(base,self.key[2],self.key[0],info)
+        settings=validate_config({**DEFAULT,**style_config("SCALPING"),"mode":"SHADOW",
+            "risk_value":20,"cost_model":cfg["cost_model"],"profile_binding":binding})
+        self.store.save_config(*self.key,0,settings)
+        cal=BrokerCalendar("TEST",0,0,now+86400000,(Session("test",0,now+86400000),),{})
+        bot=BotRuntime(store=self.store)
+        def update(**kwargs):
+            bot.registry.engines={"H1":engine}
+            return ({"M15":{"state":"READY","direction":1}},[1],{},[("M5",engine,rt)])
+        execute=Mock(side_effect=AssertionError("Shadow cannot execute"))
+        try:
+            with patch.object(bot.registry,"update",side_effect=update), \
+                 patch("app.autonomous_bot.MarketCache.refresh",return_value=frames), \
+                 patch("app.session_calendar.calendar_status",return_value=(cal,"VERIFIED_DATED")):
+                bot.step(slot=self.key[1],account_key=self.key[0],symbol=self.key[2],stream="s",epoch=1,
+                    display_generation=0,read=Mock(),info=info,
+                    tick=NS(bid=104,ask=104.01,last=104,time_msc=now),account=account,ledger=ledger,
+                    base=base,live=True,mt=mt,execute=execute)
+            snap=market.read("smc","bot")
+            self.assertEqual(snap["state"],"SHADOW_OPENED",snap)
+            self.assertEqual(len(self.store.page(*self.key,"journey")["rows"]),1)
+            self.assertNotIn("NOT_ARMED",{x["code"] for x in snap["active_blockers"]})
+            execute.assert_not_called();mt.order_check.assert_not_called();mt.order_send.assert_not_called()
         finally:bot.close("smc")
 
     def execution_fixture(self):

@@ -31,6 +31,7 @@ def approved(store,scope,slot,symbol,version):
 
 def demo_eligible(store,scope,slot,symbol,cfg):
     """Direct demo is a separate opt-in, never a strategy approval."""
+    if cfg.get("research_entry_variant"):return False
     if cfg.get("scalp_variant"):
         if cfg.get("mode")!="DEMO_AUTO" or cfg.get("policy")!="DYNAMIC_RISK_V1":return False
         from .scalp_policy import scalp_policy

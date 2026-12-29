@@ -78,14 +78,16 @@ class V2Tests(unittest.TestCase):
                          "M1_TIME_EVIDENCE_UNAVAILABLE")
 
     def test_real_research_still_checks_quote_limits(self):
+        from app.position_sizing import RiskPurpose
         cfg={"max_tick_age_sec":10,"max_spread_points":5,"max_drawdown_pct":5,
              "max_daily_loss_pct":2,"min_free_margin":0}
         tick=NS(bid=100,ask=100.02,time_msc=100000)
         account=NS(equity=20,margin_free=20)
-        ledger={"peak":20,"day_start_equity":20}
-        self.assertIsNone(risk_gate(cfg,tick,NS(point=.01,trade_tick_size=.01),account,ledger,100,real=True))
-        self.assertEqual(risk_gate(cfg,tick,NS(point=.001,trade_tick_size=.01),account,ledger,100,real=True),"SPREAD_LIMIT")
-        self.assertEqual(risk_gate(cfg,tick,NS(point=.01,trade_tick_size=.01),account,ledger,111,real=True),"STALE_TICK")
+        ledger={"peak":20,"day_start_equity":20,"virtual":True}
+        purpose=RiskPurpose.SHADOW_SIMULATION
+        self.assertIsNone(risk_gate(cfg,tick,NS(point=.01,trade_tick_size=.01),account,ledger,100,purpose=purpose))
+        self.assertEqual(risk_gate(cfg,tick,NS(point=.001,trade_tick_size=.01),account,ledger,100,purpose=purpose),"SPREAD_LIMIT")
+        self.assertEqual(risk_gate(cfg,tick,NS(point=.01,trade_tick_size=.01),account,ledger,111,purpose=purpose),"STALE_TICK")
 
     def test_legacy_control_cannot_start_execution(self):
         from fastapi.testclient import TestClient

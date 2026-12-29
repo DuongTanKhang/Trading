@@ -96,7 +96,7 @@ def pack_frames(datasets, calendar, now, delay):
 
 def replay_styles(*, symbol, datasets, events, spec, costs, calendar_data, equity, risk_mode, risk_value,
                   hard_risk_pct, bar_delay_msc=0, compare_management=False,
-                  execution_delay_msc=0, max_quote_age_msc=10000):
+                  execution_delay_msc=0, max_quote_age_msc=10000, compare_entry_variants=False):
     """Return twelve independent books. Events must contain observed bid/ask and receipt times."""
     if (not events or len(events)>5000 or bar_delay_msc<0 or not 0<=execution_delay_msc<=60000
         or not 0<max_quote_age_msc<=60000):raise ValueError("OBSERVED_QUOTES_REQUIRED")
@@ -146,22 +146,51 @@ def replay_styles(*, symbol, datasets, events, spec, costs, calendar_data, equit
         bucket=bisect_right(boundaries,now)
         representative[bucket]=now
         return cached_frames(bucket)
+    from .method_entries import VARIANTS, discover_setups, hybrid_setups
+    from .method_runtime import confirmed_choice
+    @lru_cache(maxsize=128)
+    def cached_setups(slot,variant,tf,available_at):
+        # This cache is populated from the frame visible at the current quote.
+        frame=research_frames[tf]
+        return discover_setups(slot,variant,tf,frame["bars"],available_at,info.point)
+    research_frames={}
+    def research_setups(slot,variant,tf,frames,now):
+        frame=frames.get(tf,{})
+        if frame.get("state")!="READY" or not frame.get("bars"):return []
+        research_frames[tf]=frame
+        stamp=frame["bars"][-1].available_at_msc
+        if slot!="hybrid":return cached_setups(slot,variant,tf,stamp)
+        children=[s for method in ("wyckoff","smc","elliott") for v in VARIANTS[method]
+                  for s in cached_setups(method,v,tf,stamp)]
+        return hybrid_setups(variant,children,tf,now,2*TIMEFRAMES[tf]*1000)
     results=[]
     for slot in IDS:
-        for style in TradingStyle:
+        cohorts=((style,variant) for style in TradingStyle
+                 for variant in ((None,*VARIANTS[slot]) if compare_entry_variants else (None,)))
+        for style,variant in cohorts:
             p=get_style_policy(style)
             params=validate_params(slot,{})
             registry=SetupRegistry(MemoryReactions())
             balance=initial;position=None;trades=[];skips={};attempted=set();entries=[];pending=None
+            coverage={"quotes":len(quotes),"fresh_in_session":0,"frames_ready":0,"selected_candidates":0,
+                      "simulated_entries":0,"incomplete_paths":0}
+            ledger_unverified=False
             for quote_index,(stamp,now,bid,ask) in enumerate(quotes):
+                if position and quote_index and stamp-quotes[quote_index-1][0]>max_quote_age_msc:
+                    position["gap"]=True
                 if now-stamp>max_quote_age_msc:
+                    if position:position["gap"]=True
                     skips["STALE_QUOTE"]=skips.get("STALE_QUOTE",0)+1;pending=None;continue
                 if not calendar or not calendar.session_at(now):
+                    if position:position["gap"]=True
                     reason="CALENDAR_UNVERIFIED_OR_CLOSED";skips[reason]=skips.get(reason,0)+1;pending=None;continue
+                coverage["fresh_in_session"]+=1
                 frames=frames_at(now)
                 if position:
                     d=position["direction"];price=bid if d==1 else ask
                     sl,tp=position["sl"],position["tp"]
+                    move=(price-position["entry"])*d
+                    position["mae"]=min(position["mae"],move);position["mfe"]=max(position["mfe"],move)
                     reason="STOP_LOSS" if (price-sl)*d<=0 else "TAKE_PROFIT" if (price-tp)*d>=0 else None
                     if not reason:
                         invalid,evidence,_=observed_structure(frames,p.management_tfs,d,position["invalidation"],
@@ -171,6 +200,12 @@ def replay_styles(*, symbol, datasets, events, spec, costs, calendar_data, equit
                             position["opened"],position["deadline"],position["cutoff"],invalid,evidence))
                         if decision.kind=="EXIT_REMAINDER":reason=decision.reason
                     if reason:
+                        if position.get("gap"):
+                            trades.append({"id":position["id"],"candidate_id":position["candidate_id"],
+                                "opened":position["opened"],"closed_at":now,"exit_reason":"PATH_UNVERIFIED",
+                                "net_pnl":None,"initial_risk":str(position["risk"]),"data_quality":"INCOMPLETE"})
+                            coverage["incomplete_paths"]+=1;ledger_unverified=True
+                            position=None;continue
                         slip=D(costs["slippage_ticks"])*D(info.trade_tick_size)
                         exit_price=D(price)-d*slip
                         fee=(D(costs["commission_per_lot"])+D(costs["fee_per_lot"]))*position["volume"]
@@ -180,19 +215,33 @@ def replay_styles(*, symbol, datasets, events, spec, costs, calendar_data, equit
                         trades.append({"id":position["id"],"candidate_id":position["candidate_id"],
                             "opened":position["opened"],"closed_at":now,"exit_reason":reason,
                             "net_pnl":str(net),"initial_risk":str(position["risk"]),
-                            "mae_observed":position["mae"],"mfe_observed":position["mfe"]})
+                            "mae_observed":position["mae"],"mfe_observed":position["mfe"],
+                            "cost_to_reward":position["cost_to_reward"],"data_quality":"COMPLETE"})
                         position=None
-                    else:
-                        move=(price-position["entry"])*d
-                        position["mae"]=min(position["mae"],move);position["mfe"]=max(position["mfe"],move)
-                if not all(frames.get(t,{}).get("state")=="READY" for t in p.context_tfs):pending=None;continue
+                if ledger_unverified:
+                    skips["LEDGER_UNVERIFIED"]=skips.get("LEDGER_UNVERIFIED",0)+1;continue
+                context_tfs=("M15",) if variant and style==TradingStyle.SCALPING else p.context_tfs
+                if not all(frames.get(t,{}).get("state")=="READY" for t in context_tfs):pending=None;continue
+                coverage["frames_ready"]+=1
                 matrix,votes,setups,active=registry.update(slot=slot,account="research",symbol=symbol,
                     stream="replay",epoch=0,revision=0,params=params,
                     point=info.point,frames=frames,context_tfs=p.context_tfs,setup_tfs=p.setup_tfs,
                     now=now,source=stamp,price=bid,basis="bid",style=style.value,namespace="replay")
                 if position:pending=None;continue
                 choices=[]
-                for tf,engine,rt in active:
+                if variant:
+                    context_tf="M15" if style==TradingStyle.SCALPING else None
+                    for tf in p.setup_tfs:
+                        for setup in research_setups(slot,variant,tf,frames,now):
+                            d=1 if setup.direction=="BUY" else -1
+                            opposed=(matrix.get(context_tf,{}).get("direction")==-d if context_tf else
+                                     any(x.get("direction")==-d for x in matrix.values()))
+                            if opposed:continue
+                            for etf in p.entry_tfs:
+                                choice,_=confirmed_choice(setup,etf,frames.get(etf,{}),now,bid,ask,symbol,
+                                                          style.value,p.version,context_tf,matrix)
+                                if choice:choices.append(choice)
+                for tf,engine,rt in (() if variant else active):
                     if rt.status not in ("TRIGGERED","CONFIRMED"):continue
                     z=rt.zone;d=1 if z.direction=="BUY" else -1
                     if d not in votes or -d in votes:continue
@@ -208,6 +257,7 @@ def replay_styles(*, symbol, datasets, events, spec, costs, calendar_data, equit
                     if candidate:choices.append((candidate,z,reaction,rows,cfg,rt))
                 chosen=select_choice(choices,votes)
                 if not chosen:pending=None;continue
+                coverage["selected_candidates"]+=1
                 candidate,z,_,_,cfg,_=chosen
                 if candidate.setup_id in attempted:pending=None;continue
                 if pending is None or pending[0]!=candidate.setup_id:pending=(candidate.setup_id,now)
@@ -247,11 +297,15 @@ def replay_styles(*, symbol, datasets, events, spec, costs, calendar_data, equit
                         info,bid,ask,size.volume,now_msc=now)
                     if reason:skips[reason]=skips.get(reason,0)+1;continue
                     attempted.add(candidate.setup_id);pending=None
-                    position={"id":stable_id("replay",slot,style.value,candidate.setup_id),"candidate_id":candidate.id,
+                    gross_reward=abs(D(plan.take_profit)-D(plan.expected_entry))*size.volume*mt.unit
+                    cost_estimate=(2*slip*mt.unit+fees+gap)*size.volume
+                    position={"id":stable_id("replay",slot,style.value,variant or "BASELINE",candidate.setup_id),"candidate_id":candidate.id,
                         "direction":d,"entry":float(D(plan.expected_entry)+d*slip),"sl":plan.stop_loss,
                         "tp":plan.take_profit,"volume":size.volume,"risk":size.estimated_loss,"opened":now,
                         "deadline":now+p.max_hold_seconds*1000,"cutoff":plan.session_cutoff_msc,
-                        "invalidation":plan.setup_invalidation,"mae":0.,"mfe":0.}
+                        "invalidation":plan.setup_invalidation,"mae":0.,"mfe":0.,"gap":False,
+                        "cost_to_reward":str(cost_estimate/gross_reward) if gross_reward>0 else None}
+                    coverage["simulated_entries"]+=1
                     if compare_management:
                         entries.append({**position,"management_tfs":p.management_tfs})
                 except (ValueError,ArithmeticError) as exc:
@@ -266,8 +320,10 @@ def replay_styles(*, symbol, datasets, events, spec, costs, calendar_data, equit
                         if r["net_pnl"] is not None:
                             variants[variant].append({**r,"opened":entry["opened"],"initial_risk":entry["risk"]})
                 comparison={v:summarize(rows) for v,rows in variants.items()}
-            results.append({"method":slot,"style":style.value,"policy":p.version,"initial_equity":str(initial),
+            results.append({"method":slot,"style":style.value,"policy":p.version,"entry_variant":variant or "BASELINE",
+                "initial_equity":str(initial),
                 "final_closed_equity":str(balance),"metrics":summarize(trades),"trades":trades,"skip_reasons":skips,
+                "coverage":coverage,"ledger_verified":not ledger_unverified,
                 "open_at_end":position is not None,"management_comparison":comparison,"resolution":"OBSERVED_QUOTES",
                 "data_quality":"OBSERVED_ONLY","swap_basis":"FULL_RESERVE_PER_LOT",
                 "cost_basis":"DEMO_SPREAD_ONLY" if costs.get("demo_assumption") else "SUPPLIED_COSTS"})
